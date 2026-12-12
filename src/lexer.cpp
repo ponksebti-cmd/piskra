@@ -49,9 +49,9 @@ std::vector<Token> lex(const std::string& source, const std::string& filename) {
             i++; line++; col = 1; continue;
         }
 
-        // comments
-        if (c == '#') {
-            while (i < n && source[i] != '\n') i++;
+        // comments: Lua-style `--` and legacy `#`
+        if (c == '#' || (c == '-' && i + 1 < n && source[i + 1] == '-')) {
+            while (i < n && source[i] != '\n') { i++; col++; }
             continue;
         }
 

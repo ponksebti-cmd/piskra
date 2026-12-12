@@ -5,6 +5,7 @@
 //   piskra check <file.pis>      (parse + typecheck only)
 //   piskra help
 #include "codegen.h"
+#include "dynamic_codegen.h"
 #include "lexer.h"
 #include "parser.h"
 #include "typecheck.h"
@@ -18,6 +19,9 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 namespace {
 
@@ -40,8 +44,18 @@ std::string slurp(const std::string& path) {
 }
 
 std::string executableDir() {
-    // locate the piskra binary itself so repo-relative lookups work from
-    // anywhere (e.g. tests run from another working directory)
+    // Locate the piskra binary itself so repo-relative lookups work from
+    // anywhere (e.g. tests run from another working directory).
+#ifdef __APPLE__
+    uint32_t pathSize = 0;
+    _NSGetExecutablePath(nullptr, &pathSize);
+    std::vector<char> macPath(pathSize + 1, '\0');
+    if (_NSGetExecutablePath(macPath.data(), &pathSize) == 0) {
+        std::string path(macPath.data());
+        size_t slash = path.rfind('/');
+        if (slash != std::string::npos) return path.substr(0, slash);
+    }
+#endif
     char buf[4096] = {0};
     ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
     if (n > 0) {
@@ -68,11 +82,38 @@ std::string findQbe() {
     return "qbe";
 }
 
+std::string cCompiler() {
+    const char* configured = std::getenv("CC");
+    return configured && *configured ? configured : "cc";
+}
+
+std::string qbeTargetArgs() {
+#ifdef __APPLE__
+#if defined(__arm64__) || defined(__aarch64__)
+    return " -t arm64 -G m";
+#else
+    return " -t amd64_sysv -G m";
+#endif
+#else
+    return "";
+#endif
+}
+
 std::string runtimeCPath() {
     std::string repoPath = executableDir() + "/runtime/piskra_runtime.c";
     std::ifstream check(repoPath);
     if (check.good()) return repoPath;
     return "runtime/piskra_runtime.c";
+}
+
+std::string shellQuote(const std::string& value) {
+    std::string out = "'";
+    for (char c : value) {
+        if (c == '\'') out += "'\\''";
+        else out += c;
+    }
+    out += "'";
+    return out;
 }
 
 int runCommand(const std::string& cmd, std::ostream& log) {
@@ -114,19 +155,57 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
         return 1;
     }
 
+    // Dynamic programs lower to QBE IL and use the same QBE native backend
+    // as typed programs. The tagged-value runtime is C, linked after QBE emits
+    // assembly; no generated-C compiler path is used for program code.
+    if (program.dynamicMode) {
+        piskra::DynamicCodegen dynamicCodegen(program);
+        std::string il = dynamicCodegen.emitProgram();
+        std::string ilFile = ssaFile.empty() ? "piskra_program.ssa" : ssaFile;
+        std::string asmFile = ilFile + ".s";
+        {
+            std::ofstream out(ilFile);
+            if (!out) { std::cerr << "error: cannot write QBE IL file\n"; return 1; }
+            out << il;
+        }
+        std::ostringstream qbeLog;
+        std::string qbeCommand = shellQuote(findQbe()) + qbeTargetArgs() + " -o " + shellQuote(asmFile) + " " + shellQuote(ilFile);
+        int qbeStatus = runCommand(qbeCommand, qbeLog);
+        if (qbeStatus != 0) {
+            if (!keepSsa) std::remove(ilFile.c_str());
+            std::cerr << "error: QBE failed for dynamic program\n" << qbeLog.str() << "\n";
+            return 1;
+        }
+        std::string runtimeC = executableDir() + "/runtime/piskra_dynamic.c";
+        std::ifstream runtimeCheck(runtimeC);
+        if (!runtimeCheck.good()) runtimeC = "runtime/piskra_dynamic.c";
+        std::ostringstream linkLog;
+        std::string linkCommand = shellQuote(cCompiler()) + " -O2 " + shellQuote(asmFile) + " " + shellQuote(runtimeC) + " -o " + shellQuote(outBin);
+        int linkStatus = runCommand(linkCommand, linkLog);
+        if (linkStatus != 0) {
+            if (!keepSsa) { std::remove(ilFile.c_str()); std::remove(asmFile.c_str()); }
+            std::cerr << "error: dynamic native link failed\n" << linkLog.str() << "\n";
+            return 1;
+        }
+        if (!keepSsa) { std::remove(ilFile.c_str()); std::remove(asmFile.c_str()); }
+        return 0;
+    }
+
     // 3. type check
     auto returnTypes = std::map<std::string, piskra::Type>();
+    auto paramTypes = std::map<std::string, std::vector<piskra::Type>>();
     try {
         piskra::TypeChecker checker(program);
         checker.check();
         returnTypes = checker.resolvedReturnTypes;
+        paramTypes = checker.resolvedParamTypes;
     } catch (const piskra::CompileError& e) {
         std::cerr << "error: " << e.what() << "\n";
         return 1;
     }
 
     // 4. codegen
-    piskra::Codegen codegen(program, returnTypes);
+    piskra::Codegen codegen(program, returnTypes, paramTypes);
     std::string ssa;
     try {
         ssa = codegen.emitProgram();
@@ -146,7 +225,7 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
     // 6. QBE
     std::string qbe = findQbe();
     std::string saFile = ssaPath + ".s";
-    std::string qbeCmd = "\"" + qbe + "\" -o \"" + saFile + "\" \"" + ssaPath + "\"";
+    std::string qbeCmd = shellQuote(qbe) + qbeTargetArgs() + " -o " + shellQuote(saFile) + " " + shellQuote(ssaPath);
     std::ostringstream log;
     int qbeStatus = runCommand(qbeCmd, log);
     if (qbeStatus != 0) {
@@ -159,7 +238,7 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
 
     // 7. link with C runtime
     std::string runtimeC = runtimeCPath();
-    std::string linkCmd = "cc -O2 \"" + saFile + "\" \"" + runtimeC + "\" -o \"" + outBin + "\"";
+    std::string linkCmd = shellQuote(cCompiler()) + " -O2 " + shellQuote(saFile) + " " + shellQuote(runtimeC) + " -o " + shellQuote(outBin);
     std::ostringstream linkLog;
     int linkStatus = runCommand(linkCmd, linkLog);
     if (linkStatus != 0) {
@@ -232,8 +311,10 @@ int main(int argc, char** argv) {
             auto tokens = piskra::lex(slurp(argv[2]), argv[2]);
             piskra::Parser parser(tokens, argv[2]);
             auto program = parser.parseProgram();
-            piskra::TypeChecker checker(program);
-            checker.check();
+            if (!program.dynamicMode) {
+                piskra::TypeChecker checker(program);
+                checker.check();
+            }
             std::cout << "ok\n";
             return 0;
         } catch (const piskra::CompileError& e) {

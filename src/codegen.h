@@ -23,8 +23,9 @@ namespace piskra {
 //    as long; Float as double (stored with stored/loadd).
 class Codegen {
 public:
-    Codegen(Program& prog, const std::map<std::string, Type>& returnTypes)
-        : prog_(prog), returnTypes_(returnTypes) {}
+    Codegen(Program& prog, const std::map<std::string, Type>& returnTypes,
+            const std::map<std::string, std::vector<Type>>& paramTypes)
+        : prog_(prog), returnTypes_(returnTypes), paramTypes_(paramTypes) {}
 
     std::string emitProgram();
 
@@ -59,6 +60,7 @@ private:
 
     Program& prog_;
     std::map<std::string, Type> returnTypes_;
+    std::map<std::string, std::vector<Type>> paramTypes_;
 
     std::string source_;         // currently emitted function body text
     std::string data_;           // data section

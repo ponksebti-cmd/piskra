@@ -17,6 +17,7 @@ public:
 
     // Resolved return types of functions (function name -> Type), set by check().
     std::map<std::string, Type> resolvedReturnTypes;
+    std::map<std::string, std::vector<Type>> resolvedParamTypes;
 
 private:
     struct Symbol {

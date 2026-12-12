@@ -15,40 +15,41 @@ struct Pos {
 };
 
 // ---------- types ----------
-enum class TC { Int, Float, Bool, String, Array, Struct, Void };
+enum class TC { Int, Float, Bool, String, Array, Struct, Function, Void };
 
+struct FunctionSig;
 struct Type {
     TC cls = TC::Int;
     std::string structName;  // when cls == Struct
     std::shared_ptr<Type> elem = nullptr;  // when cls == Array
+    std::shared_ptr<FunctionSig> signature = nullptr; // when cls == Function
 
     bool isScalar() const { return cls == TC::Int || cls == TC::Float || cls == TC::Bool; }
     bool isRef() const { return cls == TC::String || cls == TC::Array || cls == TC::Struct; }
     bool isVoid() const { return cls == TC::Void; }
-    bool operator==(const Type& o) const {
-        if (cls != o.cls || structName != o.structName) return false;
-        if (cls == TC::Array) {
-            if ((elem == nullptr) != (o.elem == nullptr)) return false;
-            if (elem && !(*elem == *o.elem)) return false;
-        }
-        return true;
-    }
+    bool operator==(const Type& o) const;
     bool operator!=(const Type& o) const { return !(*this == o); }
 
     std::string name() const;
 };
 
+struct FunctionSig {
+    std::vector<Type> params;
+    Type result;
+};
+
 // ---------- expressions ----------
 struct Expr;
+struct FuncDef;
 using ExprPtr = std::unique_ptr<Expr>;
 struct Stmt;
 using StmtPtr = std::unique_ptr<Stmt>;
 
 enum class ExprKind {
-    IntLit, FloatLit, StringLit, BoolLit,
+    IntLit, FloatLit, StringLit, BoolLit, NilLit,
     Ident, Binary, Unary,
     Call, Field, Index,
-    ArrayLit, StructLit, Paren, Range // reserved (not used in v1)
+    ArrayLit, StructLit, MapLit, FunctionLit, Paren, Range
 };
 
 struct StrPart {
@@ -72,6 +73,7 @@ struct Expr {
     std::vector<ExprPtr> args;          // Call args / ArrayLit elements / StructLit values
     std::vector<std::string> fieldNames; // StructLit field names (parallel to args)
     Pos pos_str;
+    std::shared_ptr<FuncDef> function; // anonymous function literal
 
     explicit Expr(ExprKind k, Pos p) : kind(k), pos(std::move(p)) {}
 };
@@ -89,12 +91,14 @@ struct Stmt {
     Pos pos;
 
     std::string name;      // Let/Var/Param name / For loop var
+    std::string name2;     // optional second for-in variable (map key/value)
     std::string typeAnn;   // optional annotation text (for verification)
     std::string op;        // CompoundAssign operator
 
-    ExprPtr expr;          // initializer / value / condition / condition / return value
-    ExprPtr expr2;         // For: iterable
+    ExprPtr expr;          // initializer / value / condition / return value / numeric-for start
+    ExprPtr expr2;         // For: iterable or numeric-for limit
     ExprPtr target;        // Assign / CompoundAssign: target expression (Ident/Field/Index)
+    bool numericFor = false;
     std::vector<StmtPtr> body;    // Block / If-then / While / For body
     std::vector<StmtPtr> elseBody;    // If-else
     explicit Stmt(StmtKind k, Pos p) : kind(k), pos(std::move(p)) {}
@@ -131,6 +135,8 @@ struct Program {
     std::vector<StructDef> structs;
     std::vector<FuncDef> funcs;
     std::string file;
+    bool dynamicMode = false;
+    bool scriptMode = false;
 };
 
 } // namespace piskra

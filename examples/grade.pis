@@ -1,0 +1,19 @@
+function grade(score)
+    if score >= 90 then
+        return "A"
+    else if score >= 50 then
+        return "pass"
+    else
+        return "fail"
+    end
+end
+
+scores = [95, 62, 30]
+
+for score in scores do
+    print(grade(score))
+end
+
+for _ = 1, 5 do -- (_ ignores the loop counter)
+    print("done")
+end

@@ -1,17 +1,12 @@
 # Piskra
 
-A tiny, fast-to-learn language that compiles to native code with an
-LLVM-class backend (QBE). It borrows the Swift-style memory model —
-value types are copied, reference types are tracked and released — while
-keeping the syntax of a Ruby/Lua-style script language.
+Piskra is a small compiled language with two native compilation paths: a
+statically inferred brace syntax and a Lua-style dynamic syntax, both lowered
+through QBE to native code. Dynamic programs link against a tagged-value C runtime.
 
-- **Easy** — small keyword set, `let`/`var`, simple control flow
-- **Fast** — statically compiled to native code via QBE
-- **Safe** — no null pointers, no manual `free`, bounds-checked arrays,
-  refcounted reference types with compiler-inserted retain/release
-- **Loveable** — short programs, clean errors, one-file examples
-- **Compiled** — no interpreter, no runtime VM; output runs anywhere
-  the target platform does
+- **Easy** — scripts need no `main`, declarations, or written type annotations
+- **Dynamic** — values can change type; lists, maps, functions, and closures are runtime values
+- **Compiled** — both paths produce native executables; there is no bytecode VM
 
 ## Quickstart
 
@@ -27,6 +22,24 @@ Expected output:
 ```
 Hello, Piskra!
 ```
+
+### macOS
+
+No Xcode IDE is required. Homebrew GCC's commands are versioned; replace the
+`15` below with the suffix installed on your Mac (for example, `gcc-14` and
+`g++-14`):
+
+```sh
+export CC=gcc-15
+export CXX=g++-15
+make
+./piskra run examples/grade.pis
+```
+
+The first `make` downloads and builds the pinned QBE backend, so it needs a
+network connection. `CC` is also used when linking Piskra programs against the
+runtime. The driver selects QBE's macOS assembly format and native target on
+both Intel and Apple silicon Macs.
 
 ### Build from scratch
 
@@ -46,7 +59,8 @@ make clean
 ## Usage
 
 ```sh
-./piskra run examples/fizzbuzz.pis      # compile & run
+./piskra run examples/grade.pis         # Lua-style dynamic script
+./piskra run examples/fizzbuzz.pis      # legacy brace-style program
 ./piskra compile examples/hello.pis     # compile to hello.out
 ./piskra compile -o main examples/hello.pis
 ./piskra check examples/hello.pis       # parse + typecheck only
@@ -61,42 +75,40 @@ Compiling intermediates:
 
 ## Features
 
-| Area | Language |
-|------|----------|
-| Scalars | `Int` (i64), `Float` (f64), `Bool` |
-| Reference types | `String`, `Array<T>`, `struct` (as values in a heap object) |
-| Loops | `while`, `for` / `in`, `break`, `continue` |
-| Control | `if` / `else if` / `else`, `return` |
-| Strings | `"..."` literals, interpolation `"Hi, {name}!"`, `+` concat (auto-stringify for mixed operands), `len`, `str` |
-| Arrays | literals `[a, b, c]`, `[0]` indexing, `push`, `pop`, `len`, `for x in arr` |
-| Structs | `struct` definitions, field access/assignment, struct literals, methods via free functions |
-| Functions | annotated params and returns, recursion |
-| Conversions | `int(x)` / `float(x)` / `str(x)`; `int`/`float` literals |
-| `main` | required, void or `Int` |
+| Area | Dynamic Lua-style syntax |
+|------|--------------------------|
+| Values | numbers, strings, booleans, `nil`, lists, maps, functions |
+| Variables | types may change at runtime: `x = 5; x = "hi"` |
+| Functions | first-class functions, reassignable/nil-able function values, anonymous closures, higher-order calls |
+| Lists | heterogeneous `[10, "Ali", grade]`, 1-based indexing, `.add`, `.insert`, `.remove`, `.removeAt`, `.count` |
+| Maps | `{ name = "Ali" }`, bracket or dot access, `.remove`, `.count`, key/value iteration |
+| Blocks | `function`, `if ... then`, `for ... do`, `end`; `and`, `or`, `not`; `--` comments |
+| Calls | parentheses for normal calls; `print value` and `print key, value` are also accepted |
 
-### Not in v1 (deliberate scope)
+The original statically inferred brace syntax remains available and compiles through QBE. Lua-style scripts use tagged dynamic values, a scoped environment, native function pointers/closures, and dynamically typed lists/maps.
 
-- Arrays of structs (`Array<Foo>`) — element type must be scalar/String/Bool
-- Nested structs as struct fields (only Int/Float/Bool/String/Array fields)
-- `let` on reference types is copied (deep copy via runtime helpers)
-- `&&`/`||` evaluate both sides (no short-circuit)
-- `break`/`continue` inside `if`/`else` still emits code for the rest of
-  the loop body (correct, just slightly verbose)
+### Dynamic examples
 
-## Language notes
+```pis
+x = 5
+x = "hi"
 
-- `let` bindings are immutable, `var` bindings are mutable.
-- `Int` is a 64-bit signed integer. `/` truncates toward zero. Floats are IEEE-754 doubles.
-- Strings are UTF-8, stored as `{ rc, len, bytes }`. Interpolation is
-  `"{expr}"`; use `{{`/`}}` for literal braces.
-- Arrays are dynamic (grow on `push`, bounds-checked on access).
-  Elements may be `Int`, `Float`, `Bool`, `String`.
-- Struct field **type annotations** are required; `struct` fields are
-  stored in field order at 8-byte slots. Assigning a struct to another
-  variable **deep-copies** it (String/Array fields retain).
-- `main` must be `main()` and must not take arguments.
-- Comments use `#`.
-- `print(x)` accepts scalars and strings (not arrays/structs).
+say = print
+print = function(value)
+    say("message: " + value)
+end
+
+items = [10, "Ali", nil]
+items.insert(1, true)
+items.remove("Ali")
+print items.count
+```
+
+- Lists are 1-based; `insert(0, value)` inserts at the front.
+- Maps accept dynamic keys (except `nil`); `for key, value in map` iterates in insertion order.
+- Assigning `nil` to a variable or function is allowed. Calling `nil` is a runtime error.
+- Dynamic values are allocated in a process-lifetime arena and reclaimed when the program exits. This avoids refcount cycles between maps and closures; long-running, allocation-heavy programs can retain memory until exit.
+- Brace-style legacy programs retain their existing statically checked type system and QBE code generation.
 
 Example — `examples/fizzbuzz.pis`:
 
@@ -121,40 +133,25 @@ def main() {
 
 ## How it works
 
+Both frontends parse to the same AST. Brace-style programs go through the
+static checker and ownership-aware QBE backend. Lua-style programs lower to QBE
+IL and call into the tagged-value C runtime:
+
 ```
- .pis source
-     │  lexer       — tokens
-     │  parser      — AST
-     │  typechecker — type info (let/var scopes, assignment mutability,
-     │               type unification, missing-field checks)
-     │  codegen     — QBE SSA (~100 lines of instructions per program)
-     ▼
- piskra_program.ssa
-     │  QBE         — .s assembly (x86-64)
-     ▼
- cc            — link against runtime/piskra_runtime.c
-     ▼
- binary        — runs natively
+.pis → lexer/parser → AST
+                    ├─ legacy brace syntax → typechecker → QBE IL → assembly → native binary
+                    └─ Lua syntax/dynamic values → QBE IL → assembly + PValue runtime → native binary
 ```
 
-Data safety model:
+Dynamic values are tagged at runtime; environments hold mutable name/value
+bindings, lists and maps hold `PValue*`, and function values hold native
+function pointers plus captured environments. This supports changing types,
+heterogeneous collections, first-class functions, and closures without an
+interpreter loop. The current arena retains allocations until process exit.
 
-- **Strings / Arrays / Structs** are heap objects with a refcount on the
-  first 8 bytes. The compiler inserts `retain`/`release` (ARC) at
-  bindings and scope exits. Arrays hold Int/Float/Bool/String slots.
-- **Scalars** (Int/Float/Bool) are copied by value.
-- **Borrowing**: idents read borrowed slots. **Owning**: a freshly-created
-  value is adopted by the slot that binds it. A fresh temp that escapes
-  the statement is released by the statement epilogue. This is how
-  interpolated strings and concat survive — see `evalStringLit` for the
-  canonical pattern.
-- Bounding: `piskra_array_set/get` panic out-of-bounds; `piskra_release`
-  in the runtime frees or retires strings/arrays/structs exactly once.
-- `struct`-typed values are heap-allocated value objects; they are
-  shallow-copied with deep copies of reference fields (String/Array).
-
-Runtime entry points are plain C ABI (`piskra_*`) so QBE code can call
-them from the generated assembly.
+The legacy backend retains its original typed model: scalars are copied by
+value, reference types use compiler-inserted retain/release, and QBE calls the
+plain C ABI in `runtime/piskra_runtime.c`.
 
 ## Repository layout
 
@@ -167,7 +164,7 @@ src/main.cpp      piskra CLI (compile / run / check / help)
 runtime/          C reference runtime (refcounting, strings, arrays,
                   structs, printing, conversions)
 examples/         runnable examples (hello, fizzbuzz, fibonacci, ...)
-tests/cases/      28 tests: 20 end-to-end stdout cases, 8 error cases
+tests/cases/      end-to-end stdout and compiler-error cases
 tools/make_qbe.sh QBE build recipe (pinned commit)
 tests/run_tests.sh  self-contained test runner
 ```
