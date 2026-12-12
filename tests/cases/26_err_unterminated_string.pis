@@ -1,0 +1,4 @@
+def main() {
+    print("oops)
+    return 0
+}

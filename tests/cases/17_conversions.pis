@@ -1,0 +1,9 @@
+def main() {
+    let a = int(3.7)
+    print(a)
+    let b = float(3)
+    print(b)
+    let c = float(1) + 0.5
+    print(c)
+    return 0
+}

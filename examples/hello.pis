@@ -1,0 +1,4 @@
+def main() {
+    print("Hello, Piskra!")
+    return 0
+}

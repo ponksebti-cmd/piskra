@@ -1,0 +1,14 @@
+def main() {
+    let x = 3
+    if x > 2 {
+        print("big")
+    } else {
+        print("small")
+    }
+    if x > 5 {
+        print("huge")
+    } else {
+        print("not huge")
+    }
+    return 0
+}

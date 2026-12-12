@@ -1,0 +1,9 @@
+def greet(name: String) -> String {
+    return "hi, {name}"
+}
+
+def main() {
+    let s = greet("world")
+    print(s)
+    return 0
+}
