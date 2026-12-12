@@ -19,6 +19,8 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <set>
+#include <cctype>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -89,9 +91,11 @@ std::string cCompiler() {
 
 std::string qbeTargetArgs() {
 #ifdef __APPLE__
-    // This QBE version emits Mach-O-compatible code for amd64. Its arm64
-    // emitter still uses ELF-style ADRP relocations, which Apple rejects.
+#if defined(__arm64__) || defined(__aarch64__)
+    return " -t arm64 -G m";
+#else
     return " -t amd64_sysv -G m";
+#endif
 #else
     return "";
 #endif
@@ -99,8 +103,11 @@ std::string qbeTargetArgs() {
 
 std::string qbeLinkArgs() {
 #ifdef __APPLE__
-    // Keep the linker/runtime ABI consistent with QBE's supported Mach-O target.
+#if defined(__arm64__) || defined(__aarch64__)
+    return " -arch arm64";
+#else
     return " -arch x86_64";
+#endif
 #else
     return "";
 #endif
@@ -121,6 +128,135 @@ std::string shellQuote(const std::string& value) {
     }
     out += "'";
     return out;
+}
+
+std::string trim(const std::string& text) {
+    const size_t first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return "";
+    const size_t last = text.find_last_not_of(" \t\r\n");
+    return text.substr(first, last - first + 1);
+}
+
+bool splitInstruction(const std::string& line, std::string& opcode, std::vector<std::string>& operands) {
+    std::string text = trim(line);
+    const size_t space = text.find_first_of(" \t");
+    if (space == std::string::npos) return false;
+    opcode = text.substr(0, space);
+    text = trim(text.substr(space + 1));
+    operands.clear();
+    size_t start = 0;
+    while (start <= text.size()) {
+        size_t comma = text.find(',', start);
+        operands.push_back(trim(text.substr(start, comma == std::string::npos ? comma : comma - start)));
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return true;
+}
+
+struct MachSymbol {
+    std::string name;
+    long long addend = 0;
+    std::string addendText;
+};
+
+bool parseMachSymbol(const std::string& text, MachSymbol& result) {
+    size_t split = std::string::npos;
+    for (size_t i = 1; i < text.size(); ++i) {
+        if (text[i] == '+' || text[i] == '-') { split = i; break; }
+    }
+    result.name = split == std::string::npos ? text : text.substr(0, split);
+    result.addendText = split == std::string::npos ? "" : text.substr(split);
+    result.addend = 0;
+    if (split != std::string::npos) {
+        try { result.addend = std::stoll(result.addendText); }
+        catch (...) { return false; }
+    }
+    return !result.name.empty();
+}
+
+std::string resolvedMachSymbol(const std::string& name, const std::set<std::string>& definitions, bool& isLocal) {
+    if (definitions.count(name)) { isLocal = true; return name; }
+    if (name.size() > 2 && name[0] == '.' && name[1] == 'L') {
+        std::string machoLocal = name.substr(1);
+        if (definitions.count(machoLocal)) { isLocal = true; return machoLocal; }
+    }
+    if (!name.empty() && name[0] != '_') {
+        std::string underscored = "_" + name;
+        if (definitions.count(underscored)) { isLocal = true; return underscored; }
+    }
+    isLocal = false;
+    return !name.empty() && name[0] == '_' ? name : "_" + name;
+}
+
+[[maybe_unused]] bool fixArm64MachOAssembly(const std::string& path, std::string& error) {
+    std::ifstream in(path);
+    if (!in) { error = "cannot read QBE assembly"; return false; }
+    std::vector<std::string> lines;
+    std::string line;
+    std::set<std::string> definitions;
+    while (std::getline(in, line)) {
+        std::string text = trim(line);
+        const size_t colon = text.find(':');
+        if (colon != std::string::npos && text.find_first_of(" \t") == std::string::npos)
+            definitions.insert(text.substr(0, colon));
+        lines.push_back(line);
+    }
+
+    std::vector<std::string> fixed;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        std::string op1, op2;
+        std::vector<std::string> a1, a2;
+        if (!splitInstruction(lines[i], op1, a1) || op1 != "adrp" || a1.size() != 2 || i + 1 >= lines.size() ||
+            !splitInstruction(lines[i + 1], op2, a2) || op2 != "add" || a2.size() != 3 ||
+            a1[0] != a2[0] || a2[0] != a2[1] || a2[2].rfind("#:lo12:", 0) != 0) {
+            fixed.push_back(lines[i]);
+            continue;
+        }
+        MachSymbol page, low;
+        if (!parseMachSymbol(a1[1], page) || !parseMachSymbol(a2[2].substr(7), low) ||
+            page.name != low.name || page.addend != low.addend) {
+            fixed.push_back(lines[i]);
+            continue;
+        }
+
+        bool isLocal = false;
+        std::string symbol = resolvedMachSymbol(page.name, definitions, isLocal);
+        if (isLocal) {
+            fixed.push_back("\tadrp\t" + a1[0] + ", " + symbol + page.addendText + "@PAGE");
+            fixed.push_back("\tadd\t" + a1[0] + ", " + a1[0] + ", " + symbol + page.addendText + "@PAGEOFF");
+        } else {
+            fixed.push_back("\tadrp\t" + a1[0] + ", " + symbol + "@GOTPAGE");
+            fixed.push_back("\tldr\t" + a1[0] + ", [" + a1[0] + ", " + symbol + "@GOTPAGEOFF]");
+            if (page.addend) {
+                const unsigned long long magnitude = page.addend < 0
+                    ? static_cast<unsigned long long>(-(page.addend + 1)) + 1
+                    : static_cast<unsigned long long>(page.addend);
+                if (magnitude > 1048320) { error = "external Mach-O relocation addend is too large"; return false; }
+                unsigned long long remaining = magnitude;
+                while (remaining) {
+                    const unsigned long long chunk = remaining > 4095 ? 4095 : remaining;
+                    fixed.push_back(std::string("\t") + (page.addend < 0 ? "sub" : "add") + "\t" + a1[0] + ", " + a1[0] + ", #" + std::to_string(chunk));
+                    remaining -= chunk;
+                }
+            }
+        }
+        ++i;
+    }
+
+    std::ofstream out(path);
+    if (!out) { error = "cannot rewrite QBE assembly for Mach-O arm64"; return false; }
+    for (const auto& fixedLine : fixed) out << fixedLine << '\n';
+    return true;
+}
+
+bool finalizeQbeAssembly(const std::string& path, std::string& error) {
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+    return fixArm64MachOAssembly(path, error);
+#else
+    (void)path; (void)error;
+    return true;
+#endif
 }
 
 int runCommand(const std::string& cmd, std::ostream& log) {
@@ -183,6 +319,11 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
             std::cerr << "error: QBE failed for dynamic program\n" << qbeLog.str() << "\n";
             return 1;
         }
+        std::string asmError;
+        if (!finalizeQbeAssembly(asmFile, asmError)) {
+            std::cerr << "error: " << asmError << "\n";
+            return 1;
+        }
         std::string runtimeC = executableDir() + "/runtime/piskra_dynamic.c";
         std::ifstream runtimeCheck(runtimeC);
         if (!runtimeCheck.good()) runtimeC = "runtime/piskra_dynamic.c";
@@ -237,6 +378,11 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
     int qbeStatus = runCommand(qbeCmd, log);
     if (qbeStatus != 0) {
         std::cerr << "error: qbe failed\n" << log.str() << "\n";
+        return 1;
+    }
+    std::string asmError;
+    if (!finalizeQbeAssembly(saFile, asmError)) {
+        std::cerr << "error: " << asmError << "\n";
         return 1;
     }
     // parse qbe's .s from file (stdout empty)

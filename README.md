@@ -37,9 +37,9 @@ make
 ```
 
 The first `make` downloads and builds the pinned QBE backend, so it needs a
-network connection. The current QBE Mach-O backend targets x86-64; on Apple
-silicon, Rosetta 2 is required to run the generated executables. The compiler
-selects this target and matching linker architecture automatically.
+network connection. On Apple silicon, Piskra uses QBE's ARM64 code generator,
+rewrites its global-address relocations to Mach-O page/GOT forms, and links an
+ARM64 executable. Intel Macs use QBE's x86-64 Mach-O target.
 
 ### Build from scratch
 
