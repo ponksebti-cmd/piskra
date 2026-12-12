@@ -393,7 +393,8 @@ ExprPtr Parser::parseOr() {
     while (at("||") || at("or")) {
         next();
         auto rhs = parseAnd();
-        lhs = makeBinary("||", std::move(lhs), std::move(rhs), lhs->pos);
+        Pos lhsPos = lhs->pos;
+        lhs = makeBinary("||", std::move(lhs), std::move(rhs), lhsPos);
     }
     return lhs;
 }
@@ -403,7 +404,8 @@ ExprPtr Parser::parseAnd() {
     while (at("&&") || at("and")) {
         next();
         auto rhs = parseEquality();
-        lhs = makeBinary("&&", std::move(lhs), std::move(rhs), lhs->pos);
+        Pos lhsPos = lhs->pos;
+        lhs = makeBinary("&&", std::move(lhs), std::move(rhs), lhsPos);
     }
     return lhs;
 }
@@ -414,7 +416,8 @@ ExprPtr Parser::parseEquality() {
         if (at("==") || at("!=")) {
             std::string op = next().text;
             auto rhs = parseRelational();
-            lhs = makeBinary(op, std::move(lhs), std::move(rhs), lhs->pos);
+            Pos lhsPos = lhs->pos;
+            lhs = makeBinary(op, std::move(lhs), std::move(rhs), lhsPos);
         } else break;
     }
     return lhs;
@@ -426,7 +429,8 @@ ExprPtr Parser::parseRelational() {
         if (at("<") || at("<=") || at(">") || at(">=")) {
             std::string op = next().text;
             auto rhs = parseShift();
-            lhs = makeBinary(op, std::move(lhs), std::move(rhs), lhs->pos);
+            Pos lhsPos = lhs->pos;
+            lhs = makeBinary(op, std::move(lhs), std::move(rhs), lhsPos);
         } else break;
     }
     return lhs;
@@ -437,7 +441,8 @@ ExprPtr Parser::parseShift() {
     while (at("<<") || at(">>")) {
         std::string op = next().text;
         auto rhs = parseBitAnd();
-        lhs = makeBinary(op, std::move(lhs), std::move(rhs), lhs->pos);
+        Pos lhsPos = lhs->pos;
+        lhs = makeBinary(op, std::move(lhs), std::move(rhs), lhsPos);
     }
     return lhs;
 }
@@ -447,7 +452,8 @@ ExprPtr Parser::parseBitAnd() {
     while (at("&")) {
         next();
         auto rhs = parseBitXor();
-        lhs = makeBinary("&", std::move(lhs), std::move(rhs), lhs->pos);
+        Pos lhsPos = lhs->pos;
+        lhs = makeBinary("&", std::move(lhs), std::move(rhs), lhsPos);
     }
     return lhs;
 }
@@ -457,7 +463,8 @@ ExprPtr Parser::parseBitXor() {
     while (at("^")) {
         next();
         auto rhs = parseBitOr();
-        lhs = makeBinary("^", std::move(lhs), std::move(rhs), lhs->pos);
+        Pos lhsPos = lhs->pos;
+        lhs = makeBinary("^", std::move(lhs), std::move(rhs), lhsPos);
     }
     return lhs;
 }
@@ -467,7 +474,8 @@ ExprPtr Parser::parseBitOr() {
     while (at("|")) {
         next();
         auto rhs = parseAdditive();
-        lhs = makeBinary("|", std::move(lhs), std::move(rhs), lhs->pos);
+        Pos lhsPos = lhs->pos;
+        lhs = makeBinary("|", std::move(lhs), std::move(rhs), lhsPos);
     }
     return lhs;
 }
@@ -477,7 +485,8 @@ ExprPtr Parser::parseAdditive() {
     while (at("+") || at("-")) {
         std::string op = next().text;
         auto rhs = parseMultiplicative();
-        lhs = makeBinary(op, std::move(lhs), std::move(rhs), lhs->pos);
+        Pos lhsPos = lhs->pos;
+        lhs = makeBinary(op, std::move(lhs), std::move(rhs), lhsPos);
     }
     return lhs;
 }
@@ -487,7 +496,8 @@ ExprPtr Parser::parseMultiplicative() {
     while (at("*") || at("/") || at("%")) {
         std::string op = next().text;
         auto rhs = parseUnary();
-        lhs = makeBinary(op, std::move(lhs), std::move(rhs), lhs->pos);
+        Pos lhsPos = lhs->pos;
+        lhs = makeBinary(op, std::move(lhs), std::move(rhs), lhsPos);
     }
     return lhs;
 }
