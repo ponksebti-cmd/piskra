@@ -25,21 +25,21 @@ Hello, Piskra!
 
 ### macOS
 
-No Xcode IDE is required. Homebrew GCC's commands are versioned; replace the
-`15` below with the suffix installed on your Mac (for example, `gcc-14` and
-`g++-14`):
+No Xcode IDE is required; use the Command Line Tools compiler already on the
+system:
 
 ```sh
-export CC=gcc-15
-export CXX=g++-15
+export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+export CC="$(xcrun --find clang)"
+export CXX="$(xcrun --find clang++)"
 make
 ./piskra run examples/grade.pis
 ```
 
 The first `make` downloads and builds the pinned QBE backend, so it needs a
-network connection. `CC` is also used when linking Piskra programs against the
-runtime. The driver selects QBE's macOS assembly format and native target on
-both Intel and Apple silicon Macs.
+network connection. The current QBE Mach-O backend targets x86-64; on Apple
+silicon, Rosetta 2 is required to run the generated executables. The compiler
+selects this target and matching linker architecture automatically.
 
 ### Build from scratch
 

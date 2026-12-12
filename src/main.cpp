@@ -89,11 +89,18 @@ std::string cCompiler() {
 
 std::string qbeTargetArgs() {
 #ifdef __APPLE__
-#if defined(__arm64__) || defined(__aarch64__)
-    return " -t arm64 -G m";
-#else
+    // This QBE version emits Mach-O-compatible code for amd64. Its arm64
+    // emitter still uses ELF-style ADRP relocations, which Apple rejects.
     return " -t amd64_sysv -G m";
+#else
+    return "";
 #endif
+}
+
+std::string qbeLinkArgs() {
+#ifdef __APPLE__
+    // Keep the linker/runtime ABI consistent with QBE's supported Mach-O target.
+    return " -arch x86_64";
 #else
     return "";
 #endif
@@ -180,7 +187,7 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
         std::ifstream runtimeCheck(runtimeC);
         if (!runtimeCheck.good()) runtimeC = "runtime/piskra_dynamic.c";
         std::ostringstream linkLog;
-        std::string linkCommand = shellQuote(cCompiler()) + " -O2 " + shellQuote(asmFile) + " " + shellQuote(runtimeC) + " -o " + shellQuote(outBin);
+        std::string linkCommand = shellQuote(cCompiler()) + qbeLinkArgs() + " -O2 " + shellQuote(asmFile) + " " + shellQuote(runtimeC) + " -o " + shellQuote(outBin);
         int linkStatus = runCommand(linkCommand, linkLog);
         if (linkStatus != 0) {
             if (!keepSsa) { std::remove(ilFile.c_str()); std::remove(asmFile.c_str()); }
@@ -238,7 +245,7 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
 
     // 7. link with C runtime
     std::string runtimeC = runtimeCPath();
-    std::string linkCmd = shellQuote(cCompiler()) + " -O2 " + shellQuote(saFile) + " " + shellQuote(runtimeC) + " -o " + shellQuote(outBin);
+    std::string linkCmd = shellQuote(cCompiler()) + qbeLinkArgs() + " -O2 " + shellQuote(saFile) + " " + shellQuote(runtimeC) + " -o " + shellQuote(outBin);
     std::ostringstream linkLog;
     int linkStatus = runCommand(linkCmd, linkLog);
     if (linkStatus != 0) {
