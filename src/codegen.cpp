@@ -13,6 +13,7 @@ static std::string typeQbeName(const Type& t) {
         case TC::String: return "l";
         case TC::Array: return "l";
         case TC::Struct: return "l";
+        case TC::Function: return "l";
         case TC::Float: return "d";
         case TC::Void: return "";
     }
@@ -76,6 +77,13 @@ Type Codegen::resolvedReturnType(const FuncDef& fn) const {
 }
 
 Type Codegen::paramType(const Param& p) const {
+    if (curFunc_) {
+        auto resolved = paramTypes_.find(curFunc_->name);
+        if (resolved != paramTypes_.end()) {
+            for (size_t i = 0; i < curFunc_->params.size() && i < resolved->second.size(); ++i)
+                if (curFunc_->params[i].name == p.name) return resolved->second[i];
+        }
+    }
     std::string ann = p.typeAnn;
     if (ann == "Int") return Type{TC::Int};
     if (ann == "Float") return Type{TC::Float};
@@ -396,6 +404,17 @@ Codegen::ExprVal Codegen::stringify(const ExprVal& arg) {
 
 // ---------- identifiers ----------
 Codegen::ExprVal Codegen::evalIdent(const Expr& e) {
+    bool hasLocal = false;
+    for (auto it = scopes_.rbegin(); it != scopes_.rend() && !hasLocal; ++it)
+        for (const auto& sym : it->symbols)
+            if (sym.name == e.name) { hasLocal = true; break; }
+    if (!hasLocal) {
+        if (findFunc(e.name)) {
+            ExprVal fn; fn.qbe = "$" + e.name; fn.type = e.type; fn.isFresh = false;
+            return fn;
+        }
+        throw CompileError("no symbol for '" + e.name + "'", e.pos);
+    }
     auto sym = findSymbol(e.name);
     std::string slot = sym.slot;
     Type bindingType = sym.type;
@@ -742,6 +761,38 @@ Codegen::ExprVal Codegen::evalCall(const Expr& e) {
         throw CompileError("float: unsupported argument type " + arg.type.name(), e.pos);
     }
 
+    // First-class function value stored in a local or parameter.
+    bool localCallee = false;
+    for (auto it = scopes_.rbegin(); it != scopes_.rend() && !localCallee; ++it)
+        for (const auto& sym : it->symbols)
+            if (sym.name == e.name) { localCallee = true; break; }
+    if (localCallee) {
+        auto calleeSym = findSymbol(e.name);
+        if (calleeSym.type.cls != TC::Function || !calleeSym.type.signature)
+            throw CompileError("value '" + e.name + "' is not callable", e.pos);
+        std::vector<ExprVal> args;
+        std::string argList;
+        for (const auto& arg : e.args) args.push_back(emitExpr(*arg));
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (i) argList += ", ";
+            argList += typeQbeName(args[i].type) + " " + args[i].qbe;
+        }
+        std::string callee = freshTemp();
+        emit(callee + " =l loadl " + calleeSym.slot);
+        Type retType = e.type;
+        if (retType.isVoid()) {
+            emit("call " + callee + "(" + argList + ")");
+            ExprVal v; v.qbe = ""; v.type = retType; v.isFresh = false;
+            return v;
+        }
+        std::string result = freshTemp();
+        emit(result + " =" + qbeRetOf(retType) + " call " + callee + "(" + argList + ")");
+        ExprVal v; v.qbe = result; v.type = retType;
+        v.isFresh = isRefType(retType);
+        if (v.isFresh) recordFresh(v.qbe, retType);
+        return v;
+    }
+
     // user-defined function
     const FuncDef* fn = findFunc(e.name);
     if (!fn) throw CompileError("unknown function '" + e.name + "'", e.pos);
@@ -1014,8 +1065,23 @@ void Codegen::emitAssign(const Stmt& s) {
     const auto op = (s.kind == StmtKind::Assign) ? "=" : s.op;
 
     if (target.kind == ExprKind::Ident) {
-        std::string slot = findSlot(target.name);
+        bool exists = false;
+        for (auto it = scopes_.rbegin(); it != scopes_.rend() && !exists; ++it)
+            for (const auto& sym : it->symbols)
+                if (sym.name == target.name) { exists = true; break; }
         auto val = emitExpr(*s.expr);
+        if (!exists && op == "=") {
+            // First assignment creates an inferred, mutable local.
+            std::string newSlot;
+            allocSlot(newSlot);
+            bindValue(newSlot, val);
+            std::string structName = val.type.cls == TC::Struct ? val.type.structName : "";
+            scopes_.back().symbols.push_back({target.name, newSlot, val.type, structName});
+            if (isRefType(val.type))
+                scopes_.back().holders.push_back({newSlot, val.type, structName});
+            return;
+        }
+        std::string slot = findSlot(target.name);
         Type slotType = val.type;
 
         if (op == "=") {
@@ -1191,6 +1257,46 @@ void Codegen::emitWhile(const Stmt& s) {
 }
 
 void Codegen::emitFor(const Stmt& s) {
+    if (s.numericFor) {
+        pushScope();
+        auto from = emitExpr(*s.expr);
+        auto limit = emitExpr(*s.expr2);
+        std::string counterSlot, limitSlot;
+        allocSlot(counterSlot);
+        allocSlot(limitSlot);
+        storeScalar(counterSlot, from.qbe);
+        storeScalar(limitSlot, limit.qbe);
+        Scope::Symbol counterSym{s.name, counterSlot, Type{TC::Int}, ""};
+        if (s.name != "_") scopes_.back().symbols.push_back(counterSym);
+
+        std::string condLbl = freshLabel("nfor_cond");
+        std::string bodyLbl = freshLabel("nfor_body");
+        std::string endLbl = freshLabel("nfor_end");
+        std::string contLbl = freshLabel("nfor_cont");
+        emitLabel(condLbl);
+        auto cur = freshTemp();
+        auto max = freshTemp();
+        emit(cur + " =l loadl " + counterSlot);
+        emit(max + " =l loadl " + limitSlot);
+        auto cmp = freshTemp();
+        emit(cmp + " =l cslel " + cur + ", " + max);
+        emit("jnz " + cmp + ", @" + bodyLbl + ", @" + endLbl);
+        emitLabel(bodyLbl);
+        pushScope();
+        loops_.push_back({condLbl, endLbl, contLbl, (int)scopes_.size() - 1});
+        emitBlock(s.body);
+        popScope();
+        loops_.pop_back();
+        emitLabel(contLbl);
+        auto nextValue = freshTemp();
+        emit(nextValue + " =l add " + cur + ", 1");
+        emit("storel " + nextValue + ", " + counterSlot);
+        emit("jmp @" + condLbl);
+        emitLabel(endLbl);
+        popScope();
+        return;
+    }
+
     // iterable scope
     pushScope();
     std::string iterableSlot;
@@ -1310,6 +1416,9 @@ void Codegen::emitReturn(const Stmt& s) {
     } else {
         emit("ret");
     }
+    // Keep subsequent structured emitters well-formed when they append their
+    // branch/back-edge instructions after a return. This block is unreachable.
+    emitLabel(freshLabel("after_return"));
 }
 
 void Codegen::emitReleasesForDepth(int depth) {

@@ -1,0 +1,10 @@
+function label(score)
+    if score >= 50 then
+        return "pass"
+    else
+        return "fail"
+    end
+end
+
+choose = label
+print(choose(80))

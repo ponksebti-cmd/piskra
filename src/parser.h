@@ -23,6 +23,7 @@ private:
     // when true, identifiers followed by '{' are not parsed as struct literals
     // (used for loop/if/while brace blocks, whose header is an expression)
     bool noStructLit_ = false;
+    bool dynamicSyntax_ = false;
 
     // ---------- token utilities ----------
     const Token& peek() const { return tokens_[pos_]; }
@@ -53,6 +54,7 @@ private:
     Param parseParam();
     std::string parseTypeAnn();
     std::vector<StmtPtr> parseBlockContents();
+    std::vector<StmtPtr> parseUntil(const std::vector<std::string>& stops);
     std::vector<StmtPtr> parseBlock();
     StmtPtr parseStmt();
     StmtPtr parseLetStmt(Pos pos);
@@ -81,6 +83,8 @@ private:
     ExprPtr parsePostfix();
     ExprPtr parseAtom();
     ExprPtr parseArrayLit();
+    ExprPtr parseMapLit();
+    ExprPtr parseFunctionExpr();
     ExprPtr parseStructLit(const Token& nameToken);
     ExprPtr makeExpr(ExprKind k, Pos p);
     ExprPtr makeBinary(const std::string& op, ExprPtr a, ExprPtr b, Pos p);
