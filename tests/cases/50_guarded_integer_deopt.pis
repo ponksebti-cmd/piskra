@@ -1,0 +1,11 @@
+total = 0
+i = 0
+while i < 2 {
+    if i == 0 {
+        total += "!"
+    } else {
+        total += 2
+    }
+    i += 1
+}
+print(total, type(total))

@@ -1,0 +1,9 @@
+m = {}
+m["v"] = 7
+total = 0
+i = 0
+while i < 500000 {
+    total += m["v"]
+    i += 1
+}
+print(total)

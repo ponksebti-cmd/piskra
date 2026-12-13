@@ -55,17 +55,27 @@ Normal function arguments are deep-copied by default, including nested lists and
 
 Dynamic values, environments, and closures are currently retained until process exit to avoid reference cycles. List buffers and removed map entries are released when replaced or removed, but discarded values may accumulate in long-running processes until tracing collection is added.
 
-## Benchmark
+## Benchmarks
 
-`benchmarks/` includes a dynamic integer-loop workload, plus equivalent C and Python programs. Compile before timing; the comparison excludes compilation and is a microbenchmark, not a general language ranking. All versions print `998489507`.
+`benchmarks/` has a dynamic integer-loop example. `benchmarks/performance/` adds comparable scalar-loop, function-call, list, map, and string workloads in Piskra, C, and Python. Run the suite after `make`:
 
 ```sh
-./piskra compile benchmarks/integer_loop_dynamic.pis -o /tmp/piskra-dynamic
-cc -O2 benchmarks/integer_loop.c -o /tmp/integer-loop-c
-time /tmp/piskra-dynamic
-time /tmp/integer-loop-c
-time python3 benchmarks/integer_loop.py
+python3 benchmarks/performance/run.py --runs 7
 ```
+
+The runner compiles before timing, checks that all three programs print identical output, and reports median wall time across process runs (including startup and output, excluding compilation). These are focused microbenchmarks, not a general language ranking. The map's C comparison is a minimal one-entry struct lookup rather than a general-purpose hash map; the C function case deliberately keeps the helper call out-of-line. Results vary by machine.
+
+On the x86-64 sandbox (Debian 12.2 C compiler, CPython 3.11.2; seven runs), the latest medians were:
+
+| Workload | Piskra | C `-O2` | CPython | Output |
+| --- | ---: | ---: | ---: | ---: |
+| 5M integer recurrence | 27.46 ms | 14.26 ms | 392.87 ms | `992237507` |
+| 300K helper calls + arithmetic | 1.65 ms | 1.05 ms | 28.61 ms | `14399202` |
+| Build/sum 60K integer list | 3.42 ms | 1.01 ms | 10.25 ms | `2878839` |
+| 500K one-key map reads | 3.41 ms | 0.86 ms | 31.26 ms | `3500000` |
+| 6K repeated string appends | 0.91 ms | 0.85 ms | 8.01 ms | `6000` |
+
+Relative to the initial unoptimized measurements of these same local workloads, the targeted function-call, list, map, and string paths improved substantially (roughly 390x, 12x, 66x, and 12x respectively). The scalar recurrence is essentially unchanged and remains about 1.9x slower than C. Lists are still about 3.5x slower than the C array workload; map comparison is intentionally unusually favorable to C and Piskra remains about 3.9x slower there. String appends are now near this C implementation. These results do not mean the language is generally “close to C”: dynamic dispatch, broader map/list usage, allocation-heavy code, and cases that cannot safely use the specialization paths can still be much slower.
 
 ## Architecture
 

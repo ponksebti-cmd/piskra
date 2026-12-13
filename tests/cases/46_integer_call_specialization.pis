@@ -1,0 +1,11 @@
+function step(a, i) {
+    return a + i % 97
+}
+
+acc = 0
+i = 0
+while i < 1000 {
+    acc = step(acc, i)
+    i += 1
+}
+print(acc)
