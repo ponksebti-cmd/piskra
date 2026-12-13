@@ -79,9 +79,11 @@ Compiling intermediates:
 |------|--------------------------|
 | Values | numbers, strings, booleans, `nil`, lists, maps, functions |
 | Variables | types may change at runtime: `x = 5; x = "hi"` |
-| Functions | first-class functions, reassignable/nil-able function values, anonymous closures, higher-order calls |
-| Lists | heterogeneous `[10, "Ali", grade]`, 1-based indexing, `.add`, `.insert`, `.remove`, `.removeAt`, `.count` |
-| Maps | `{ name = "Ali" }`, bracket or dot access, `.remove`, `.count`, key/value iteration |
+| Functions | first-class functions, closures, arrow functions, variadics, extension methods with receiver references |
+| Lists | heterogeneous lists, 1-based indexing, mutation methods, nested/filtering list comprehensions |
+| Maps | dynamic-key maps, dot/bracket access, key/value iteration, dictionary comprehensions |
+| Iteration | `range()` and nested comprehension clauses with filters and pair unpacking |
+| Concurrency | native-thread `spawn`, `parallel`, and `await` |
 | Blocks | `function`, `if ... then`, `for ... do`, `end`; `and`, `or`, `not`; `--` comments |
 | Calls | parentheses for normal calls; `print value` and `print key, value` are also accepted |
 
