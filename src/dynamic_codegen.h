@@ -1,5 +1,6 @@
 #pragma once
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 #include "ast.h"
@@ -16,6 +17,8 @@ private:
     std::map<std::string, int> strings_;
     std::vector<const FuncDef*> functions_;
     std::vector<Loop> loops_;
+    std::set<std::string> nativeIntVars_;
+    std::map<std::string, std::string> nativeIntSlots_;
     std::string code_;
     std::string data_;
     int temp_ = 0;
@@ -27,6 +30,12 @@ private:
     void collectExpr(const Expr& expr);
     void collectStmts(const std::vector<StmtPtr>& stmts);
     std::string emitFunction(const FuncDef& fn);
+    void discoverNativeIntLocals(const FuncDef& fn);
+    bool isNativeIntExpr(const Expr& expr) const;
+    bool isNativeBoolExpr(const Expr& expr) const;
+    std::string nativeIntExpr(const Expr& expr);
+    std::string nativeBoolExpr(const Expr& expr);
+    bool needsChildEnvironment(const std::vector<StmtPtr>& stmts) const;
     std::string expr(const Expr& expr, const std::string& env);
     std::string comprehension(const Expr& expr, const std::string& env);
     void stmt(const Stmt& stmt, const std::string& env);

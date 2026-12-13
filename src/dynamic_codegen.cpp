@@ -66,6 +66,188 @@ std::string DynamicCodegen::argVector(const std::vector<std::string>& args) {
     return slots;
 }
 
+bool DynamicCodegen::isNativeIntExpr(const Expr& e) const {
+    if (e.kind == ExprKind::IntLit) return true;
+    if (e.kind == ExprKind::Ident) return nativeIntVars_.count(e.name) != 0;
+    if (e.kind == ExprKind::Paren) return isNativeIntExpr(*e.a);
+    if (e.kind == ExprKind::Unary) return (e.op == "-" || e.op == "~") && isNativeIntExpr(*e.a);
+    if (e.kind != ExprKind::Binary) return false;
+    if (e.op != "+" && e.op != "-" && e.op != "*" && e.op != "%" &&
+        e.op != "&" && e.op != "|" && e.op != "^" && e.op != "<<" && e.op != ">>") return false;
+    return isNativeIntExpr(*e.a) && isNativeIntExpr(*e.b);
+}
+
+bool DynamicCodegen::isNativeBoolExpr(const Expr& e) const {
+    if (e.kind != ExprKind::Binary || (e.op != "==" && e.op != "!=" && e.op != "<" &&
+        e.op != "<=" && e.op != ">" && e.op != ">=")) return false;
+    return isNativeIntExpr(*e.a) && isNativeIntExpr(*e.b);
+}
+
+std::string DynamicCodegen::nativeIntExpr(const Expr& e) {
+    if (e.kind == ExprKind::Paren) return nativeIntExpr(*e.a);
+    if (e.kind == ExprKind::IntLit) {
+        std::string value = temp(); emit(value + " =l copy " + std::to_string(e.intVal)); return value;
+    }
+    if (e.kind == ExprKind::Ident) {
+        std::string value = temp(); emit(value + " =l loadl " + nativeIntSlots_.at(e.name)); return value;
+    }
+    if (e.kind == ExprKind::Unary) {
+        std::string operand = nativeIntExpr(*e.a), value = temp();
+        if (e.op == "-") emit(value + " =l sub 0, " + operand);
+        else emit(value + " =l xor " + operand + ", -1");
+        return value;
+    }
+    std::string left = nativeIntExpr(*e.a), right = nativeIntExpr(*e.b), value = temp();
+    const std::string op = e.op == "+" ? "add" : e.op == "-" ? "sub" : e.op == "*" ? "mul" :
+                           e.op == "%" ? "rem" : e.op == "&" ? "and" : e.op == "|" ? "or" :
+                           e.op == "^" ? "xor" : e.op == "<<" ? "shl" : "shr";
+    emit(value + " =l " + op + " " + left + ", " + right);
+    return value;
+}
+
+std::string DynamicCodegen::nativeBoolExpr(const Expr& e) {
+    std::string left = nativeIntExpr(*e.a), right = nativeIntExpr(*e.b), value = temp();
+    const std::string op = e.op == "==" ? "ceql" : e.op == "!=" ? "cnel" : e.op == "<" ? "csltl" :
+                           e.op == "<=" ? "cslel" : e.op == ">" ? "csgtl" : "csgel";
+    emit(value + " =l " + op + " " + left + ", " + right);
+    return value;
+}
+
+void DynamicCodegen::discoverNativeIntLocals(const FuncDef& fn) {
+    // Keep proven integer-only locals unboxed in QBE slots. The scan rejects
+    // captures, global reflection, asynchronous access, shadowing, and any
+    // assignment that could change the value type; those cases use PValue.
+    nativeIntVars_.clear(); nativeIntSlots_.clear();
+    auto integerSeed = [](const Expr& e) {
+        return e.kind == ExprKind::IntLit || (e.kind == ExprKind::Unary && e.op == "-" && e.a && e.a->kind == ExprKind::IntLit);
+    };
+    for (const auto& stmt : fn.body)
+        if (stmt->kind == StmtKind::Assign && stmt->target && stmt->target->kind == ExprKind::Ident &&
+            stmt->expr && integerSeed(*stmt->expr)) nativeIntVars_.insert(stmt->target->name);
+
+    static const std::set<std::string> builtins = {"print", "puts", "range", "len", "str", "int", "float", "push", "pop", "type", "globals"};
+    for (const auto& param : fn.params) nativeIntVars_.erase(param.name);
+    for (const auto& builtin : builtins) nativeIntVars_.erase(builtin);
+    for (const auto& function : program_.funcs) nativeIntVars_.erase(function.name);
+
+    bool observesEnvironment = false;
+    std::function<void(const Expr&, const FuncDef&, bool)> visitExpr;
+    std::function<void(const std::vector<StmtPtr>&, const FuncDef&, bool)> visitStmts;
+    visitExpr = [&](const Expr& e, const FuncDef& owner, bool inClosure) {
+        if (e.kind == ExprKind::Ident) {
+            if (e.name == "globals") observesEnvironment = true;
+            if ((&owner != &fn || inClosure) && nativeIntVars_.count(e.name)) nativeIntVars_.erase(e.name);
+        }
+        if (e.kind == ExprKind::Unary && (e.op == "spawn" || e.op == "parallel")) observesEnvironment = true;
+        if (e.kind == ExprKind::Call && e.a && e.a->kind == ExprKind::Field &&
+            e.a->a && e.a->a->kind == ExprKind::Ident) nativeIntVars_.erase(e.a->a->name);
+        for (const auto& clause : e.comprehension)
+            for (const auto& target : clause.targets) nativeIntVars_.erase(target);
+        if (e.a) visitExpr(*e.a, owner, inClosure);
+        if (e.b) visitExpr(*e.b, owner, inClosure);
+        for (const auto& arg : e.args) if (arg) visitExpr(*arg, owner, inClosure);
+        for (const auto& clause : e.comprehension) {
+            if (clause.iterable) visitExpr(*clause.iterable, owner, inClosure);
+            for (const auto& filter : clause.filters) if (filter) visitExpr(*filter, owner, inClosure);
+        }
+        for (const auto& part : e.strParts) if (part.expr) visitExpr(*part.expr, owner, inClosure);
+        if (e.function) visitStmts(e.function->body, owner, true);
+    };
+    visitStmts = [&](const std::vector<StmtPtr>& stmts, const FuncDef& owner, bool inClosure) {
+        for (const auto& stmt : stmts) {
+            if (stmt->kind == StmtKind::For) {
+                nativeIntVars_.erase(stmt->name);
+                if (!stmt->name2.empty()) nativeIntVars_.erase(stmt->name2);
+            }
+            if (stmt->kind == StmtKind::Destructure)
+                for (const auto& name : stmt->names) nativeIntVars_.erase(name);
+            if (stmt->expr) visitExpr(*stmt->expr, owner, inClosure);
+            if (stmt->expr2) visitExpr(*stmt->expr2, owner, inClosure);
+            if (stmt->target) visitExpr(*stmt->target, owner, inClosure);
+            visitStmts(stmt->body, owner, inClosure);
+            visitStmts(stmt->elseBody, owner, inClosure);
+        }
+    };
+    for (const auto& function : program_.funcs) visitStmts(function.body, function, false);
+    if (observesEnvironment) { nativeIntVars_.clear(); return; }
+
+    bool changed = true;
+    while (changed) {
+        const size_t oldSize = nativeIntVars_.size();
+        std::function<void(const std::vector<StmtPtr>&)> validateWrites;
+        validateWrites = [&](const std::vector<StmtPtr>& stmts) {
+            for (const auto& stmt : stmts) {
+                if ((stmt->kind == StmtKind::Assign || stmt->kind == StmtKind::CompoundAssign) &&
+                    stmt->target && stmt->target->kind == ExprKind::Ident && nativeIntVars_.count(stmt->target->name)) {
+                    const bool allowedCompound = stmt->kind == StmtKind::Assign || stmt->op == "+=" || stmt->op == "-=" ||
+                        stmt->op == "*=" || stmt->op == "%=" || stmt->op == "&=" || stmt->op == "|=" ||
+                        stmt->op == "^=" || stmt->op == "<<=" || stmt->op == ">>=";
+                    if (!allowedCompound || !stmt->expr || !isNativeIntExpr(*stmt->expr)) nativeIntVars_.erase(stmt->target->name);
+                }
+                validateWrites(stmt->body); validateWrites(stmt->elseBody);
+            }
+        };
+        validateWrites(fn.body);
+        changed = nativeIntVars_.size() != oldSize;
+    }
+    if (nativeIntVars_.empty()) return;
+
+    std::set<std::string> initialized;
+    std::function<bool(const Expr&, const std::set<std::string>&)> readsUninitialized;
+    std::function<bool(const std::vector<StmtPtr>&, std::set<std::string>&)> validateOrder;
+    readsUninitialized = [&](const Expr& e, const std::set<std::string>& ready) {
+        if (e.kind == ExprKind::Ident && nativeIntVars_.count(e.name) && !ready.count(e.name)) return true;
+        if (e.a && readsUninitialized(*e.a, ready)) return true;
+        if (e.b && readsUninitialized(*e.b, ready)) return true;
+        for (const auto& arg : e.args) if (arg && readsUninitialized(*arg, ready)) return true;
+        for (const auto& clause : e.comprehension) {
+            if (clause.iterable && readsUninitialized(*clause.iterable, ready)) return true;
+            for (const auto& filter : clause.filters) if (filter && readsUninitialized(*filter, ready)) return true;
+        }
+        for (const auto& part : e.strParts) if (part.expr && readsUninitialized(*part.expr, ready)) return true;
+        return false;
+    };
+    validateOrder = [&](const std::vector<StmtPtr>& stmts, std::set<std::string>& ready) {
+        for (const auto& stmt : stmts) {
+            if (stmt->kind == StmtKind::Assign || stmt->kind == StmtKind::CompoundAssign) {
+                const bool nativeTarget = stmt->target && stmt->target->kind == ExprKind::Ident && nativeIntVars_.count(stmt->target->name);
+                if ((nativeTarget && stmt->kind == StmtKind::CompoundAssign && !ready.count(stmt->target->name)) ||
+                    (stmt->expr && readsUninitialized(*stmt->expr, ready))) return false;
+                if (nativeTarget) ready.insert(stmt->target->name);
+            } else if (stmt->kind == StmtKind::If) {
+                if (readsUninitialized(*stmt->expr, ready)) return false;
+                auto yes = ready, no = ready;
+                if (!validateOrder(stmt->body, yes) || !validateOrder(stmt->elseBody, no)) return false;
+                std::set<std::string> merged;
+                for (const auto& name : yes) if (no.count(name)) merged.insert(name);
+                ready.swap(merged);
+            } else if (stmt->kind == StmtKind::While) {
+                if (readsUninitialized(*stmt->expr, ready)) return false;
+                auto body = ready;
+                if (!validateOrder(stmt->body, body)) return false;
+            } else {
+                if (stmt->expr && readsUninitialized(*stmt->expr, ready)) return false;
+                if (stmt->expr2 && readsUninitialized(*stmt->expr2, ready)) return false;
+                auto body = ready;
+                if (!validateOrder(stmt->body, body)) return false;
+                auto alternate = ready;
+                if (!validateOrder(stmt->elseBody, alternate)) return false;
+            }
+        }
+        return true;
+    };
+    if (!validateOrder(fn.body, initialized)) { nativeIntVars_.clear(); return; }
+}
+
+bool DynamicCodegen::needsChildEnvironment(const std::vector<StmtPtr>& stmts) const {
+    for (const auto& stmt : stmts) {
+        if (stmt->kind == StmtKind::Assign || stmt->kind == StmtKind::CompoundAssign) {
+            if (!stmt->target || stmt->target->kind != ExprKind::Ident || !nativeIntVars_.count(stmt->target->name)) return true;
+        } else if (stmt->kind == StmtKind::Destructure || stmt->kind == StmtKind::For) return true;
+    }
+    return false;
+}
+
 std::string DynamicCodegen::comprehension(const Expr& e, const std::string& env) {
     const bool dictionary = e.kind == ExprKind::DictComp;
     const std::string result = temp();
@@ -153,7 +335,12 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
             emit(out + " =l copy " + combined); return out;
         }
         case ExprKind::Ident: {
-            emit(out + " =l call $p_env_get(l " + env + ", l " + dataString(e.name) + ")"); return out;
+            auto native = nativeIntSlots_.find(e.name);
+            if (native != nativeIntSlots_.end()) {
+                std::string raw = temp(); emit(raw + " =l loadl " + native->second);
+                emit(out + " =l call $p_int(l " + raw + ")");
+            } else emit(out + " =l call $p_env_get(l " + env + ", l " + dataString(e.name) + ")");
+            return out;
         }
         case ExprKind::Paren: return expr(*e.a, env);
         case ExprKind::ArrayLit: {
@@ -208,6 +395,14 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
             emit(out + " =l call $" + fn + "(l " + a + ")"); return out;
         }
         case ExprKind::Binary: {
+            if (isNativeIntExpr(e)) {
+                std::string raw = nativeIntExpr(e);
+                emit(out + " =l call $p_int(l " + raw + ")"); return out;
+            }
+            if (isNativeBoolExpr(e)) {
+                std::string raw = nativeBoolExpr(e);
+                emit(out + " =l call $p_bool(l " + raw + ")"); return out;
+            }
             if (e.op == "&&" || e.op == "and" || e.op == "||" || e.op == "or") {
                 std::string lhs = expr(*e.a, env), truth = temp(), slot = temp();
                 std::string rhsLabel = label("logic_rhs"), shortLabel = label("logic_short"), join = label("logic_join");
@@ -263,7 +458,7 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
                 } else receiver = expr(*field.a, env);
                 std::vector<std::string> args;
                 for (const auto& a : e.args) {
-                    if (!nativeMethod && a->kind == ExprKind::Ident) {
+                    if (!nativeMethod && a->kind == ExprKind::Ident && !nativeIntSlots_.count(a->name)) {
                         std::string ref = temp(); emit(ref + " =l call $p_ref(l " + env + ", l " + dataString(a->name) + ")"); args.push_back(ref);
                     } else args.push_back(expr(*a, env));
                 }
@@ -281,7 +476,7 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
             std::string callee = e.a ? expr(*e.a, env) : expr(e, env);
             std::vector<std::string> args;
             for (const auto& a : e.args) {
-                if (a->kind == ExprKind::Ident) {
+                if (a->kind == ExprKind::Ident && !nativeIntSlots_.count(a->name)) {
                     std::string ref = temp(); emit(ref + " =l call $p_ref(l " + env + ", l " + dataString(a->name) + ")"); args.push_back(ref);
                 } else args.push_back(expr(*a, env));
             }
@@ -311,6 +506,19 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
             break;
         }
         case StmtKind::Assign: case StmtKind::CompoundAssign: {
+            if (s.target && s.target->kind == ExprKind::Ident && nativeIntSlots_.count(s.target->name) && isNativeIntExpr(*s.expr)) {
+                std::string value = nativeIntExpr(*s.expr);
+                if (s.kind == StmtKind::CompoundAssign) {
+                    std::string old = temp(); emit(old + " =l loadl " + nativeIntSlots_.at(s.target->name));
+                    const std::string op = s.op.substr(0, s.op.size() - 1);
+                    const std::string inst = op == "+" ? "add" : op == "-" ? "sub" : op == "*" ? "mul" :
+                                             op == "%" ? "rem" : op == "&" ? "and" : op == "|" ? "or" :
+                                             op == "^" ? "xor" : op == "<<" ? "shl" : "shr";
+                    std::string combined = temp(); emit(combined + " =l " + inst + " " + old + ", " + value); value = combined;
+                }
+                emit("storel " + value + ", " + nativeIntSlots_.at(s.target->name));
+                break;
+            }
             std::string value = expr(*s.expr, env);
             if (s.kind == StmtKind::CompoundAssign) {
                 std::string old;
@@ -333,16 +541,21 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
             break;
         }
         case StmtKind::If: {
-            std::string cond=expr(*s.expr,env),truth=temp();emit(truth+" =l call $p_truthy(l "+cond+")");
+            std::string truth;
+            if (isNativeBoolExpr(*s.expr)) truth = nativeBoolExpr(*s.expr);
+            else { std::string cond=expr(*s.expr,env);truth=temp();emit(truth+" =l call $p_truthy(l "+cond+")"); }
             std::string yes=label("if_yes"),no=label("if_no"),join=label("if_join");emit("jnz "+truth+", @"+yes+", @"+no);emitLabel(yes);
-            std::string child=temp();emit(child+" =l call $p_env_new(l "+env+")");block(s.body,child);emit("jmp @"+join);emitLabel(no);
-            if(!s.elseBody.empty()){std::string other=temp();emit(other+" =l call $p_env_new(l "+env+")");block(s.elseBody,other);}
+            std::string child=env;if(needsChildEnvironment(s.body)){child=temp();emit(child+" =l call $p_env_new(l "+env+")");}block(s.body,child);emit("jmp @"+join);emitLabel(no);
+            if(!s.elseBody.empty()){std::string other=env;if(needsChildEnvironment(s.elseBody)){other=temp();emit(other+" =l call $p_env_new(l "+env+")");}block(s.elseBody,other);}
             emit("jmp @"+join);emitLabel(join);break;
         }
         case StmtKind::While: {
             std::string cond=label("while_cond"),body=label("while_body"),end=label("while_end");emit("jmp @"+cond);emitLabel(cond);
-            std::string value=expr(*s.expr,env),truth=temp();emit(truth+" =l call $p_truthy(l "+value+")");emit("jnz "+truth+", @"+body+", @"+end);emitLabel(body);
-            std::string child=temp();emit(child+" =l call $p_env_new(l "+env+")");loops_.push_back({cond,end});block(s.body,child);loops_.pop_back();emit("jmp @"+cond);emitLabel(end);break;
+            std::string truth;
+            if (isNativeBoolExpr(*s.expr)) truth=nativeBoolExpr(*s.expr);
+            else { std::string value=expr(*s.expr,env);truth=temp();emit(truth+" =l call $p_truthy(l "+value+")"); }
+            emit("jnz "+truth+", @"+body+", @"+end);emitLabel(body);
+            std::string child=env;if(needsChildEnvironment(s.body)){child=temp();emit(child+" =l call $p_env_new(l "+env+")");}loops_.push_back({cond,end});block(s.body,child);loops_.pop_back();emit("jmp @"+cond);emitLabel(end);break;
         }
         case StmtKind::For: {
             if(s.numericFor){
@@ -362,13 +575,14 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
         }
         case StmtKind::Break: if(!loops_.empty()){emit("jmp @"+loops_.back().end);emitLabel(label("after_break"));} break;
         case StmtKind::Continue: if(!loops_.empty()){emit("jmp @"+loops_.back().cont);emitLabel(label("after_continue"));} break;
-        case StmtKind::Block: {std::string child=temp();emit(child+" =l call $p_env_new(l "+env+")");block(s.body,child);break;}
+        case StmtKind::Block: {std::string child=env;if(needsChildEnvironment(s.body)){child=temp();emit(child+" =l call $p_env_new(l "+env+")");}block(s.body,child);break;}
         default: break;
     }
 }
 
 std::string DynamicCodegen::emitFunction(const FuncDef& fn) {
     auto found=functionIds_.find(&fn);if(found==functionIds_.end())return "";
+    discoverNativeIntLocals(fn);
     code_.clear();temp_=0;label_=0;loops_.clear();scope_=0;
     const int id=found->second;
     code_="function l $piskra_fn_"+std::to_string(id)+"(l %captured, l %argc, l %argv) {\n@start\n";
@@ -376,6 +590,7 @@ std::string DynamicCodegen::emitFunction(const FuncDef& fn) {
     if (program_.scriptMode && fn.name == "main") emit(env + " =l copy %captured");
     else emit(env+" =l call $p_env_new(l %captured)");
     for(size_t i=0;i<fn.params.size();++i){std::string value=temp();emit(value+" =l call $p_arg(l %argv, l "+std::to_string(i)+", l %argc)");emit("call $p_env_define_param(l "+env+", l "+dataString(fn.params[i].name)+", l "+value+", l "+(fn.params[i].byReference?"1":"0")+")");}
+    for (const auto& name : nativeIntVars_) { std::string slot=temp();emit(slot+" =l alloc8 8");nativeIntSlots_[name]=slot; }
     if(fn.variadic){std::string rest=temp(),slot=temp();emit(rest+" =l call $p_list()");emit(slot+" =l alloc8 8");std::string start=temp();emit(start+" =l copy "+std::to_string(fn.params.size()));emit("storel "+start+", "+slot);std::string cond=label("vararg_cond"),bodyLabel=label("vararg_body"),end=label("vararg_end");emit("jmp @"+cond);emitLabel(cond);std::string i=temp(),cmp=temp();emit(i+" =l loadl "+slot);emit(cmp+" =l csltl "+i+", %argc");emit("jnz "+cmp+", @"+bodyLabel+", @"+end);emitLabel(bodyLabel);std::string value=temp();emit(value+" =l call $p_arg(l %argv, l "+i+", l %argc)");emit("call $p_list_add(l "+rest+", l "+value+")");std::string next=temp();emit(next+" =l add "+i+", 1");emit("storel "+next+", "+slot);emit("jmp @"+cond);emitLabel(end);emit("call $p_env_define(l "+env+", l "+dataString("...") + ", l "+rest+")");}
     block(fn.body,env);emitLabel("exit");emit("ret 0");code_+="}\n\n";return code_;
 }

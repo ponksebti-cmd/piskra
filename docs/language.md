@@ -152,7 +152,7 @@ print(s)                          # prints a string without newline prefix
 - Calling a non-function (including `nil`) is a runtime error.
 
 ## Runtime and compilation
-Lua-style programs lower to QBE IL that calls operations over tagged `PValue` objects. QBE emits native assembly, which is linked with the C runtime using the platform C compiler; the source program is never translated to C. This is compiled code, not a bytecode interpreter. Closures hold references to lexical environments, so captured variables remain mutable.
+Lua-style programs lower to QBE IL that calls operations over tagged `PValue` objects. QBE emits native assembly, which is linked with the C runtime using the platform C compiler; the source program is never translated to C. This is compiled code, not a bytecode interpreter. For simple locals proven to stay integers and not be exposed through closures or `globals()`, the compiler can use native integer slots and arithmetic instead of boxed runtime values. Other expressions keep the general tagged-value path. Closures hold references to lexical environments, so captured variables remain mutable.
 
 Dynamic allocations use a process-lifetime arena and are reclaimed on process exit. This naturally handles cycles between maps and closures, but long-running, allocation-heavy programs currently retain unreachable objects until exit. Both language modes use QBE for native code generation; brace-style programs additionally use compiler-managed reference counting.
 

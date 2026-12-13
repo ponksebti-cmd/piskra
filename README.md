@@ -89,6 +89,23 @@ Compiling intermediates:
 
 The original statically inferred brace syntax remains available and compiles through QBE. Lua-style scripts use tagged dynamic values, a scoped environment, native function pointers/closures, and dynamically typed lists/maps.
 
+### Reproducible integer-loop benchmark
+
+The `benchmarks/` directory contains equivalent dynamic Piskra, static Piskra, C, and Python integer-loop programs. Compile the Piskra programs and C counterpart before timing; the reported runtime comparison excludes compilation:
+
+```sh
+./piskra compile benchmarks/integer_loop_dynamic.pis -o /tmp/piskra-dynamic
+./piskra compile benchmarks/integer_loop_static.pis -o /tmp/piskra-static
+cc -O2 benchmarks/integer_loop.c -o /tmp/integer-loop-c
+
+time /tmp/piskra-dynamic
+time /tmp/piskra-static
+time /tmp/integer-loop-c
+time python3 benchmarks/integer_loop.py
+```
+
+All implementations should print `998489507`. Results vary by hardware and are only a microbenchmark; use it to catch regressions in integer-heavy dynamic code, not as a general language ranking.
+
 ### Dynamic examples
 
 ```pis
@@ -111,6 +128,7 @@ print items.count
 - Assigning `nil` to a variable or function is allowed. Calling `nil` is a runtime error.
 - `type(value)` returns a type name, and `globals()` returns a live map view of the global variables; indexing or assigning through the view reads or updates those globals.
 - Python-style list and dictionary comprehensions support nested `for` clauses, multiple `if` filters, and pair unpacking, for example `[n * n for n in range(10) if n % 2 == 0]` and `{name: score * 2 for name, score in scores if score > 0}`. `range()` accepts one to three arguments with Python's exclusive-stop behavior. Comprehension targets stay scoped to the expression.
+- Simple integer-only locals that are not exposed through closures or `globals()` can use native integer slots and arithmetic in dynamic mode; other values retain the general tagged runtime path.
 - Normal function arguments are deep-copied by default, including nested lists and maps. Extension methods declared with a leading dot (for example `function .addSymbol(self, symbol) { self += symbol }`) pass their receiver by reference so mutations affect the original value.
 - Dynamic blocks accept `{ ... }` for functions, `if`/`else`, and loops; the existing `then`/`do`/`end` form remains supported. Both `let` and `var` declarations are removed; use bare assignments such as `x = value`. Arrow functions (`x => x + 1`, `(x, y) => x + y`) and variadic functions (`function welcome(...)`) are supported.
 - `spawn call(...)` and `parallel call(...)` launch native threads and return task handles; `await task` waits for and returns the result. Async calls copy their arguments.
