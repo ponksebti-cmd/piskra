@@ -1,28 +1,20 @@
-# Piskra — language reference
+# Piskra language reference
 
-Comments start with `--` (Lua-style); `#` remains accepted for existing programs.
+Piskra has one language model: dynamically typed runtime values. Comments start with `--`; `#` is also accepted.
 
-## Values
-Lua-style programs use tagged runtime values: numbers, strings, booleans, `nil`, lists, maps, and functions. A variable can hold any of them and can change type while the program runs. The legacy brace syntax still uses statically inferred `Int`, `Float`, `Bool`, `String`, homogeneous arrays, and annotated structs.
+## Values and variables
 
-## Variables
-- `name = value` — Lua-like first assignment creates a mutable local.
-- `let name = value` — immutable binding.
-- `var name = value` — mutable binding.
-- In Lua-style programs, `name = value` creates a variable and later assignments may change its type (`x = 5; x = "hi"`).
-- The legacy brace mode also accepts `let` and `var`; there the inferred type stays fixed and reassignment to another type is a compile-time error.
-
-## Scripts (no `main` required)
-Top-level statements execute in order. Piskra wraps them in a generated entry point, so a small program can just be:
+Values include numbers, strings, booleans, `nil`, lists, maps, and functions. Bindings are created by assignment and may be rebound to any value:
 
 ```pis
-name = "Piskra"
-print("Hello, " + name + "!")
+value = 5
+value = "five"
 ```
 
-You can still use `def main()` when you want an explicit entry point. Do not combine it with top-level executable statements.
+There are no `let` or `var` declaration keywords. Top-level statements execute in order and are wrapped in a generated entry point. You may instead define `def main() { ... }` or `function main() ... end`; do not combine an explicit `main` with top-level executable statements.
 
 ## Control flow
+
 Lua-style blocks use `then`/`do` and close with `end`:
 
 ```pis
@@ -38,94 +30,56 @@ for item in items do
     print(item)
 end
 
-for _ = 1, 5 do
-    print("done")
+for i = 1, 5 do
+    print(i)
 end
 ```
 
-- `if cond then ... else if ... else ... end`
-- `while cond do ... end`
-- `for x in array do ... end`
-- Numeric loops: `for i = start, finish do ... end` (inclusive, step is `1`)
-- `_` may be used to ignore the numeric loop counter.
-- `and`, `or`, and `not` are logical operators. `!=`, `>`, `<`, `<=`, and `>=` are supported.
-- `break` / `continue` inside loops
-- The original `{ ... }`, `&&`, `||`, and `!` spellings remain accepted.
+`while cond do ... end`, `break`, `continue`, and braces (`if cond { ... }`) are also supported. Logical operators include `and`, `or`, `not` and `&&`, `||`, `!` spellings.
 
-## Functions
+## Functions and concurrency
+
 ```pis
-function name(param, other)
-    return param
+function greet(name)
+    return "Hello, " .. name
 end
+
+double = x => x * 2
+add = (x, y) => x + y
 ```
-- `function` is the Lua-style spelling; legacy `def name(...) { ... }` is also accepted.
-- In Lua-style mode, params are ordinary dynamic values; annotations are optional and runtime values may change type.
-- Functions are values: `op = plus_one`, `op(4)`, `apply(plus_one, 4)`, and anonymous `function(value) ... end` closures work.
-- Closures capture their environment, and functions can be stored in lists/maps, passed, returned, nulled, and rebound.
-- The legacy brace mode continues to infer and check concrete function signatures at compile time.
-- `main` is optional. Top-level statements are wrapped into a generated entry point; alternatively, define `def main() { … }`.
-- `break`/`continue` inside `if`/`else` branches still emits the rest of the loop body — that's correct, just slightly verbose.
 
-## Lists and maps (Lua-style dynamic mode)
-- `[10, "Ali", grade]` creates a heterogeneous, growable list.
-- List indices start at `1`; `items[1]` reads/writes the first item.
-- `items.add(value)`, `items.insert(index, value)`, `items.remove(value)`, and `items.removeAt(index)` mutate a list. `items.count` returns its length. `insert(0, value)` inserts at the front.
-- `{ name = "Ali", age = 20 }` creates a map. Keys may be strings, numbers, or booleans; `nil` keys are rejected.
-- Read/write with `user["name"]`, or use `user.name` for string keys. `user.remove(key)` and `user.count` are available.
-- `for value in items do ... end` iterates list values. `for key, value in user ... end` iterates map entries in insertion order.
-- The legacy brace compiler still provides homogeneous, zero-based `Array<T>` values.
+Functions are first-class, closures capture mutable lexical environments, and variadic functions accept `...`. Normal function arguments are copied (including nested lists and maps). Extension methods declared with a leading dot, such as `function .addSymbol(self, symbol) ... end`, receive their receiver by reference. Functions may be declared with `function` or the compatible `def name(...) { ... }` form. Type annotations, where present in existing brace-form programs, do not create a static mode or change runtime typing.
 
-## Structs
+`spawn` and `parallel` start native worker threads and return task handles; `await` waits and returns a result. Task arguments are copied, output and shared runtime operations are synchronized, and unawaited tasks are joined during shutdown.
+
 ```pis
-struct Point {
-    x: Int,
-    y: Float,
-}
+function work(n)
+    return n * 2
+end
+task = spawn work(21)
+print(await task)
 ```
-- Field annotations are required and must match the literal.
-- Field access: `p.x`
-- Assignment: `p.x = 1` (allowed on `var` structs)
-- Struct literals: `Point { x: 1, y: 2 }`
-- Structs are heap-allocated value objects; assigning a struct into a
-  variable **deep-copies** it (String/Array fields retain).
 
-## Strings
-```pis
-let s = "Hello, {name}!"          # interpolated
-let t = "a" + "b"                 # concat (auto-stringify mixed operands)
-print(s)                          # prints a string without newline prefix
-```
-- Interpolation syntax: `{expr}` — the expression must be String/Int/Float/Bool.
-- Escape: `{{` and `}}` for literal braces.
-- `str(x)` — convert any scalar to a string
-- `len(s)` — character count
-- Indexing strings is **not** supported in v1
+## Lists and maps
 
-## Operators
-| Prec | Operators |
-|------|-----------|
-| 1 | `==` `!=` |
-| 2 | `<` `>` `<=` `>=` |
-| 3 | `<<` `>>` |
-| 4 | `&` |
-| 5 | `^` |
-| 6 | `|` |
-| 7 | `+` `-` |
-| 8 | `*` `/` `%` |
+- `[10, "Ali", nil]` creates a heterogeneous list. List indexes start at `1`; `insert(0, value)` inserts at the front.
+- Python-style comprehensions support nested clauses, filters, and pair unpacking: `[n * n for n in range(10) if n % 2 == 0]`.
+- Dictionary comprehensions use `{key_expr: value_expr for ...}`.
+- `range(stop)`, `range(start, stop)`, and `range(start, stop, step)` produce lists; stop is exclusive and step can be negative.
+- Maps accept string, numeric, and boolean keys (not `nil`), preserve insertion order, and support both `item["name"]` and `item.name` access.
+- `for value in items` iterates list values; `for key, value in map` iterates map entries.
+- Lists and maps expose mutation helpers including `insert`, `remove`, `removeAt`, and `pop`; `.count` returns size.
 
-- `&&` `||` — logical (both sides are evaluated)
-- `=`, `+=`, `-=`, `*=`, `/=`, `%=`
-- `!` `~` `-` (unary)
+## Strings, operators, and built-ins
 
-## Built-ins and calls
-- Calls use parentheses: `grade(score)`. For convenience, `print value` and `print key, value` are also accepted.
-- `print` accepts any number of values and separates them with tabs. `print`, `len`, `str`, `int`, and `float` are ordinary function values in dynamic mode and can be rebound.
-- Calling a non-function (including `nil`) is a runtime error.
+Strings support interpolation (`"Hello, {name}!"`), concatenation via `..` or `+`, and `str(value)`. `len`, `int`, `float`, `type`, `globals`, `print`, and `puts` are ordinary runtime functions and can be rebound. `type(value)` returns a runtime type name; `globals()` is a live map view. Calling a non-function is a runtime error.
 
-## Runtime and compilation
-Lua-style programs lower to QBE IL that calls operations over tagged `PValue` objects. QBE emits native assembly, which is linked with the C runtime using the platform C compiler; the source program is never translated to C. This is compiled code, not a bytecode interpreter. Closures hold references to lexical environments, so captured variables remain mutable.
+Arithmetic and comparison operators include `+ - * / %`, `== != < <= > >=`, bitwise `& | ^ ~`, and shifts `<< >>`. Compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`) are supported.
 
-Dynamic allocations use a process-lifetime arena and are reclaimed on process exit. This naturally handles cycles between maps and closures, but long-running, allocation-heavy programs currently retain unreachable objects until exit. Both language modes use QBE for native code generation; brace-style programs additionally use compiler-managed reference counting.
+## Compilation and optimization
 
-## Examples
-See `examples/` for runnable programs (hello, fizzbuzz, fibonacci, structs).
+`.pis → lexer/parser → dynamic AST → QBE IL → native assembly + tagged-value runtime`
+
+Programs are compiled to native x86-64 or ARM64 code via QBE; there is no bytecode interpreter and no static-language compiler path. For integer-only locals that cannot be observed through closures or reflection, the compiler may use native integer slots internally. All other values take the boxed dynamic path, preserving runtime behavior. Dynamic allocations are retained until process exit to avoid reference cycles; long-running programs may retain unreachable values until shutdown.
+
+`piskra check file.pis` performs a syntax check. Runtime name resolution and type behavior are dynamic.

@@ -1,0 +1,5 @@
+functions = []
+for value in [1, 2] {
+    push(functions, function() { return value })
+}
+print(functions[1](), functions[2]())

@@ -1,12 +1,12 @@
 def main() {
-    let x = 1.5 + 2.25
+    x = 1.5 + 2.25
     print(x)
-    let y = 1.5 * 2
+    y = 1.5 * 2
     print(y)
-    let z = 3 / 2
+    z = 3 / 2
     print(z)
-    let w = 1
-    let v = w + 0.5
+    w = 1
+    v = w + 0.5
     print(v)
     return 0
 }

@@ -1,1 +1,0 @@
-error: operands of '*' must be Int and Float (got Int and String)

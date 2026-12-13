@@ -1,0 +1,9 @@
+# Dynamic integer loop benchmark. Run with the C and Python
+# counterparts using the same one-million-iteration recurrence.
+acc = 0
+i = 0
+while i < 1000000 {
+    acc = (acc + i * 3) % 1000000007
+    i += 1
+}
+print(acc)

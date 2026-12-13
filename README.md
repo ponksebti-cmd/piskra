@@ -1,187 +1,86 @@
 # Piskra
 
-Piskra is a small compiled language with two native compilation paths: a
-statically inferred brace syntax and a Lua-style dynamic syntax, both lowered
-through QBE to native code. Dynamic programs link against a tagged-value C runtime.
-
-- **Easy** — scripts need no `main`, declarations, or written type annotations
-- **Dynamic** — values can change type; lists, maps, functions, and closures are runtime values
-- **Compiled** — both paths produce native executables; there is no bytecode VM
+Piskra is a small **dynamically typed** language compiled to native code. It has one language model: values keep their runtime types, variables may be rebound to values of other types, and collections can hold mixed values. The compiler lowers programs through QBE and links a tagged-value C runtime; there is no interpreter or selectable static mode.
 
 ## Quickstart
 
 Requires a C compiler (`cc`/`clang`) and a C++17 toolchain (`g++` or `clang++`).
 
 ```sh
-make                 # builds QBE (first time only, needs network) + piskra
+make                 # builds QBE (first time only) + piskra
 ./piskra run examples/hello.pis
+make test
 ```
 
-Expected output:
+The first `make` downloads and builds the pinned QBE backend, so it needs a network connection. QBE targets x86-64 and ARM64; on Apple silicon Piskra also handles QBE's Mach-O global-address relocations.
 
-```
-Hello, Piskra!
-```
-
-### macOS
-
-No Xcode IDE is required. Homebrew GCC's commands are versioned; replace the
-`15` below with the suffix installed on your Mac (for example, `gcc-14` and
-`g++-14`):
-
-```sh
-export CC=gcc-15
-export CXX=g++-15
-make
-./piskra run examples/grade.pis
-```
-
-The first `make` downloads and builds the pinned QBE backend, so it needs a
-network connection. `CC` is also used when linking Piskra programs against the
-runtime. The driver selects QBE's macOS assembly format and native target on
-both Intel and Apple silicon Macs.
-
-### Build from scratch
-
-```sh
-make           # = make piskra
-make qbe       # just the QBE backend (downloads a pinned QBE and builds it)
-make test      # builds the compiler and runs the test suite
-make clean
-```
-
-`make piskra` compiles the frontend (`src/`) but re-builds QBE if missing.
-
-`./piskra` is the driver. It looks for the QBE binary in this order:
-`$QBE_BIN` → `.qbe-build/qbe/qbe` (built by `tools/make_qbe.sh`) →
-`qbe` on your PATH.
+`./piskra` finds QBE via `$QBE_BIN`, `.qbe-build/qbe/qbe`, or `PATH`.
 
 ## Usage
 
 ```sh
-./piskra run examples/grade.pis         # Lua-style dynamic script
-./piskra run examples/fizzbuzz.pis      # legacy brace-style program
-./piskra compile examples/hello.pis     # compile to hello.out
-./piskra compile -o main examples/hello.pis
-./piskra check examples/hello.pis       # parse + typecheck only
+./piskra run examples/grade.pis
+./piskra compile examples/hello.pis -o hello
+./piskra check examples/hello.pis  # syntax check
 ./piskra help
 ```
 
-Compiling intermediates:
+`compile` accepts `--ssa <file> --keep-ssa` to preserve QBE intermediate files. `check` validates parsing only; runtime name and type behavior is dynamic.
 
-```sh
-./piskra compile examples/hello.pis --ssa out.ssa --keep-ssa   # keep .ssa and .s
-```
+## Language features
 
-## Features
-
-| Area | Dynamic Lua-style syntax |
-|------|--------------------------|
-| Values | numbers, strings, booleans, `nil`, lists, maps, functions |
-| Variables | types may change at runtime: `x = 5; x = "hi"` |
-| Functions | first-class functions, reassignable/nil-able function values, anonymous closures, higher-order calls |
-| Lists | heterogeneous `[10, "Ali", grade]`, 1-based indexing, `.add`, `.insert`, `.remove`, `.removeAt`, `.count` |
-| Maps | `{ name = "Ali" }`, bracket or dot access, `.remove`, `.count`, key/value iteration |
-| Blocks | `function`, `if ... then`, `for ... do`, `end`; `and`, `or`, `not`; `--` comments |
-| Calls | parentheses for normal calls; `print value` and `print key, value` are also accepted |
-
-The original statically inferred brace syntax remains available and compiles through QBE. Lua-style scripts use tagged dynamic values, a scoped environment, native function pointers/closures, and dynamically typed lists/maps.
-
-### Dynamic examples
+- Numbers, strings, booleans, `nil`, heterogeneous 1-based lists, dynamic-key maps, and first-class functions/closures.
+- Bare assignment (no `let` or `var`): `value = 5; value = "five"`.
+- Functions, arrow functions, variadic arguments, and extension methods with by-reference receivers. Normal function arguments are copied; extension receivers alias the original value.
+- `range()`, list/dictionary comprehensions, nested clauses, filters, and pair unpacking.
+- Native-thread `spawn`, `parallel`, and `await`.
+- Lua-style `function`, `if ... then`, `for ... do`, `end`, `and`, `or`, `not`, and `--` comments. Brace blocks are also accepted.
+- ARM64 and x86-64 native code generation through QBE.
 
 ```pis
 x = 5
 x = "hi"
 
-say = print
-print = function(value)
-    say("message: " + value)
-end
+scale = (n) => n * 2
+squares = [scale(n) for n in range(8) if n % 2 == 0]
+print(squares[1], squares[2])
 
-items = [10, "Ali", nil]
-items.insert(1, true)
-items.remove("Ali")
-print items.count
+user = {name: "Ali", city: "Algiers"}
+print(user.name)
 ```
 
-- Lists are 1-based; `insert(0, value)` inserts at the front.
-- Maps accept dynamic keys (except `nil`); `for key, value in map` iterates in insertion order.
-- Assigning `nil` to a variable or function is allowed. Calling `nil` is a runtime error.
-- Dynamic values are allocated in a process-lifetime arena and reclaimed when the program exits. This avoids refcount cycles between maps and closures; long-running, allocation-heavy programs can retain memory until exit.
-- Brace-style legacy programs retain their existing statically checked type system and QBE code generation.
+Lists are 1-based; `insert(0, value)` inserts at the front. Maps iterate in insertion order. Assigning `nil` is allowed; calling a non-function produces a runtime error. `type(value)` reports the runtime type and `globals()` returns a live global map view.
 
-Example — `examples/fizzbuzz.pis`:
+Normal function arguments are deep-copied by default, including nested lists and maps. Extension methods declared with a leading dot pass their receiver by reference. Simple integer-only locals that cannot escape through closures or reflection may use native integer slots internally; this optimization does not change dynamic value semantics.
 
-```pis
-def main() {
-    var i = 1
-    while i <= 30 {
-        if i % 15 == 0 {
-            print("FizzBuzz")
-        } else if i % 3 == 0 {
-            print("Fizz")
-        } else if i % 5 == 0 {
-            print("Buzz")
-        } else {
-            print(i)
-        }
-        i = i + 1
-    }
-    return 0
-}
-```
+Dynamic values, environments, and closures are currently retained until process exit to avoid reference cycles. List buffers and removed map entries are released when replaced or removed, but discarded values may accumulate in long-running processes until tracing collection is added.
 
-## How it works
+## Benchmarks
 
-Both frontends parse to the same AST. Brace-style programs go through the
-static checker and ownership-aware QBE backend. Lua-style programs lower to QBE
-IL and call into the tagged-value C runtime:
-
-```
-.pis → lexer/parser → AST
-                    ├─ legacy brace syntax → typechecker → QBE IL → assembly → native binary
-                    └─ Lua syntax/dynamic values → QBE IL → assembly + PValue runtime → native binary
-```
-
-Dynamic values are tagged at runtime; environments hold mutable name/value
-bindings, lists and maps hold `PValue*`, and function values hold native
-function pointers plus captured environments. This supports changing types,
-heterogeneous collections, first-class functions, and closures without an
-interpreter loop. The current arena retains allocations until process exit.
-
-The legacy backend retains its original typed model: scalars are copied by
-value, reference types use compiler-inserted retain/release, and QBE calls the
-plain C ABI in `runtime/piskra_runtime.c`.
-
-## Repository layout
-
-```
-src/lexer.*       tokens (numbers, strings with interpolation, hex)
-src/parser.*      recursive-descent parser → AST
-src/typecheck.*   scope tracking, assignment mutability, type unification
-src/codegen.*     QBE SSA emission (ownership-aware)
-src/main.cpp      piskra CLI (compile / run / check / help)
-runtime/          C reference runtime (refcounting, strings, arrays,
-                  structs, printing, conversions)
-examples/         runnable examples (hello, fizzbuzz, fibonacci, ...)
-tests/cases/      end-to-end stdout and compiler-error cases
-tools/make_qbe.sh QBE build recipe (pinned commit)
-tests/run_tests.sh  self-contained test runner
-```
-
-## Testing
+`benchmarks/` has a dynamic integer-loop example. `benchmarks/performance/` adds comparable scalar-loop, function-call, list, map, and string workloads in Piskra, C, and Python. Run the suite after `make`:
 
 ```sh
-make test
+python3 benchmarks/performance/run.py --runs 7
 ```
 
-Runs every `tests/cases/*.pis` case:
+The runner compiles before timing, checks that all three programs print identical output, and reports median wall time across process runs (including startup and output, excluding compilation). These are focused microbenchmarks, not a general language ranking. The map's C comparison is a minimal one-entry struct lookup rather than a general-purpose hash map; the C function case deliberately keeps the helper call out-of-line. Results vary by machine.
 
-- cases with a `.stdout` file: the program must run and print exactly
-  what the `.stdout` file contains
-- cases with a `.error` file: `piskra check` must report an error
-  containing the `.error` line
+On the x86-64 sandbox (Debian 12.2 C compiler, CPython 3.11.2; seven runs), the latest medians were:
 
-## License
+| Workload | Piskra | C `-O2` | CPython | Output |
+| --- | ---: | ---: | ---: | ---: |
+| 5M integer recurrence | 27.46 ms | 14.26 ms | 392.87 ms | `992237507` |
+| 300K helper calls + arithmetic | 1.65 ms | 1.05 ms | 28.61 ms | `14399202` |
+| Build/sum 60K integer list | 3.42 ms | 1.01 ms | 10.25 ms | `2878839` |
+| 500K one-key map reads | 3.41 ms | 0.86 ms | 31.26 ms | `3500000` |
+| 6K repeated string appends | 0.91 ms | 0.85 ms | 8.01 ms | `6000` |
 
-See `LICENSE` (QBE's upstream is BSD-2-Clause, see `tools/make_qbe.sh`).
+Relative to the initial unoptimized measurements of these same local workloads, the targeted function-call, list, map, and string paths improved substantially (roughly 390x, 12x, 66x, and 12x respectively). The scalar recurrence is essentially unchanged and remains about 1.9x slower than C. Lists are still about 3.5x slower than the C array workload; map comparison is intentionally unusually favorable to C and Piskra remains about 3.9x slower there. String appends are now near this C implementation. These results do not mean the language is generally “close to C”: dynamic dispatch, broader map/list usage, allocation-heavy code, and cases that cannot safely use the specialization paths can still be much slower.
+
+## Architecture
+
+```
+.pis → lexer/parser → dynamic AST → dynamic QBE IL → native assembly + tagged-value runtime
+```
+
+QBE lowers the program to native machine code. Dynamic values and environments are represented by the runtime; eligible integer locals use a conservative native representation, falling back to tagged values whenever an optimization could be observable.

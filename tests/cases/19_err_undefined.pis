@@ -1,4 +1,0 @@
-def main() {
-    print(nonexistent)
-    return 0
-}

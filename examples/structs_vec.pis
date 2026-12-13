@@ -9,13 +9,13 @@ def add(p: Point, q: Point) -> Point {
 }
 
 def main() {
-    let p = Point { x: 3, y: 4 }
-    let q = Point { x: 1, y: 2 }
-    let r = add(p, q)
+    p = Point { x: 3, y: 4 }
+    q = Point { x: 1, y: 2 }
+    r = add(p, q)
     print(r.x)
     print(r.y)
 
-    var s = Point { x: 0, y: 0 }
+    s = Point { x: 0, y: 0 }
     s.x = 5
     s.y = 6
     print(s.x)

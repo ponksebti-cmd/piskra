@@ -1,0 +1,11 @@
+xs = []
+i = 0
+while i < 60000 {
+    push(xs, i % 97)
+    i += 1
+}
+total = 0
+for x in xs {
+    total += x
+}
+print(total)
