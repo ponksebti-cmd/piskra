@@ -1,5 +1,0 @@
-def main() {
-    a = 1
-    print(a * "x")
-    return 0
-}

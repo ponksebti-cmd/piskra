@@ -1,4 +1,4 @@
-# Dynamic-mode integer loop benchmark. Run with the static, C, and Python
+# Dynamic integer loop benchmark. Run with the C and Python
 # counterparts using the same one-million-iteration recurrence.
 acc = 0
 i = 0

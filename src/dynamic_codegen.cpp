@@ -134,8 +134,9 @@ void DynamicCodegen::discoverNativeIntLocals(const FuncDef& fn) {
     std::function<void(const Expr&, const FuncDef&, bool)> visitExpr;
     std::function<void(const std::vector<StmtPtr>&, const FuncDef&, bool)> visitStmts;
     visitExpr = [&](const Expr& e, const FuncDef& owner, bool inClosure) {
+        if ((e.kind == ExprKind::Ident && e.name == "globals") ||
+            (e.kind == ExprKind::Call && e.name == "globals")) observesEnvironment = true;
         if (e.kind == ExprKind::Ident) {
-            if (e.name == "globals") observesEnvironment = true;
             if ((&owner != &fn || inClosure) && nativeIntVars_.count(e.name)) nativeIntVars_.erase(e.name);
         }
         if (e.kind == ExprKind::Unary && (e.op == "spawn" || e.op == "parallel")) observesEnvironment = true;
@@ -379,7 +380,12 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
             }
             if (e.op == "spawn" || e.op == "parallel") {
                 const Expr& call = *e.a;
-                std::string callee = expr(*call.a, env);
+                std::string callee;
+                if (call.a) callee = expr(*call.a, env);
+                else {
+                    callee = temp();
+                    emit(callee + " =l call $p_env_get(l " + env + ", l " + dataString(call.name) + ")");
+                }
                 std::vector<std::string> args;
                 for (const auto& a : call.args) {
                     if (a->kind == ExprKind::Ident) {
@@ -473,7 +479,12 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
                 }
                 return out;
             }
-            std::string callee = e.a ? expr(*e.a, env) : expr(e, env);
+            std::string callee;
+            if (e.a) callee = expr(*e.a, env);
+            else {
+                callee = temp();
+                emit(callee + " =l call $p_env_get(l " + env + ", l " + dataString(e.name) + ")");
+            }
             std::vector<std::string> args;
             for (const auto& a : e.args) {
                 if (a->kind == ExprKind::Ident && !nativeIntSlots_.count(a->name)) {

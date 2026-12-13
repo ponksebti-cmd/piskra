@@ -23,7 +23,6 @@ private:
     // when true, identifiers followed by '{' are not parsed as struct literals
     // (used for loop/if/while brace blocks, whose header is an expression)
     bool noStructLit_ = false;
-    bool dynamicSyntax_ = false;
 
     // ---------- token utilities ----------
     const Token& peek() const { return tokens_[pos_]; }

@@ -17,7 +17,7 @@ BINARY  := piskra
 
 all: piskra
 
-piskra: qbe $(SOURCES) runtime/piskra_runtime.c runtime/piskra_dynamic.c runtime/piskra_dynamic.h
+piskra: qbe $(SOURCES) runtime/piskra_dynamic.c runtime/piskra_dynamic.h
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(SOURCES) -o $(BINARY)
 
 qbe: .qbe-build/qbe/qbe

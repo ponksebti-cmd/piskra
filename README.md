@@ -1,212 +1,76 @@
 # Piskra
 
-Piskra is a small compiled language with two native compilation paths: a
-statically inferred brace syntax and a Lua-style dynamic syntax, both lowered
-through QBE to native code. Dynamic programs link against a tagged-value C runtime.
-
-- **Easy** — scripts need no `main`, declarations, or written type annotations
-- **Dynamic** — values can change type; lists, maps, functions, and closures are runtime values
-- **Compiled** — both paths produce native executables; there is no bytecode VM
+Piskra is a small **dynamically typed** language compiled to native code. It has one language model: values keep their runtime types, variables may be rebound to values of other types, and collections can hold mixed values. The compiler lowers programs through QBE and links a tagged-value C runtime; there is no interpreter or selectable static mode.
 
 ## Quickstart
 
 Requires a C compiler (`cc`/`clang`) and a C++17 toolchain (`g++` or `clang++`).
 
 ```sh
-make                 # builds QBE (first time only, needs network) + piskra
+make                 # builds QBE (first time only) + piskra
 ./piskra run examples/hello.pis
+make test
 ```
 
-Expected output:
+The first `make` downloads and builds the pinned QBE backend, so it needs a network connection. QBE targets x86-64 and ARM64; on Apple silicon Piskra also handles QBE's Mach-O global-address relocations.
 
-```
-Hello, Piskra!
-```
-
-### macOS
-
-No Xcode IDE is required; use the Command Line Tools compiler already on the
-system:
-
-```sh
-export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
-export CC="$(xcrun --find clang)"
-export CXX="$(xcrun --find clang++)"
-make
-./piskra run examples/grade.pis
-```
-
-The first `make` downloads and builds the pinned QBE backend, so it needs a
-network connection. On Apple silicon, Piskra uses QBE's ARM64 code generator,
-rewrites its global-address relocations to Mach-O page/GOT forms, and links an
-ARM64 executable. Intel Macs use QBE's x86-64 Mach-O target.
-
-### Build from scratch
-
-```sh
-make           # = make piskra
-make qbe       # just the QBE backend (downloads a pinned QBE and builds it)
-make test      # builds the compiler and runs the test suite
-make clean
-```
-
-`make piskra` compiles the frontend (`src/`) but re-builds QBE if missing.
-
-`./piskra` is the driver. It looks for the QBE binary in this order:
-`$QBE_BIN` → `.qbe-build/qbe/qbe` (built by `tools/make_qbe.sh`) →
-`qbe` on your PATH.
+`./piskra` finds QBE via `$QBE_BIN`, `.qbe-build/qbe/qbe`, or `PATH`.
 
 ## Usage
 
 ```sh
-./piskra run examples/grade.pis         # Lua-style dynamic script
-./piskra run examples/fizzbuzz.pis      # legacy brace-style program
-./piskra compile examples/hello.pis     # compile to hello.out
-./piskra compile -o main examples/hello.pis
-./piskra check examples/hello.pis       # parse + typecheck only
+./piskra run examples/grade.pis
+./piskra compile examples/hello.pis -o hello
+./piskra check examples/hello.pis  # syntax check
 ./piskra help
 ```
 
-Compiling intermediates:
+`compile` accepts `--ssa <file> --keep-ssa` to preserve QBE intermediate files. `check` validates parsing only; runtime name and type behavior is dynamic.
 
-```sh
-./piskra compile examples/hello.pis --ssa out.ssa --keep-ssa   # keep .ssa and .s
-```
+## Language features
 
-## Features
-
-| Area | Dynamic Lua-style syntax |
-|------|--------------------------|
-| Values | numbers, strings, booleans, `nil`, lists, maps, functions |
-| Variables | types may change at runtime: `x = 5; x = "hi"` |
-| Functions | first-class functions, closures, arrow functions, variadics, extension methods with receiver references |
-| Lists | heterogeneous lists, 1-based indexing, mutation methods, nested/filtering list comprehensions |
-| Maps | dynamic-key maps, dot/bracket access, key/value iteration, dictionary comprehensions |
-| Iteration | `range()` and nested comprehension clauses with filters and pair unpacking |
-| Concurrency | native-thread `spawn`, `parallel`, and `await` |
-| Blocks | `function`, `if ... then`, `for ... do`, `end`; `and`, `or`, `not`; `--` comments |
-| Calls | parentheses for normal calls; `print value` and `print key, value` are also accepted |
-
-The original statically inferred brace syntax remains available and compiles through QBE. Lua-style scripts use tagged dynamic values, a scoped environment, native function pointers/closures, and dynamically typed lists/maps.
-
-### Reproducible integer-loop benchmark
-
-The `benchmarks/` directory contains equivalent dynamic Piskra, static Piskra, C, and Python integer-loop programs. Compile the Piskra programs and C counterpart before timing; the reported runtime comparison excludes compilation:
-
-```sh
-./piskra compile benchmarks/integer_loop_dynamic.pis -o /tmp/piskra-dynamic
-./piskra compile benchmarks/integer_loop_static.pis -o /tmp/piskra-static
-cc -O2 benchmarks/integer_loop.c -o /tmp/integer-loop-c
-
-time /tmp/piskra-dynamic
-time /tmp/piskra-static
-time /tmp/integer-loop-c
-time python3 benchmarks/integer_loop.py
-```
-
-All implementations should print `998489507`. Results vary by hardware and are only a microbenchmark; use it to catch regressions in integer-heavy dynamic code, not as a general language ranking.
-
-### Dynamic examples
+- Numbers, strings, booleans, `nil`, heterogeneous 1-based lists, dynamic-key maps, and first-class functions/closures.
+- Bare assignment (no `let` or `var`): `value = 5; value = "five"`.
+- Functions, arrow functions, variadic arguments, and extension methods with by-reference receivers. Normal function arguments are copied; extension receivers alias the original value.
+- `range()`, list/dictionary comprehensions, nested clauses, filters, and pair unpacking.
+- Native-thread `spawn`, `parallel`, and `await`.
+- Lua-style `function`, `if ... then`, `for ... do`, `end`, `and`, `or`, `not`, and `--` comments. Brace blocks are also accepted.
+- ARM64 and x86-64 native code generation through QBE.
 
 ```pis
 x = 5
 x = "hi"
 
-say = print
-print = function(value)
-    say("message: " + value)
-end
+scale = (n) => n * 2
+squares = [scale(n) for n in range(8) if n % 2 == 0]
+print(squares[1], squares[2])
 
-items = [10, "Ali", nil]
-items.insert(1, true)
-items.remove("Ali")
-print items.count
+user = {name: "Ali", city: "Algiers"}
+print(user.name)
 ```
 
-- Lists are 1-based; `insert(0, value)` inserts at the front.
-- Maps accept dynamic keys (except `nil`); `for key, value in map` iterates in insertion order.
-- Assigning `nil` to a variable or function is allowed. Calling `nil` is a runtime error.
-- `type(value)` returns a type name, and `globals()` returns a live map view of the global variables; indexing or assigning through the view reads or updates those globals.
-- Python-style list and dictionary comprehensions support nested `for` clauses, multiple `if` filters, and pair unpacking, for example `[n * n for n in range(10) if n % 2 == 0]` and `{name: score * 2 for name, score in scores if score > 0}`. `range()` accepts one to three arguments with Python's exclusive-stop behavior. Comprehension targets stay scoped to the expression.
-- Simple integer-only locals that are not exposed through closures or `globals()` can use native integer slots and arithmetic in dynamic mode; other values retain the general tagged runtime path.
-- Normal function arguments are deep-copied by default, including nested lists and maps. Extension methods declared with a leading dot (for example `function .addSymbol(self, symbol) { self += symbol }`) pass their receiver by reference so mutations affect the original value.
-- Dynamic blocks accept `{ ... }` for functions, `if`/`else`, and loops; the existing `then`/`do`/`end` form remains supported. Both `let` and `var` declarations are removed; use bare assignments such as `x = value`. Arrow functions (`x => x + 1`, `(x, y) => x + y`) and variadic functions (`function welcome(...)`) are supported.
-- `spawn call(...)` and `parallel call(...)` launch native threads and return task handles; `await task` waits for and returns the result. Async calls copy their arguments.
-- Dynamic values, environments, and closures remain process-lifetime allocations and are reclaimed at exit; this avoids refcount cycles between maps and closures. List backing buffers are released when they grow or shrink, empty lists drop their storage, and removed map entries release their internal key and node. Thus discarded values can still accumulate in long-running programs until tracing collection is added.
-- Brace-style legacy programs retain their existing statically checked type system and QBE code generation.
+Lists are 1-based; `insert(0, value)` inserts at the front. Maps iterate in insertion order. Assigning `nil` is allowed; calling a non-function produces a runtime error. `type(value)` reports the runtime type and `globals()` returns a live global map view.
 
-Example — `examples/fizzbuzz.pis`:
+Normal function arguments are deep-copied by default, including nested lists and maps. Extension methods declared with a leading dot pass their receiver by reference. Simple integer-only locals that cannot escape through closures or reflection may use native integer slots internally; this optimization does not change dynamic value semantics.
 
-```pis
-def main() {
-    i = 1
-    while i <= 30 {
-        if i % 15 == 0 {
-            print("FizzBuzz")
-        } else if i % 3 == 0 {
-            print("Fizz")
-        } else if i % 5 == 0 {
-            print("Buzz")
-        } else {
-            print(i)
-        }
-        i = i + 1
-    }
-    return 0
-}
-```
+Dynamic values, environments, and closures are currently retained until process exit to avoid reference cycles. List buffers and removed map entries are released when replaced or removed, but discarded values may accumulate in long-running processes until tracing collection is added.
 
-## How it works
+## Benchmark
 
-Both frontends parse to the same AST. Brace-style programs go through the
-static checker and ownership-aware QBE backend. Lua-style programs lower to QBE
-IL and call into the tagged-value C runtime:
-
-```
-.pis → lexer/parser → AST
-                    ├─ legacy brace syntax → typechecker → QBE IL → assembly → native binary
-                    └─ Lua syntax/dynamic values → QBE IL → assembly + PValue runtime → native binary
-```
-
-Dynamic values are tagged at runtime; environments hold mutable name/value
-bindings, lists and maps hold `PValue*`, and function values hold native
-function pointers plus captured environments. This supports changing types,
-heterogeneous collections, first-class functions, and closures without an
-interpreter loop. The current arena retains allocations until process exit.
-
-The legacy backend retains its original typed model: scalars are copied by
-value, reference types use compiler-inserted retain/release, and QBE calls the
-plain C ABI in `runtime/piskra_runtime.c`.
-
-## Repository layout
-
-```
-src/lexer.*       tokens (numbers, strings with interpolation, hex)
-src/parser.*      recursive-descent parser → AST
-src/typecheck.*   scope tracking, assignment mutability, type unification
-src/codegen.*     QBE SSA emission (ownership-aware)
-src/main.cpp      piskra CLI (compile / run / check / help)
-runtime/          C reference runtime (refcounting, strings, arrays,
-                  structs, printing, conversions)
-examples/         runnable examples (hello, fizzbuzz, fibonacci, ...)
-tests/cases/      end-to-end stdout and compiler-error cases
-tools/make_qbe.sh QBE build recipe (pinned commit)
-tests/run_tests.sh  self-contained test runner
-```
-
-## Testing
+`benchmarks/` includes a dynamic integer-loop workload, plus equivalent C and Python programs. Compile before timing; the comparison excludes compilation and is a microbenchmark, not a general language ranking. All versions print `998489507`.
 
 ```sh
-make test
+./piskra compile benchmarks/integer_loop_dynamic.pis -o /tmp/piskra-dynamic
+cc -O2 benchmarks/integer_loop.c -o /tmp/integer-loop-c
+time /tmp/piskra-dynamic
+time /tmp/integer-loop-c
+time python3 benchmarks/integer_loop.py
 ```
 
-Runs every `tests/cases/*.pis` case:
+## Architecture
 
-- cases with a `.stdout` file: the program must run and print exactly
-  what the `.stdout` file contains
-- cases with a `.error` file: `piskra check` must report an error
-  containing the `.error` line
+```
+.pis → lexer/parser → dynamic AST → dynamic QBE IL → native assembly + tagged-value runtime
+```
 
-## License
-
-See `LICENSE` (QBE's upstream is BSD-2-Clause, see `tools/make_qbe.sh`).
+QBE lowers the program to native machine code. Dynamic values and environments are represented by the runtime; eligible integer locals use a conservative native representation, falling back to tagged values whenever an optimization could be observable.
