@@ -1,0 +1,14 @@
+one|two|three
+5	
+a-b-c
+[padded]	[nospace]
+x-bar-x	abc
+true	true
+false	true	true
+piskra	PISKRA	123 !
+nananana	[]	ab
+skr	[]	pi
+65	122	A	a
+3	nil	1
+true	true
+list	string	string
