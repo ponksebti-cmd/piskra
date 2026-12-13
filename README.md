@@ -12,7 +12,7 @@ make                 # builds QBE (first time only) + piskra
 make test
 ```
 
-The first `make` downloads and builds the pinned QBE backend, so it needs a network connection. QBE targets x86-64 and ARM64; on Apple silicon Piskra also handles QBE's Mach-O global-address relocations.
+The first `make` downloads and builds the pinned QBE backend, so it needs a network connection. The pinned QBE is patched locally (`tools/qbe-const-div.patch`, applied by `tools/make_qbe.sh`) to strength-reduce constant division and remainder in the amd64 instruction selector. QBE targets x86-64 and ARM64; on Apple silicon Piskra also handles QBE's Mach-O global-address relocations.
 
 `./piskra` finds QBE via `$QBE_BIN`, `.qbe-build/qbe/qbe`, or `PATH`.
 
@@ -55,6 +55,33 @@ Normal function arguments are deep-copied by default, including nested lists and
 
 Dynamic values, environments, and closures are currently retained until process exit to avoid reference cycles. List buffers and removed map entries are released when replaced or removed, but discarded values may accumulate in long-running processes until tracing collection is added.
 
+## Standard library
+
+Builtins are free functions — `sort(xs)`, not `xs.sort()` — and multi-word names are lowerCamelCase (`indexOf`, `startsWith`, `toLower`). Polymorphic names stay short and type-agnostic (`len`, `type`, `str`, `indexOf`, `has`, `get`, `concat` work across types where it makes sense). Read-only functions return new values; mutation stays explicit in `push`, `pop`, and `delete`.
+
+| Group | Functions |
+| --- | --- |
+| Core | `range`, `len`, `str`, `int`, `float`, `type`, `print`, `puts`, `globals` |
+| Lists | `push`, `pop`, `sort`, `reverse`, `slice`, `concat`, `indexOf`, `has`, `join`, `map`, `filter`, `reduce`, `any`, `all`, `sum`, `min`, `max` |
+| Maps | `keys`, `values`, `has`, `get`, `delete`, `merge` |
+| Strings | `split`, `trim`, `replace`, `startsWith`, `endsWith`, `toLower`, `toUpper`, `repeat`, `substring`, `indexOf`, `ord`, `chr` |
+| Math | `abs`, `floor`, `ceil`, `round`, `sqrt`, `pow` |
+
+Notes on the polymorphic names: `indexOf` finds a 1-based element index in lists and a byte position in strings; `has` reports map-key existence (even for `nil` values) or list membership; `get` reads a map key, list index, or string character with an optional default; `concat` joins two lists or two strings. `sort` and `reverse` return new lists (strings sort bytewise, numbers numerically, mixed lists deterministically by kind). `map`/`filter`/`reduce`/`any`/`all` take functions. Slicing and indexing are 1-based throughout.
+
+```pis
+xs = [5, 3, 1]
+print(join(sort(xs), ","), sum(xs), indexOf(xs, 3))   # 1,3,5 9 2
+doubled = map(xs, (v) => v * 2)
+print(join(doubled, "-"))                             # 10-6-2
+m = {"b": 2, "a": 1}
+print(join(keys(m), ","), get(m, "a", 0), has(m, "z")) # b,a 1 false
+print(toUpper("hi"), join(split("a,b,c", ","), "|"))   # HI a|b|c
+print(abs(-2.5), round(2.5), pow(2, 10))               # 2.5 3 1024
+```
+
+The hot paths behind these functions are allocation-conscious: `type()` compiles to a direct intrinsic that returns shared static strings (no per-call allocation), string literals are memoized so evaluating one in a loop does not re-allocate, `sum`/`indexOf` read packed integer storage directly with width-aware loads, and `sort` uses a no-allocation quicksort over either the packed representation or element pointers.
+
 ## Benchmarks
 
 `benchmarks/` has a dynamic integer-loop example. `benchmarks/performance/` adds comparable scalar-loop, function-call, list, map, and string workloads in Piskra, C, and Python. Run the suite after `make`:
@@ -65,17 +92,17 @@ python3 benchmarks/performance/run.py --runs 7
 
 The runner compiles before timing, checks that all three programs print identical output, and reports median wall time across process runs (including startup and output, excluding compilation). These are focused microbenchmarks, not a general language ranking. The map's C comparison is a minimal one-entry struct lookup rather than a general-purpose hash map; the C function case deliberately keeps the helper call out-of-line. Results vary by machine.
 
-On the x86-64 sandbox (Debian 12.2 C compiler, CPython 3.11.2; seven runs), the latest medians were:
+On the x86-64 sandbox (Debian 12.2 C compiler, CPython 3.11.2), the latest medians are the median of five `--runs 7` suite invocations (the machine varies by several percent between sessions):
 
 | Workload | Piskra | C `-O2` | CPython | Output |
 | --- | ---: | ---: | ---: | ---: |
-| 5M integer recurrence | 27.46 ms | 14.26 ms | 392.87 ms | `992237507` |
-| 300K helper calls + arithmetic | 1.65 ms | 1.05 ms | 28.61 ms | `14399202` |
-| Build/sum 60K integer list | 3.42 ms | 1.01 ms | 10.25 ms | `2878839` |
-| 500K one-key map reads | 3.41 ms | 0.86 ms | 31.26 ms | `3500000` |
-| 6K repeated string appends | 0.91 ms | 0.85 ms | 8.01 ms | `6000` |
+| 5M integer recurrence | 17.93 ms | 17.06 ms | 503.24 ms | `992237507` |
+| 300K helper calls + arithmetic | 1.44 ms | 1.39 ms | 34.93 ms | `14399202` |
+| Build/sum 60K integer list | 2.07 ms | 1.09 ms | 11.97 ms | `2878839` |
+| 500K one-key map reads | 1.62 ms | 1.00 ms | 38.52 ms | `3500000` |
+| 6K repeated string appends | 1.10 ms | 0.95 ms | 9.47 ms | `6000` |
 
-Relative to the initial unoptimized measurements of these same local workloads, the targeted function-call, list, map, and string paths improved substantially (roughly 390x, 12x, 66x, and 12x respectively). The scalar recurrence is essentially unchanged and remains about 1.9x slower than C. Lists are still about 3.5x slower than the C array workload; map comparison is intentionally unusually favorable to C and Piskra remains about 3.9x slower there. String appends are now near this C implementation. These results do not mean the language is generally “close to C”: dynamic dispatch, broader map/list usage, allocation-heavy code, and cases that cannot safely use the specialization paths can still be much slower.
+The scalar recurrence and the function-call case run at parity with this C implementation, string appends stay within about 20%, integer lists run about 1.9x slower, and one-key map reads about 1.6x. Constant division and remainder are strength-reduced to a magic multiply (one hardware `mul`) or a shift instead of `idiv` in the patched QBE selector, and the compiler emits a sign-guarded unsigned division path so the hot nonnegative case skips the absolute value and sign fix-up entirely. Lists pick the narrowest integer storage that fits (1/2/4/8-byte elements with transparent widening, read back through width-aware sign-extending loads so packed lists keep their small working set during iteration), hand list arguments to functions copy-on-write, and `push`/`len`/`pop` become direct runtime calls when no binding can shadow them. The rest comes from unboxed integer-list loop fast paths with guards and deopt to the boxed path, loop-invariant guard hoisting, lock elision when no threads are spawned, inline caches for constant-key map reads, a direct-call fast path, and static-string environment keys looked up by pointer equality first. None of this narrows the language model: lists still hold mixed values (functions, strings, nested lists, nil), packed storage widens or promotes to boxed automatically on out-of-range or non-integer values, and shadowing a builtin re-routes calls through the rebound value. These results do not mean the language is generally “close to C”: dynamic dispatch, broader map/list usage, allocation-heavy code, and cases that cannot safely use the specialization paths can still be much slower.
 
 ## Architecture
 

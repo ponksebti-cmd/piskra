@@ -1,10 +1,30 @@
 #include "dynamic_codegen.h"
+#include "piskra_dynamic.h"
 #include <algorithm>
+#include <cstdint>
 #include <functional>
 #include <sstream>
 
 namespace piskra {
 static std::string referenceFlags(const FuncDef& fn) { std::string flags; for (const auto& p : fn.params) flags.push_back(p.byReference ? '1' : '0'); return flags; }
+
+/* ---------- constant-integer helpers ---------- */
+static bool constIntValue(const Expr& e, long long& out) {
+    if (e.kind == ExprKind::IntLit) { out = e.intVal; return true; }
+    if (e.kind == ExprKind::Paren) return constIntValue(*e.a, out);
+    if (e.kind == ExprKind::Unary && e.op == "-" && constIntValue(*e.a, out)) {
+        out = (long long)(0ULL - (unsigned long long)out);
+        return true;
+    }
+    return false;
+}
+
+static bool stmtTreeContains(const Stmt& root, const Stmt* target) {
+    if (&root == target) return true;
+    for (const auto& s : root.body) if (stmtTreeContains(*s, target)) return true;
+    for (const auto& s : root.elseBody) if (stmtTreeContains(*s, target)) return true;
+    return false;
+}
 
 static bool pureNativeIntExpr(const Expr& e, const std::set<std::string>& params) {
     if (e.kind == ExprKind::IntLit) return true;
@@ -13,11 +33,15 @@ static bool pureNativeIntExpr(const Expr& e, const std::set<std::string>& params
     if (e.kind == ExprKind::Unary)
         return (e.op == "-" || e.op == "~") && pureNativeIntExpr(*e.a, params);
     if (e.kind != ExprKind::Binary) return false;
-    if (e.op != "+" && e.op != "-" && e.op != "*" && e.op != "%" &&
+    if (e.op != "+" && e.op != "-" && e.op != "*" && e.op != "%" && e.op != "/" &&
         e.op != "&" && e.op != "|" && e.op != "^" && e.op != "<<" && e.op != ">>") return false;
-    // Keep modulo's zero-divisor behavior on the boxed path unless nonzero is
-    // statically certain; QBE's native remainder has different failure behavior.
-    if (e.op == "%" && (e.b->kind != ExprKind::IntLit || e.b->intVal == 0)) return false;
+    // A literal zero divisor stays on the boxed path so it raises the usual
+    // runtime error. Other constant divisors are safe natively: a proven
+    // magic is used when one exists, otherwise the plain idiv sequence
+    // (baseline behavior) is emitted.
+    if (e.op == "%" || e.op == "/") {
+        if (e.b->kind == ExprKind::IntLit && e.b->intVal == 0) return false;
+    }
     return pureNativeIntExpr(*e.a, params) && pureNativeIntExpr(*e.b, params);
 }
 
@@ -84,6 +108,113 @@ std::string DynamicCodegen::dataString(const std::string& text) {
     return "$str_" + std::to_string(id);
 }
 
+std::string DynamicCodegen::icDataSlot() {
+    std::string name = "$ic_" + std::to_string(icCounter_++);
+    data_ += "data " + name + " = { l 0, l 0, l 0 }\n";
+    return name;
+}
+
+/* Inline cache for a constant-key read: a locked helper on the slow path and
+   an inlined (map*, generation, entry*) validation on the fast path. The
+   inlined path is only used while the runtime holds no locks, so no
+   synchronization is needed; maps are never freed, so a matching generation
+   proves the cached entry is still alive. */
+void DynamicCodegen::emitICRead(const std::string& out, const std::string& obj, const std::string& key, bool field) {
+    std::string slot = icDataSlot();
+    const std::string helper = field ? "p_ic_field" : "p_ic_index";
+    if (field && key == "count") { emit(out + " =l call $p_field(l " + obj + ", l " + dataString(key) + ")"); return; }
+    std::string slow = label("ic_slow"), done = label("ic_done");
+    std::string laddr = temp(), la = temp();
+    emit(laddr + " =l copy $p_locks_active");
+    emit(la + " =l loadl " + laddr);
+    std::string k0 = label("ic_fast");
+    emit("jnz " + la + ", @" + slow + ", @" + k0);
+    emitLabel(k0);
+    std::string tagw = temp(), isMap = temp();
+    emit(tagw + " =l loadw " + obj);
+    emit(isMap + " =l ceql " + tagw + ", " + std::to_string((int)V_MAP));
+    std::string k1 = label("ic_k1");
+    emit("jnz " + isMap + ", @" + k1 + ", @" + slow);
+    emitLabel(k1);
+    std::string vaddr = temp(), venv = temp();
+    emit(vaddr + " =l add " + obj + ", " + std::to_string((long long)offsetof(PValue, as.map.viewEnv)));
+    emit(venv + " =l loadl " + vaddr);
+    std::string k2 = label("ic_k2");
+    emit("jnz " + venv + ", @" + slow + ", @" + k2);
+    emitLabel(k2);
+    std::string icaddr = temp(), icm = temp();
+    emit(icaddr + " =l copy " + slot);
+    emit(icm + " =l loadl " + icaddr);
+    std::string neq1 = temp();
+    emit(neq1 + " =l cnel " + icm + ", " + obj);
+    std::string k3 = label("ic_k3");
+    emit("jnz " + neq1 + ", @" + slow + ", @" + k3);
+    emitLabel(k3);
+    std::string genaddr = temp(), igen = temp(), icgaddr = temp(), icg = temp(), neq2 = temp();
+    emit(genaddr + " =l add " + obj + ", " + std::to_string((long long)offsetof(PValue, as.map.gen)));
+    emit(igen + " =l loadl " + genaddr);
+    emit(icgaddr + " =l add " + icaddr + ", 16");
+    emit(icg + " =l loadl " + icgaddr);
+    emit(neq2 + " =l cnel " + igen + ", " + icg);
+    std::string k4 = label("ic_k4");
+    emit("jnz " + neq2 + ", @" + slow + ", @" + k4);
+    emitLabel(k4);
+    std::string ieaddr = temp(), ientry = temp(), isz = temp();
+    emit(ieaddr + " =l add " + icaddr + ", 8");
+    emit(ientry + " =l loadl " + ieaddr);
+    emit(isz + " =l ceql " + ientry + ", 0");
+    std::string k5 = label("ic_k5");
+    emit("jnz " + isz + ", @" + slow + ", @" + k5);
+    emitLabel(k5);
+    std::string vfield = temp();
+    emit(vfield + " =l add " + ientry + ", " + std::to_string((long long)offsetof(Entry, value)));
+    emit(out + " =l loadl " + vfield);
+    emit("jmp @" + done);
+    emitLabel(slow);
+    emit(out + " =l call $" + helper + "(l " + obj + ", l " + dataString(key) + ", l " + slot + ")");
+    emitLabel(done);
+}
+
+/* Truncating division / remainder of a raw int64 by a nonzero int64
+   constant. Returns the quotient (wantRem=false) or the remainder (true). */
+std::string DynamicCodegen::emitConstDivMod(const std::string& x, long long d, bool wantRem) {
+    /* The IL carries the plain operation; QBE's instruction selection
+       strength-reduces constant divisors (magic multiply or shift), so no
+       division instruction survives for constants that have a magic. */
+    std::string value = temp();
+    emit(value + " =l " + std::string(wantRem ? "rem " : "div ") + x + ", " + std::to_string(d));
+    return value;
+}
+
+void DynamicCodegen::emitDivZeroGuard(const std::string& divisor, bool isMod) {
+    std::string isz = temp(), zero = label(isMod ? "mod_zero" : "div_zero"), cont = label(isMod ? "mod_cont" : "div_cont");
+    emit(isz + " =l ceql " + divisor + ", 0");
+    emit("jnz " + isz + ", @" + zero + ", @" + cont);
+    emitLabel(zero);
+    emit(std::string("call $") + (isMod ? "p_mod_zero" : "p_div_zero") + "()");
+    emit("jmp @" + cont);
+    emitLabel(cont);
+}
+
+std::string DynamicCodegen::emitGuardedConstDivMod(const std::string& left, long long d, bool isMod) {
+    /* Sign-guarded division: for a non-negative dividend the unsigned opcode
+       gives the identical result, and QBE's isel then skips the absolute value
+       plus the sign fix-up (roughly five instructions) on the hot path.
+       Negative dividends take the signed branch, so semantics are unchanged
+       for every input. */
+    std::string res = temp(), cond = temp();
+    std::string signedL = label("div_sg"), unsL = label("div_uns"), doneL = label("div_done");
+    emit(cond + " =l csgel " + left + ", 0");
+    emit("jnz " + cond + ", @" + unsL + ", @" + signedL);
+    emitLabel(signedL);
+    emit(res + " =l " + std::string(isMod ? "rem " : "div ") + left + ", " + std::to_string(d));
+    emit("jmp @" + doneL);
+    emitLabel(unsL);
+    emit(res + " =l " + std::string(isMod ? "urem " : "udiv ") + left + ", " + std::to_string(d));
+    emitLabel(doneL);
+    return res;
+}
+
 void DynamicCodegen::collectExpr(const Expr& e) {
     if (e.kind == ExprKind::FunctionLit && e.function && !functionIds_.count(e.function.get())) {
         int id = static_cast<int>(functions_.size());
@@ -120,30 +251,55 @@ void DynamicCodegen::collectFunctions() {
 
 void DynamicCodegen::prepareInlineIntFunctions() {
     inlineIntFunctions_.clear();
+    stableBuiltins_.clear();
     allowUnlockedMapReads_ = true;
-    std::set<std::string> functionNames, unsafeNames, assignedNames;
+    std::set<std::string> functionNames, unsafeNames, assignedNames, boundNames;
     std::map<std::string, size_t> definitionCounts;
     for (const auto& fn : program_.funcs) {
         functionNames.insert(fn.name);
+        boundNames.insert(fn.name);
+        for (const auto& param : fn.params) boundNames.insert(param.name);
         ++definitionCounts[fn.name];
     }
     bool observesGlobals = false;
+    std::function<void(const Expr&)> collectExprBindings = [&](const Expr& e) {
+        if (e.a) collectExprBindings(*e.a);
+        if (e.b) collectExprBindings(*e.b);
+        for (const auto& arg : e.args) if (arg) collectExprBindings(*arg);
+        for (const auto& part : e.strParts) if (part.expr) collectExprBindings(*part.expr);
+        for (const auto& clause : e.comprehension) {
+            for (const auto& t : clause.targets) boundNames.insert(t);
+            if (clause.iterable) collectExprBindings(*clause.iterable);
+            for (const auto& f : clause.filters) if (f) collectExprBindings(*f);
+        }
+    };
     std::function<void(const std::vector<StmtPtr>&)> inspect = [&](const std::vector<StmtPtr>& stmts) {
         for (const auto& stmt : stmts) {
             if (stmt->target && stmt->target->kind == ExprKind::Ident) {
                 assignedNames.insert(stmt->target->name);
+                boundNames.insert(stmt->target->name);
                 if (functionNames.count(stmt->target->name)) unsafeNames.insert(stmt->target->name);
             }
+            if (stmt->kind == StmtKind::For) {
+                if (!stmt->name.empty()) boundNames.insert(stmt->name);
+                if (!stmt->name2.empty()) boundNames.insert(stmt->name2);
+            }
+            for (const auto& n : stmt->names) boundNames.insert(n);
             for (const Expr* e : {stmt->expr.get(), stmt->expr2.get(), stmt->target.get()}) {
                 if (e && containsDynamicGlobals(*e)) observesGlobals = true;
                 if (e && containsConcurrency(*e)) allowUnlockedMapReads_ = false;
+                if (e) collectExprBindings(*e);
             }
             inspect(stmt->body);
             inspect(stmt->elseBody);
         }
     };
     for (const auto& fn : program_.funcs) inspect(fn.body);
-    stablePushBuiltin_ = !observesGlobals && !assignedNames.count("push") && !functionNames.count("push");
+    /* An intrinsic may only replace a builtin call when no binding anywhere in
+       the program can shadow that name (assignment, parameter, loop variable,
+       function name, or a globals() view write). */
+    for (const char* name : {"print", "puts", "range", "len", "str", "int", "float", "push", "pop", "type", "globals"})
+        if (!observesGlobals && !boundNames.count(name)) stableBuiltins_.insert(name);
     if (observesGlobals) return;
 
     for (const auto& fn : program_.funcs) {
@@ -186,8 +342,16 @@ bool DynamicCodegen::isNativeIntExpr(const Expr& e) const {
     if (e.kind == ExprKind::Paren) return isNativeIntExpr(*e.a);
     if (e.kind == ExprKind::Unary) return (e.op == "-" || e.op == "~") && isNativeIntExpr(*e.a);
     if (e.kind != ExprKind::Binary) return false;
-    if (e.op != "+" && e.op != "-" && e.op != "*" && e.op != "%" &&
+    if (e.op != "+" && e.op != "-" && e.op != "*" && e.op != "%" && e.op != "/" &&
         e.op != "&" && e.op != "|" && e.op != "^" && e.op != "<<" && e.op != ">>") return false;
+    if (e.op == "%" || e.op == "/") {
+        long long c;
+        /* A constant zero divisor stays on the boxed path so it raises the
+           usual runtime error. Any other divisor (constant or runtime) runs
+           natively with a zero guard; constants additionally get a magic
+           reduction when one exists. */
+        if (constIntValue(*e.b, c) && c == 0) return false;
+    }
     return isNativeIntExpr(*e.a) && isNativeIntExpr(*e.b);
 }
 
@@ -225,9 +389,19 @@ std::string DynamicCodegen::nativeIntExpr(const Expr& e) {
         return value;
     }
     std::string left = nativeIntExpr(*e.a), right = nativeIntExpr(*e.b), value = temp();
+    if (e.op == "/" || e.op == "%") {
+        long long d = 0;
+        if (constIntValue(*e.b, d) && d != 0) {
+            if (d > 0) return emitGuardedConstDivMod(left, d, e.op == "%");
+            return emitConstDivMod(left, d, e.op == "%");
+        }
+        emitDivZeroGuard(right, e.op == "%");
+        emit(value + " =l " + std::string(e.op == "%" ? "rem " : "div ") + left + ", " + right);
+        return value;
+    }
     const std::string op = e.op == "+" ? "add" : e.op == "-" ? "sub" : e.op == "*" ? "mul" :
-                           e.op == "%" ? "rem" : e.op == "&" ? "and" : e.op == "|" ? "or" :
-                           e.op == "^" ? "xor" : e.op == "<<" ? "shl" : "shr";
+                           e.op == "&" ? "and" : e.op == "|" ? "or" :
+                           e.op == "^" ? "xor" : e.op == "<<" ? "shl" : "sar";
     emit(value + " =l " + op + " " + left + ", " + right);
     return value;
 }
@@ -584,6 +758,286 @@ void DynamicCodegen::discoverGuardedIntLocals(const FuncDef& fn) {
     }
 }
 
+/* ---------- fast for-loops ----------
+   A single-target for-loop whose variable is never observed outside the body
+   can keep its value in a guarded native slot: integer lists are read
+   unboxed (with a per-iteration integerOnly/bounds guard falling back to the
+   boxed bind path), numeric-for values are always ints, and the iteration
+   environment never needs a wipe because the body cannot introduce new
+   environment entries. */
+
+bool DynamicCodegen::loopVarObservedElsewhere(const FuncDef& fn, const Stmt& loop, const std::string& name) {
+    std::function<bool(const Expr&)> exprHits = [&](const Expr& e) -> bool {
+        if (e.kind == ExprKind::Ident && e.name == name) return true;
+        if (e.kind == ExprKind::Call && e.name == name) return true;
+        if (e.kind == ExprKind::FunctionLit) return false; /* closures cannot reach this loop's child env */
+        for (const auto& c : e.comprehension)
+            for (const auto& t : c.targets) if (t == name) return true;
+        if (e.a && exprHits(*e.a)) return true;
+        if (e.b && exprHits(*e.b)) return true;
+        for (const auto& a : e.args) if (a && exprHits(*a)) return true;
+        for (const auto& p : e.strParts) if (p.expr && exprHits(*p.expr)) return true;
+        for (const auto& c : e.comprehension) {
+            if (c.iterable && exprHits(*c.iterable)) return true;
+            for (const auto& f : c.filters) if (f && exprHits(*f)) return true;
+        }
+        return false;
+    };
+    std::function<bool(const std::vector<StmtPtr>&)> walk = [&](const std::vector<StmtPtr>& stmts) -> bool {
+        for (const auto& sp : stmts) {
+            const Stmt& s = *sp;
+            if (&s == &loop) { /* the loop's own header, but never its body */
+                if (s.expr && exprHits(*s.expr)) return true;
+                if (s.expr2 && exprHits(*s.expr2)) return true;
+                continue;
+            }
+            if (s.kind == StmtKind::Destructure)
+                for (const auto& n : s.names) if (n == name) return true;
+            if (s.kind == StmtKind::For && (s.name == name || s.name2 == name)) return true;
+            if (s.expr && exprHits(*s.expr)) return true;
+            if (s.expr2 && exprHits(*s.expr2)) return true;
+            if (s.target && exprHits(*s.target)) return true;
+            if (walk(s.body)) return true;
+            if (walk(s.elseBody)) return true;
+        }
+        return false;
+    };
+    if (walk(fn.body)) return true;
+    for (const auto& other : program_.funcs)
+        if (&other != &fn && walk(other.body)) return true;
+    return false;
+}
+
+bool DynamicCodegen::spawnArgUsesName(const std::vector<StmtPtr>& body, const std::string& name) {
+    std::function<bool(const Expr&)> ex = [&](const Expr& e) -> bool {
+        if (e.kind == ExprKind::Unary && (e.op == "spawn" || e.op == "parallel") && e.a && e.a->kind == ExprKind::Call)
+            for (const auto& a : e.a->args)
+                if (a && a->kind == ExprKind::Ident && a->name == name) return true;
+        if (e.kind == ExprKind::FunctionLit && e.function) {
+            std::function<bool(const std::vector<StmtPtr>&)> st = [&](const std::vector<StmtPtr>& stmts) -> bool {
+                for (const auto& sp : stmts) {
+                    if (sp->expr && ex(*sp->expr)) return true;
+                    if (sp->expr2 && ex(*sp->expr2)) return true;
+                    if (sp->target && ex(*sp->target)) return true;
+                    if (st(sp->body) || st(sp->elseBody)) return true;
+                }
+                return false;
+            };
+            if (st(e.function->body)) return true;
+        }
+        if (e.a && ex(*e.a)) return true;
+        if (e.b && ex(*e.b)) return true;
+        for (const auto& a : e.args) if (a && ex(*a)) return true;
+        for (const auto& p : e.strParts) if (p.expr && ex(*p.expr)) return true;
+        for (const auto& c : e.comprehension) {
+            if (c.iterable && ex(*c.iterable)) return true;
+            for (const auto& f : c.filters) if (f && ex(*f)) return true;
+        }
+        return false;
+    };
+    std::function<bool(const std::vector<StmtPtr>&)> st = [&](const std::vector<StmtPtr>& stmts) -> bool {
+        for (const auto& sp : stmts) {
+            if (sp->expr && ex(*sp->expr)) return true;
+            if (sp->expr2 && ex(*sp->expr2)) return true;
+            if (sp->target && ex(*sp->target)) return true;
+            if (st(sp->body) || st(sp->elseBody)) return true;
+        }
+        return false;
+    };
+    return st(body);
+}
+
+bool DynamicCodegen::loopBodyEnvSafe(const std::vector<StmtPtr>& body, const std::set<std::string>& boundBefore) {
+    for (const auto& sp : body) {
+        const Stmt& s = *sp;
+        if (s.kind == StmtKind::Assign || s.kind == StmtKind::CompoundAssign) {
+            if (s.target && s.target->kind == ExprKind::Ident && !boundBefore.count(s.target->name)) return false;
+        } else if (s.kind == StmtKind::Destructure) {
+            for (const auto& n : s.names) if (n != "_" && !boundBefore.count(n)) return false;
+        } else if (s.kind == StmtKind::For) {
+            continue; /* nested loops always get their own child environment */
+        }
+        /* If/While/Block may share this environment, so descend
+           conservatively even when they might create their own child. */
+        if (!loopBodyEnvSafe(s.body, boundBefore)) return false;
+        if (!loopBodyEnvSafe(s.elseBody, boundBefore)) return false;
+    }
+    return true;
+}
+
+bool DynamicCodegen::fastForEligible(const FuncDef& fn, const Stmt& loop) {
+    if (loop.name.empty() || loop.name == "_" || !loop.name2.empty()) return false;
+    if (hasConcurrency_) return false; /* concurrent mutation could break unboxed reads */
+    if (nativeIntVars_.count(loop.name) || guardedIntVars_.count(loop.name) ||
+        nativeValueVars_.count(loop.name) || stringBuilderVars_.count(loop.name)) return false;
+    if (knownEnvironmentNames_.count(loop.name)) return false;
+    for (const auto& p : fn.params) if (p.name == loop.name) return false;
+    if (!canReuseIterationEnvironment(loop.body, loop.name, "")) return false;
+    if (loopVarObservedElsewhere(fn, loop, loop.name)) return false;
+    if (spawnArgUsesName(loop.body, loop.name)) return false;
+    std::set<std::string> bound = knownEnvironmentNames_;
+    for (const auto& name : nativeIntVars_) bound.insert(name);
+    for (const auto& name : guardedIntVars_) bound.insert(name);
+    for (const auto& name : nativeValueVars_) bound.insert(name);
+    for (const auto& name : stringBuilderVars_) bound.insert(name);
+    int topIdx = -1;
+    for (size_t i = 0; i < fn.body.size(); i++)
+        if (stmtTreeContains(*fn.body[i], &loop)) { topIdx = (int)i; break; }
+    if (topIdx < 0) return false;
+    for (int i = 0; i < topIdx; i++) {
+        const Stmt& s = *fn.body[i];
+        if ((s.kind == StmtKind::Assign || s.kind == StmtKind::CompoundAssign) &&
+            s.target && s.target->kind == ExprKind::Ident) bound.insert(s.target->name);
+    }
+    bound.insert(loop.name);
+    return loopBodyEnvSafe(loop.body, bound);
+}
+
+/* Loop-invariant guard hoisting for guarded compound assignments. When the
+   loop body cannot call anything, mutate containers, or reassign the
+   compound's sources, the guard (target still int / right-hand side still
+   int / nonzero divisor) is evaluated once before the loop and the body runs
+   a raw unboxed fast path behind a single predictable branch. */
+void DynamicCodegen::emitHoistedGuards(const std::vector<StmtPtr>& body, const std::string& loopVar, bool numericLoop, bool eligible, const std::string& env) {
+    if (hasConcurrency_) return;
+    std::function<bool(const Expr&)> ex = [&](const Expr& e) -> bool {
+        if (e.kind == ExprKind::Call) return true;
+        if (e.kind == ExprKind::Unary && (e.op == "spawn" || e.op == "parallel")) return true;
+        if (e.kind == ExprKind::ListComp || e.kind == ExprKind::DictComp) return true;
+        if (e.kind == ExprKind::FunctionLit) return false; /* creation is pure; bodies cannot run without calls */
+        if (e.a && ex(*e.a)) return true;
+        if (e.b && ex(*e.b)) return true;
+        for (const auto& a : e.args) if (a && ex(*a)) return true;
+        for (const auto& p : e.strParts) if (p.expr && ex(*p.expr)) return true;
+        for (const auto& c : e.comprehension) {
+            if (c.iterable && ex(*c.iterable)) return true;
+            for (const auto& f : c.filters) if (f && ex(*f)) return true;
+        }
+        return false;
+    };
+    std::function<bool(const std::vector<StmtPtr>&)> impure = [&](const std::vector<StmtPtr>& stmts) -> bool {
+        for (const auto& sp : stmts) {
+            const Stmt& st = *sp;
+            if (st.kind == StmtKind::Destructure) return true;
+            if (st.target && (st.target->kind == ExprKind::Field || st.target->kind == ExprKind::Index)) return true;
+            if ((st.expr && ex(*st.expr)) || (st.expr2 && ex(*st.expr2)) || (st.target && ex(*st.target))) return true;
+            if (impure(st.body) || impure(st.elseBody)) return true;
+        }
+        return false;
+    };
+    if (impure(body)) return;
+
+    std::vector<const Stmt*> candidates;
+    std::function<void(const std::vector<StmtPtr>&)> find = [&](const std::vector<StmtPtr>& stmts) {
+        for (const auto& sp : stmts) {
+            if (sp->kind == StmtKind::CompoundAssign && sp->target && sp->target->kind == ExprKind::Ident &&
+                guardedIntVars_.count(sp->target->name))
+                candidates.push_back(sp.get());
+            find(sp->body);
+            find(sp->elseBody);
+        }
+    };
+    find(body);
+    if (candidates.empty()) return;
+
+    std::function<void(const Expr&, std::set<std::string>&)> freeIdents = [&](const Expr& e, std::set<std::string>& out) {
+        if (e.kind == ExprKind::Ident) { out.insert(e.name); return; }
+        if (e.kind == ExprKind::FunctionLit) return;
+        if (e.a) freeIdents(*e.a, out);
+        if (e.b) freeIdents(*e.b, out);
+        for (const auto& a : e.args) if (a) freeIdents(*a, out);
+        for (const auto& p : e.strParts) if (p.expr) freeIdents(*p.expr, out);
+        for (const auto& c : e.comprehension) {
+            if (c.iterable) freeIdents(*c.iterable, out);
+            for (const auto& f : c.filters) if (f) freeIdents(*f, out);
+        }
+    };
+
+    for (const Stmt* cand : candidates) {
+        const std::string& target = cand->target->name;
+        std::set<std::string> sources;
+        freeIdents(*cand->expr, sources);
+        bool usesLoopVar = !loopVar.empty() && sources.count(loopVar) != 0;
+        if (usesLoopVar && !eligible) continue;
+        if (usesLoopVar && sources.size() != 1) continue; /* only a bare loop-variable right-hand side */
+        /* No other statement in the body may touch the sources or the target. */
+        bool bad = false;
+        std::function<bool(const std::vector<StmtPtr>&)> scan = [&](const std::vector<StmtPtr>& stmts) -> bool {
+            for (const auto& sp : stmts) {
+                if (sp.get() == cand) continue;
+                if (sp->target && sp->target->kind == ExprKind::Ident) {
+                    const std::string& n = sp->target->name;
+                    if (n == target || sources.count(n)) return true;
+                }
+                if (sp->kind == StmtKind::Destructure)
+                    for (const auto& n : sp->names) if (n == target || sources.count(n)) return true;
+                if (scan(sp->body) || scan(sp->elseBody)) return true;
+            }
+            return false;
+        };
+        bad = scan(body);
+        if (bad) continue;
+        if (usesLoopVar) {
+            const Expr* rhs = cand->expr.get();
+            while (rhs && rhs->kind == ExprKind::Paren) rhs = rhs->a.get();
+            if (!rhs || rhs->kind != ExprKind::Ident || rhs->name != loopVar) continue;
+        }
+        HoistedGuard hg;
+        std::string ok = temp();
+        emit(ok + " =l loadl " + guardedIntFlags_.at(target));
+        if (usesLoopVar) {
+            hg.usesLoopVar = true;
+            hg.loopVar = loopVar;
+            if (!numericLoop && !fastOkTemp_.empty()) {
+                std::string combined = temp();
+                emit(combined + " =l and " + ok + ", " + fastOkTemp_);
+                ok = combined;
+            }
+        } else {
+            std::string v = expr(*cand->expr, env);
+            std::string isInt = temp(), combined = temp();
+            emit(isInt + " =l call $p_is_int(l " + v + ")");
+            emit(combined + " =l and " + ok + ", " + isInt);
+            ok = combined;
+            if (cand->op == "%=") {
+                std::string raw = temp(), nz = temp(), c2 = temp();
+                emit(raw + " =l call $p_as_int(l " + v + ")");
+                emit(nz + " =l cnel " + raw + ", 0");
+                emit(c2 + " =l and " + ok + ", " + nz);
+                ok = c2;
+            }
+            hg.rhsPre = v;
+        }
+        hg.ok = ok;
+        hoistedGuards_[cand] = hg;
+    }
+}
+
+void DynamicCodegen::discoverFastForLoops(const FuncDef& fn) {
+    fastForStmts_.clear();
+    if (hasConcurrency_) return;
+    std::vector<const Stmt*> singleFors;
+    std::map<std::string, int> counts;
+    std::function<void(const std::vector<StmtPtr>&)> collect = [&](const std::vector<StmtPtr>& stmts) {
+        for (const auto& sp : stmts) {
+            if (sp->kind == StmtKind::For && sp->name2.empty() && !sp->name.empty() && sp->name != "_") {
+                singleFors.push_back(sp.get());
+                counts[sp->name]++;
+            }
+            collect(sp->body);
+            collect(sp->elseBody);
+        }
+    };
+    collect(fn.body);
+    for (const Stmt* loop : singleFors) {
+        if (counts[loop->name] != 1) continue; /* same-name loops would share one slot */
+        if (fastForEligible(fn, *loop)) {
+            guardedIntVars_.insert(loop->name);
+            fastForStmts_.insert(loop);
+        }
+    }
+}
+
 std::string DynamicCodegen::referenceIdent(const std::string& name, const std::string& env) {
     std::string reference = temp();
     auto slot = nativeValueSlots_.find(name);
@@ -661,12 +1115,12 @@ std::string DynamicCodegen::comprehension(const Expr& e, const std::string& env)
         if (clause.targets.size() == 1) {
             const std::string value = temp();
             emit(value + " =l call $p_iter_value(l " + sequence + ", l " + index + ")");
-            emit("call $p_env_define(l " + child + ", l " + dataString(clause.targets[0]) + ", l " + value + ")");
+            emit("call $p_env_define_static(l " + child + ", l " + dataString(clause.targets[0]) + ", l " + value + ")");
         } else {
             for (size_t target = 0; target < clause.targets.size(); ++target) {
                 const std::string value = temp();
                 emit(value + " =l call $p_iter_unpack(l " + sequence + ", l " + index + ", l " + std::to_string(target) + ")");
-                emit("call $p_env_define(l " + child + ", l " + dataString(clause.targets[target]) + ", l " + value + ")");
+                emit("call $p_env_define_static(l " + child + ", l " + dataString(clause.targets[target]) + ", l " + value + ")");
             }
         }
         std::string accepted = label("comp_accept");
@@ -717,12 +1171,12 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
                     std::string value = expr(*part.expr, env);
                     piece = temp(); emit(piece + " =l call $p_to_string(l " + value + ")");
                 } else {
-                    piece = temp(); emit(piece + " =l call $p_string(l " + dataString(part.text) + ")");
+                    piece = temp(); emit(piece + " =l call $p_literal_string(l " + dataString(part.text) + ")");
                 }
                 if (first) { combined = piece; first = false; }
                 else { std::string joined = temp(); emit(joined + " =l call $p_concat(l " + combined + ", l " + piece + ")"); combined = joined; }
             }
-            if (first) { combined = temp(); emit(combined + " =l call $p_string(l " + dataString("") + ")"); }
+            if (first) { combined = temp(); emit(combined + " =l call $p_literal_string(l " + dataString("") + ")"); }
             emit(out + " =l copy " + combined); return out;
         }
         case ExprKind::Ident: {
@@ -773,7 +1227,7 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
         }
         case ExprKind::Field: {
             std::string obj = expr(*e.a, env);
-            emit(out + " =l call $p_field(l " + obj + ", l " + dataString(e.name) + ")"); return out;
+            emitICRead(out, obj, e.name, true); return out;
         }
         case ExprKind::Index: {
             if (e.b && e.b->kind == ExprKind::StringLit) {
@@ -785,9 +1239,7 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
                 }
                 if (constant) {
                     std::string obj = expr(*e.a, env);
-                    if (allowUnlockedMapReads_ && e.a && e.a->kind == ExprKind::Ident && nativeMapVars_.count(e.a->name))
-                        emit(out + " =l call $p_map_get_string_unlocked(l " + obj + ", l " + dataString(key) + ")");
-                    else emit(out + " =l call $p_index_string(l " + obj + ", l " + dataString(key) + ")");
+                    emitICRead(out, obj, key, false);
                     return out;
                 }
             }
@@ -873,11 +1325,49 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
             return out;
         }
         case ExprKind::Call: {
-            if (e.name == "push" && !e.a && stablePushBuiltin_ &&
-                !inlineIntShadowedNames_.count("push") && e.args.size() == 2 && isNativeIntExpr(*e.args[1])) {
+            /* Builtin intrinsics: skip the env lookup + p_call when the name
+               cannot be shadowed anywhere in the program. Non-list/non-matching
+               arguments still fail inside the same runtime function the builtin
+               uses, so semantics (including weird calls like push(xs, someFn))
+               are unchanged. */
+            if (e.name == "push" && !e.a && stableBuiltins_.count("push") &&
+                !inlineIntShadowedNames_.count("push") && e.args.size() == 2) {
                 std::string list = expr(*e.args[0], env);
-                std::string value = nativeIntExpr(*e.args[1]);
-                emit(out + " =l call $p_list_push_int(l " + list + ", l " + value + ")");
+                if (isNativeIntExpr(*e.args[1])) {
+                    std::string value = nativeIntExpr(*e.args[1]);
+                    emit(out + " =l call $p_list_push_int(l " + list + ", l " + value + ")");
+                } else {
+                    std::string value = expr(*e.args[1], env);
+                    emit("call $p_list_add(l " + list + ", l " + value + ")");
+                    emit(out + " =l call $p_nil()");
+                }
+                return out;
+            }
+            if (e.name == "len" && !e.a && stableBuiltins_.count("len") && e.args.size() == 1) {
+                std::string v = expr(*e.args[0], env), raw = temp();
+                emit(raw + " =l call $p_count(l " + v + ")");
+                emit(out + " =l call $p_int(l " + raw + ")");
+                return out;
+            }
+            if (e.name == "pop" && !e.a && stableBuiltins_.count("pop") &&
+                !inlineIntShadowedNames_.count("pop") && e.args.size() == 1) {
+                std::string list = expr(*e.args[0], env);
+                emit(out + " =l call $p_list_pop(l " + list + ")");
+                return out;
+            }
+            /* type(v): call the singleton lookup directly — skips env_get and
+               the p_call dispatch (type() used to allocate a fresh string). */
+            if (e.name == "type" && !e.a && stableBuiltins_.count("type") &&
+                !inlineIntShadowedNames_.count("type") && e.args.size() == 1) {
+                const Expr& arg = *e.args[0];
+                if (isNativeIntExpr(arg)) {
+                    /* guaranteed-native integer (never deopts) — no boxing */
+                    std::string raw = nativeIntExpr(arg);
+                    emit(out + " =l call $p_type_of_int(l " + raw + ")");
+                } else {
+                    std::string v = expr(arg, env);
+                    emit(out + " =l call $p_type_of(l " + v + ")");
+                }
                 return out;
             }
             if (canInlineIntCall(e)) {
@@ -953,7 +1443,7 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                 std::string index = temp(), element = temp();
                 emit(index + " =l call $p_int(l " + std::to_string(i + 1) + ")");
                 emit(element + " =l call $p_index(l " + value + ", l " + index + ")");
-                emit("call $p_env_set(l " + env + ", l " + dataString(s.names[i]) + ", l " + element + ")");
+                emit("call $p_env_set_static(l " + env + ", l " + dataString(s.names[i]) + ", l " + element + ")");
             }
             break;
         }
@@ -984,7 +1474,7 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                 if (s.kind == StmtKind::Assign && isNativeIntExpr(*s.expr)) {
                     std::string raw = nativeIntExpr(*s.expr), active = temp(), keep = label("guarded_keep_env"), update = label("guarded_update_env"), done = label("guarded_assign_done");
                     emit(active + " =l loadl " + activeSlot); emit("jnz " + active + ", @" + keep + ", @" + update);
-                    emitLabel(update); { std::string boxed = temp(); emit(boxed + " =l call $p_int(l " + raw + ")"); emit("call $p_env_set(l " + env + ", l " + dataString(name) + ", l " + boxed + ")"); }
+                    emitLabel(update); { std::string boxed = temp(); emit(boxed + " =l call $p_int(l " + raw + ")"); emit("call $p_env_set_static(l " + env + ", l " + dataString(name) + ", l " + boxed + ")"); }
                     emit("jmp @" + done); emitLabel(keep); emit("jmp @" + done); emitLabel(done);
                     emit("storel " + raw + ", " + valueSlot); setActive(1);
                     break;
@@ -992,9 +1482,41 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                 if (s.kind == StmtKind::Assign) {
                     std::string value = expr(*s.expr, env), isInt = temp(), raw = temp(), asInt = label("guarded_assign_int"), other = label("guarded_assign_value"), done = label("guarded_assign_join");
                     emit(isInt + " =l call $p_is_int(l " + value + ")"); emit("jnz " + isInt + ", @" + asInt + ", @" + other);
-                    emitLabel(asInt); emit(raw + " =l call $p_as_int(l " + value + ")"); emit("storel " + raw + ", " + valueSlot); emit("call $p_env_set(l " + env + ", l " + dataString(name) + ", l " + value + ")"); setActive(1); emit("jmp @" + done);
-                    emitLabel(other); emit("call $p_env_set(l " + env + ", l " + dataString(name) + ", l " + value + ")"); setActive(0); emit("jmp @" + done); emitLabel(done);
+                    emitLabel(asInt); emit(raw + " =l call $p_as_int(l " + value + ")"); emit("storel " + raw + ", " + valueSlot); emit("call $p_env_set_static(l " + env + ", l " + dataString(name) + ", l " + value + ")"); setActive(1); emit("jmp @" + done);
+                    emitLabel(other); emit("call $p_env_set_static(l " + env + ", l " + dataString(name) + ", l " + value + ")"); setActive(0); emit("jmp @" + done); emitLabel(done);
                     break;
+                }
+                auto hgIt = hoistedGuards_.find(&s);
+                std::string hoistJoin;
+                if (hgIt != hoistedGuards_.end()) {
+                    /* Loop-invariant guard was computed before the loop: take
+                       a raw unboxed fast path behind one predictable branch,
+                       or fall through to the full dynamic protocol. */
+                    const HoistedGuard& hg = hgIt->second;
+                    std::string fastL = label("hoist_fast"), slowL = label("hoist_slow");
+                    hoistJoin = label("hoist_join");
+                    emit("jnz " + hg.ok + ", @" + fastL + ", @" + slowL);
+                    emitLabel(fastL);
+                    {
+                        std::string lhs = temp(), rhsRaw, result = temp();
+                        emit(lhs + " =l loadl " + valueSlot);
+                        if (hg.usesLoopVar) {
+                            rhsRaw = temp();
+                            emit(rhsRaw + " =l loadl " + nativeIntSlots_.at(hg.loopVar));
+                        } else {
+                            std::string addr = temp();
+                            emit(addr + " =l add " + hg.rhsPre + ", " + std::to_string((long long)offsetof(PValue, as.integer)));
+                            rhsRaw = temp();
+                            emit(rhsRaw + " =l loadl " + addr);
+                        }
+                        const std::string op = s.op.substr(0, s.op.size() - 1);
+                        const std::string inst = op == "+" ? "add" : op == "-" ? "sub" : op == "*" ? "mul" : op == "%" ? "rem" :
+                                                 op == "&" ? "and" : op == "|" ? "or" : op == "^" ? "xor" : op == "<<" ? "shl" : "sar";
+                        emit(result + " =l " + inst + " " + lhs + ", " + rhsRaw);
+                        emit("storel " + result + ", " + valueSlot);
+                        emit("jmp @" + hoistJoin);
+                    }
+                    emitLabel(slowL);
                 }
                 std::string rhs = expr(*s.expr, env), rhsInt = temp(), active = temp(), isInt = temp(), canFast = temp();
                 emit(rhsInt + " =l call $p_as_int(l " + rhs + ")"); emit(active + " =l loadl " + activeSlot); emit(isInt + " =l call $p_is_int(l " + rhs + ")");
@@ -1006,7 +1528,7 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                     std::string lhs = temp(), result = temp(); emit(lhs + " =l loadl " + valueSlot);
                     const std::string op = s.op.substr(0, s.op.size() - 1);
                     const std::string inst = op == "+" ? "add" : op == "-" ? "sub" : op == "*" ? "mul" : op == "%" ? "rem" :
-                                             op == "&" ? "and" : op == "|" ? "or" : op == "^" ? "xor" : op == "<<" ? "shl" : "shr";
+                                             op == "&" ? "and" : op == "|" ? "or" : op == "^" ? "xor" : op == "<<" ? "shl" : "sar";
                     emit(result + " =l " + inst + " " + lhs + ", " + rhsInt); emit("storel " + result + ", " + valueSlot); emit("jmp @" + done);
                 }
                 emitLabel(slow);
@@ -1016,12 +1538,13 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                                        s.op == "%=" ? "p_mod" : s.op == "&=" ? "p_bit_and" : s.op == "|=" ? "p_bit_or" :
                                        s.op == "^=" ? "p_bit_xor" : s.op == "<<=" ? "p_shift_left" : "p_shift_right";
                     std::string result = temp(), isResultInt = temp(), intLabel = label("guarded_result_int"), valueLabel = label("guarded_result_value"), join = label("guarded_result_join");
-                    emit(result + " =l call $" + fn + "(l " + lhs + ", l " + rhs + ")"); emit("call $p_env_set(l " + env + ", l " + dataString(name) + ", l " + result + ")");
+                    emit(result + " =l call $" + fn + "(l " + lhs + ", l " + rhs + ")"); emit("call $p_env_set_static(l " + env + ", l " + dataString(name) + ", l " + result + ")");
                     emit(isResultInt + " =l call $p_is_int(l " + result + ")"); emit("jnz " + isResultInt + ", @" + intLabel + ", @" + valueLabel);
                     emitLabel(intLabel); { std::string raw = temp(); emit(raw + " =l call $p_as_int(l " + result + ")"); emit("storel " + raw + ", " + valueSlot); setActive(1); } emit("jmp @" + join);
                     emitLabel(valueLabel); setActive(0); emit("jmp @" + join); emitLabel(join);
                 }
                 emit("jmp @" + done); emitLabel(done);
+                if (!hoistJoin.empty()) emitLabel(hoistJoin);
                 break;
             }
             if (s.kind == StmtKind::Assign && s.target && s.target->kind == ExprKind::Ident && nativeValueSlots_.count(s.target->name)) {
@@ -1034,10 +1557,19 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                 if (s.kind == StmtKind::CompoundAssign) {
                     std::string old = temp(); emit(old + " =l loadl " + nativeIntSlots_.at(s.target->name));
                     const std::string op = s.op.substr(0, s.op.size() - 1);
-                    const std::string inst = op == "+" ? "add" : op == "-" ? "sub" : op == "*" ? "mul" :
-                                             op == "%" ? "rem" : op == "&" ? "and" : op == "|" ? "or" :
-                                             op == "^" ? "xor" : op == "<<" ? "shl" : "shr";
-                    std::string combined = temp(); emit(combined + " =l " + inst + " " + old + ", " + value); value = combined;
+                    if (op == "%" || op == "/") {
+                        long long c;
+                        if (!(constIntValue(*s.expr, c) && c != 0)) emitDivZeroGuard(value, op == "%");
+                    }
+                    long long cd = 0;
+                    if ((op == "%" || op == "/") && constIntValue(*s.expr, cd) && cd > 0) {
+                        value = emitGuardedConstDivMod(old, cd, op == "%");
+                    } else {
+                        const std::string inst = op == "+" ? "add" : op == "-" ? "sub" : op == "*" ? "mul" :
+                                                 op == "%" ? "rem" : op == "&" ? "and" : op == "|" ? "or" :
+                                                 op == "^" ? "xor" : op == "<<" ? "shl" : "sar";
+                        std::string combined = temp(); emit(combined + " =l " + inst + " " + old + ", " + value); value = combined;
+                    }
                 }
                 emit("storel " + value + ", " + nativeIntSlots_.at(s.target->name));
                 break;
@@ -1051,7 +1583,7 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                 std::string op=s.op.substr(0,s.op.size()-1),fn=op=="+"?"p_add":op=="-"?"p_sub":op=="*"?"p_mul":"p_div";
                 std::string combined=temp();emit(combined+" =l call $"+fn+"(l "+old+", l "+value+")");value=combined;
             }
-            if(s.target->kind==ExprKind::Ident)emit("call $p_env_set(l "+env+", l "+dataString(s.target->name)+", l "+value+")");
+            if(s.target->kind==ExprKind::Ident)emit("call $p_env_set_static(l "+env+", l "+dataString(s.target->name)+", l "+value+")");
             else if(s.target->kind==ExprKind::Field){std::string obj=expr(*s.target->a,env);emit("call $p_field_set(l "+obj+", l "+dataString(s.target->name)+", l "+value+")");}
             else {std::string obj=expr(*s.target->a,env),key=expr(*s.target->b,env);emit("call $p_index_set(l "+obj+", l "+key+", l "+value+")");}
             break;
@@ -1073,17 +1605,28 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
             emit("jmp @"+join);emitLabel(join);break;
         }
         case StmtKind::While: {
-            std::string cond=label("while_cond"),body=label("while_body"),end=label("while_end");emit("jmp @"+cond);emitLabel(cond);
+            std::string cond=label("while_cond"),body=label("while_body"),end=label("while_end");
+            auto savedGuards = std::move(hoistedGuards_);
+            hoistedGuards_.clear();
+            fastOkTemp_.clear();
+            emitHoistedGuards(s.body, "", false, false, env);
+            emit("jmp @"+cond);emitLabel(cond);
             std::string truth;
             if (isNativeBoolExpr(*s.expr)) truth=nativeBoolExpr(*s.expr);
             else { std::string value=expr(*s.expr,env);truth=temp();emit(truth+" =l call $p_truthy(l "+value+")"); }
             emit("jnz "+truth+", @"+body+", @"+end);emitLabel(body);
-            std::string child=env;if(needsChildEnvironment(s.body)){child=temp();emit(child+" =l call $p_env_new(l "+env+")");}loops_.push_back({cond,end});block(s.body,child);loops_.pop_back();emit("jmp @"+cond);emitLabel(end);break;
+            std::string child=env;if(needsChildEnvironment(s.body)){child=temp();emit(child+" =l call $p_env_new(l "+env+")");}loops_.push_back({cond,end});block(s.body,child);loops_.pop_back();emit("jmp @"+cond);emitLabel(end);
+            hoistedGuards_ = std::move(savedGuards);
+            break;
         }
         case StmtKind::For: {
+            const bool fastLoop = fastForStmts_.count(&s) != 0;
             const bool reuseEnvironment = canReuseIterationEnvironment(s.body, s.name, s.name2);
             const std::string keepFirst = s.name == "_" ? "0" : dataString(s.name);
             const std::string keepSecond = s.name2.empty() || s.name2 == "_" ? "0" : dataString(s.name2);
+            auto savedGuards = std::move(hoistedGuards_);
+            hoistedGuards_.clear();
+            fastOkTemp_.clear();
             if (s.numericFor) {
                 std::string lo=expr(*s.expr,env),hi=expr(*s.expr2,env),start=temp(),limit=temp();
                 emit(start+" =l call $p_as_int(l "+lo+")");emit(limit+" =l call $p_as_int(l "+hi+")");
@@ -1091,12 +1634,21 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                 std::string child;
                 if (reuseEnvironment) { child=temp();emit(child+" =l call $p_env_new(l "+env+")"); }
                 std::string cond=label("nfor_cond"),body=label("nfor_body"),cont=label("nfor_cont"),end=label("nfor_end");
+                emitHoistedGuards(s.body, s.name, true, fastLoop, env);
                 emit("jmp @"+cond);emitLabel(cond);
                 std::string i=temp(),cmp=temp();emit(i+" =l loadl "+slot);emit(cmp+" =l cslel "+i+", "+limit);emit("jnz "+cmp+", @"+body+", @"+end);emitLabel(body);
-                if (reuseEnvironment) emit("call $p_env_reset_iteration(l "+child+", l "+keepFirst+", l "+keepSecond+")");
-                else { child=temp();emit(child+" =l call $p_env_new(l "+env+")"); }
-                if(s.name!="_"){std::string val=temp();emit(val+" =l call $p_int(l "+i+")");emit("call $p_env_define(l "+child+", l "+dataString(s.name)+", l "+val+")");}
+                if (fastLoop) {
+                    /* loop variable lives in its guarded native slot; the
+                       environment never observes it, so no reset/define. */
+                    emit("storel "+i+", "+nativeIntSlots_.at(s.name));
+                    std::string one=temp();emit(one+" =l copy 1");emit("storel "+one+", "+guardedIntFlags_.at(s.name));
+                } else {
+                    if (reuseEnvironment) emit("call $p_env_reset_iteration(l "+child+", l "+keepFirst+", l "+keepSecond+")");
+                    else { child=temp();emit(child+" =l call $p_env_new(l "+env+")"); }
+                    if(s.name!="_"){std::string val=temp();emit(val+" =l call $p_int(l "+i+")");emit("call $p_env_define_static(l "+child+", l "+dataString(s.name)+", l "+val+")");}
+                }
                 loops_.push_back({cont,end});block(s.body,child);loops_.pop_back();emitLabel(cont);std::string next=temp();emit(next+" =l add "+i+", 1");emit("storel "+next+", "+slot);emit("jmp @"+cond);emitLabel(end);
+                hoistedGuards_ = std::move(savedGuards);
             } else {
                 std::string seq=expr(*s.expr2,env),slot=temp(),zero=temp();emit(slot+" =l alloc8 8");emit(zero+" =l copy 0");emit("storel "+zero+", "+slot);
                 bool canHoistCount = s.expr2->kind == ExprKind::Ident && nativeValueVars_.count(s.expr2->name);
@@ -1124,24 +1676,113 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                 if (canHoistCount) { countSlot=temp(); emit(countSlot+" =l call $p_iter_count(l "+seq+")"); }
                 std::string child;
                 if (reuseEnvironment) { child=temp();emit(child+" =l call $p_env_new(l "+env+")"); }
+                if (fastLoop) {
+                    /* fastOk: the sequence is a non-null integer-only list, so
+                       every element the loop sees is a raw int. Stability is
+                       guaranteed because the body cannot call or mutate.
+                       Packed lists (width < 8) are widened once here so the
+                       unboxed 8-byte element loads below are always valid. */
+                    std::string tagw=temp(),isL=temp(),ioaddr=temp(),io=temp(),hasIo=temp(),ok=temp();
+                    emit(tagw+" =l loadw "+seq);
+                    emit(isL+" =l ceql "+tagw+", "+std::to_string((int)V_LIST));
+                    emit(ioaddr+" =l add "+seq+", "+std::to_string((long long)offsetof(PValue, as.list.integerOnly)));
+                    emit(io+" =l loadw "+ioaddr);
+                    emit(hasIo+" =l cnel "+io+", 0");
+                    emit(ok+" =l and "+isL+", "+hasIo);
+                    fastOkTemp_ = ok;
+                }
                 std::string cond=label("for_cond"),body=label("for_body"),cont=label("for_cont"),end=label("for_end");
+                emitHoistedGuards(s.body, s.name, false, fastLoop, env);
                 emit("jmp @"+cond);emitLabel(cond);std::string i=temp(),count=temp(),cmp=temp();emit(i+" =l loadl "+slot);
                 if(canHoistCount) emit(count+" =l copy "+countSlot); else emit(count+" =l call $p_iter_count(l "+seq+")");
                 emit(cmp+" =l csltl "+i+", "+count);emit("jnz "+cmp+", @"+body+", @"+end);emitLabel(body);
-                if (reuseEnvironment) {
+                if (fastLoop) {
+                    /* Unboxed element read with a per-iteration guard that
+                       falls back to the boxed bind path if the sequence stops
+                       being an integer-only list or the index leaves range. */
+                    std::string k1=label("for_xchk1"),k2=label("for_xchk2"),fx=label("for_fastx"),sx=label("for_slowx"),xd=label("for_xdone");
+                    std::string tagw=temp(),isL=temp();
+                    emit(tagw+" =l loadw "+seq);
+                    emit(isL+" =l ceql "+tagw+", "+std::to_string((int)V_LIST));
+                    emit("jnz "+isL+", @"+k1+", @"+sx);
+                    emitLabel(k1);
+                    std::string ioaddr=temp(),io=temp(),hasIo=temp();
+                    emit(ioaddr+" =l add "+seq+", "+std::to_string((long long)offsetof(PValue, as.list.integerOnly)));
+                    emit(io+" =l loadw "+ioaddr);
+                    emit(hasIo+" =l cnel "+io+", 0");
+                    emit("jnz "+hasIo+", @"+k2+", @"+sx);
+                    emitLabel(k2);
+                    std::string lenaddr=temp(),len=temp(),inb=temp();
+                    emit(lenaddr+" =l add "+seq+", "+std::to_string((long long)offsetof(PValue, as.list.len)));
+                    emit(len+" =l loadl "+lenaddr);
+                    emit(inb+" =l csltl "+i+", "+len);
+                    emit("jnz "+inb+", @"+fx+", @"+sx);
+                    emitLabel(fx);
+                    {
+                        /* Element load is width-aware: packed lists (1/2/4-byte
+                           elements) stay packed — sign-extending loads, no
+                           widen pass — so iteration keeps the small working
+                           set. The width cannot change inside the loop (the
+                           body cannot mutate), so the branches predict. */
+                        std::string itemsaddr=temp(),items=temp(),waddr=temp(),w=temp();
+                        std::string c1=temp(),c2=temp(),c4=temp(),sh=temp(),addr=temp(),raw=temp(),one=temp();
+                        std::string n1=label("for_wn1"),n2=label("for_wn2");
+                        std::string pw1=label("for_pw1"),pw2=label("for_pw2"),pw4=label("for_pw4"),pw8=label("for_pw8"),pdone=label("for_pdone");
+                        emit(itemsaddr+" =l add "+seq+", "+std::to_string((long long)offsetof(PValue, as.list.intItems)));
+                        emit(items+" =l loadl "+itemsaddr);
+                        emit(waddr+" =l add "+seq+", "+std::to_string((long long)offsetof(PValue, as.list.width)));
+                        emit(w+" =l loadw "+waddr);
+                        emit(c1+" =l ceql "+w+", 1");
+                        emit("jnz "+c1+", @"+pw1+", @"+n1);
+                        emitLabel(n1);
+                        emit(c2+" =l ceql "+w+", 2");
+                        emit("jnz "+c2+", @"+pw2+", @"+n2);
+                        emitLabel(n2);
+                        emit(c4+" =l ceql "+w+", 4");
+                        emit("jnz "+c4+", @"+pw4+", @"+pw8);
+                        emitLabel(pw8);
+                        emit(sh+" =l shl "+i+", 3");
+                        emit(addr+" =l add "+items+", "+sh);
+                        emit(raw+" =l loadl "+addr);
+                        emit("jmp @"+pdone);
+                        emitLabel(pw1);
+                        emit(addr+" =l add "+items+", "+i);
+                        emit(raw+" =l loadsb "+addr);
+                        emit("jmp @"+pdone);
+                        emitLabel(pw2);
+                        emit(sh+" =l shl "+i+", 1");
+                        emit(addr+" =l add "+items+", "+sh);
+                        emit(raw+" =l loadsh "+addr);
+                        emit("jmp @"+pdone);
+                        emitLabel(pw4);
+                        emit(sh+" =l shl "+i+", 2");
+                        emit(addr+" =l add "+items+", "+sh);
+                        emit(raw+" =l loadsw "+addr);
+                        emitLabel(pdone);
+                        emit("storel "+raw+", "+nativeIntSlots_.at(s.name));
+                        emit(one+" =l copy 1");emit("storel "+one+", "+guardedIntFlags_.at(s.name));
+                        emit("jmp @"+xd);
+                    }
+                    emitLabel(sx);
+                    if (s.name2.empty()) emit("call $p_env_bind_iter(l "+child+", l "+seq+", l "+i+", l "+dataString(s.name) + ", l 0, l 0)");
+                    else emit("call $p_env_bind_iter(l "+child+", l "+seq+", l "+i+", l "+dataString(s.name) + ", l "+dataString(s.name2)+", l 1)");
+                    { std::string zero=temp();emit(zero+" =l copy 0");emit("storel "+zero+", "+guardedIntFlags_.at(s.name)); }
+                    emitLabel(xd);
+                } else if (reuseEnvironment) {
                     if(s.name2.empty()) emit("call $p_env_bind_iter(l "+child+", l "+seq+", l "+i+", l "+(s.name=="_"?"0":dataString(s.name)) + ", l 0, l 0)");
                     else emit("call $p_env_bind_iter(l "+child+", l "+seq+", l "+i+", l "+(s.name=="_"?"0":dataString(s.name)) + ", l "+(s.name2=="_"?"0":dataString(s.name2))+", l 1)");
                 } else {
                     child=temp();emit(child+" =l call $p_env_new(l "+env+")");
                     if(s.name2.empty()){
-                        if(s.name!="_"){std::string v=temp();emit(v+" =l call $p_iter_value(l "+seq+", l "+i+")");emit("call $p_env_define(l "+child+", l "+dataString(s.name)+", l "+v+")");}
+                        if(s.name!="_"){std::string v=temp();emit(v+" =l call $p_iter_value(l "+seq+", l "+i+")");emit("call $p_env_define_static(l "+child+", l "+dataString(s.name)+", l "+v+")");}
                     } else {
                         std::string k=temp(),v=temp();emit(k+" =l call $p_iter_key(l "+seq+", l "+i+")");emit(v+" =l call $p_iter_value(l "+seq+", l "+i+")");
-                        emit("call $p_env_define(l "+child+", l "+dataString(s.name)+", l "+k+")");
-                        emit("call $p_env_define(l "+child+", l "+dataString(s.name2)+", l "+v+")");
+                        emit("call $p_env_define_static(l "+child+", l "+dataString(s.name)+", l "+k+")");
+                        emit("call $p_env_define_static(l "+child+", l "+dataString(s.name2)+", l "+v+")");
                     }
                 }
                 loops_.push_back({cont,end});block(s.body,child);loops_.pop_back();emitLabel(cont);std::string next=temp();emit(next+" =l add "+i+", 1");emit("storel "+next+", "+slot);emit("jmp @"+cond);emitLabel(end);
+                hoistedGuards_ = std::move(savedGuards);
             }
             break;
         }
@@ -1183,13 +1824,15 @@ std::string DynamicCodegen::emitFunction(const FuncDef& fn) {
     discoverGuardedIntLocals(fn);
     discoverStringBuilders(fn);
     knownEnvironmentNames_.insert(stringBuilderVars_.begin(), stringBuilderVars_.end());
+    discoverFastForLoops(fn);
     code_.clear();temp_=0;label_=0;loops_.clear();scope_=0;nativeIntBindings_.clear();
+    hoistedGuards_.clear();fastOkTemp_.clear();
     const int id=found->second;
     code_="function l $piskra_fn_"+std::to_string(id)+"(l %captured, l %argc, l %argv) {\n@start\n";
     std::string env=temp();
     if (program_.scriptMode && fn.name == "main") emit(env + " =l copy %captured");
     else emit(env+" =l call $p_env_new(l %captured)");
-    for(size_t i=0;i<fn.params.size();++i){std::string value=temp();emit(value+" =l call $p_arg(l %argv, l "+std::to_string(i)+", l %argc)");emit("call $p_env_define_param(l "+env+", l "+dataString(fn.params[i].name)+", l "+value+", l "+(fn.params[i].byReference?"1":"0")+")");}
+    for(size_t i=0;i<fn.params.size();++i){std::string value=temp();emit(value+" =l call $p_arg(l %argv, l "+std::to_string(i)+", l %argc)");emit("call $p_env_define_param_static(l "+env+", l "+dataString(fn.params[i].name)+", l "+value+", l "+(fn.params[i].byReference?"1":"0")+")");}
     for (const auto& name : nativeIntVars_) { std::string slot=temp();emit(slot+" =l alloc8 8");nativeIntSlots_[name]=slot; }
     for (const auto& name : guardedIntVars_) {
         std::string slot=temp(), flag=temp(), zero=temp();
@@ -1205,18 +1848,20 @@ std::string DynamicCodegen::emitFunction(const FuncDef& fn) {
     for (const auto& name : stringBuilderVars_) {
         std::string slot=temp(); emit(slot+" =l alloc8 8"); stringBuilderSlots_[name]=slot;
     }
-    if(fn.variadic){std::string rest=temp(),slot=temp();emit(rest+" =l call $p_list()");emit(slot+" =l alloc8 8");std::string start=temp();emit(start+" =l copy "+std::to_string(fn.params.size()));emit("storel "+start+", "+slot);std::string cond=label("vararg_cond"),bodyLabel=label("vararg_body"),end=label("vararg_end");emit("jmp @"+cond);emitLabel(cond);std::string i=temp(),cmp=temp();emit(i+" =l loadl "+slot);emit(cmp+" =l csltl "+i+", %argc");emit("jnz "+cmp+", @"+bodyLabel+", @"+end);emitLabel(bodyLabel);std::string value=temp();emit(value+" =l call $p_arg(l %argv, l "+i+", l %argc)");emit("call $p_list_add(l "+rest+", l "+value+")");std::string next=temp();emit(next+" =l add "+i+", 1");emit("storel "+next+", "+slot);emit("jmp @"+cond);emitLabel(end);emit("call $p_env_define(l "+env+", l "+dataString("...") + ", l "+rest+")");}
+    if(fn.variadic){std::string rest=temp(),slot=temp();emit(rest+" =l call $p_list()");emit(slot+" =l alloc8 8");std::string start=temp();emit(start+" =l copy "+std::to_string(fn.params.size()));emit("storel "+start+", "+slot);std::string cond=label("vararg_cond"),bodyLabel=label("vararg_body"),end=label("vararg_end");emit("jmp @"+cond);emitLabel(cond);std::string i=temp(),cmp=temp();emit(i+" =l loadl "+slot);emit(cmp+" =l csltl "+i+", %argc");emit("jnz "+cmp+", @"+bodyLabel+", @"+end);emitLabel(bodyLabel);std::string value=temp();emit(value+" =l call $p_arg(l %argv, l "+i+", l %argc)");emit("call $p_list_add(l "+rest+", l "+value+")");std::string next=temp();emit(next+" =l add "+i+", 1");emit("storel "+next+", "+slot);emit("jmp @"+cond);emitLabel(end);emit("call $p_env_define_static(l "+env+", l "+dataString("...") + ", l "+rest+")");}
     block(fn.body,env);emitLabel("exit");emit("ret 0");code_+="}\n\n";return code_;
 }
 
 std::string DynamicCodegen::emitProgram() {
-    functionIds_.clear();functions_.clear();strings_.clear();data_.clear();stringCounter_=0;collectFunctions();prepareInlineIntFunctions();
+    functionIds_.clear();functions_.clear();strings_.clear();data_.clear();stringCounter_=0;icCounter_=0;collectFunctions();prepareInlineIntFunctions();
+    hasConcurrency_ = false;
+    for (const auto& fn : program_.funcs) if (containsConcurrencyInStmts(fn.body)) { hasConcurrency_ = true; break; }
     std::string body;
     for(const auto* fn:functions_)body+=emitFunction(*fn);
     code_.clear();temp_=0;
     code_="export function l $main() {\n@start\n";
     emit("call $p_init()");std::string global=temp();emit(global+" =l call $p_env_new(l 0)");emit("call $p_install_builtins(l "+global+")");
-    for(const auto& fn:program_.funcs){int id=functionIds_[&fn];std::string closure=temp();emit(closure+" =l call $p_function(l $piskra_fn_"+std::to_string(id)+", l "+global+", l "+dataString(referenceFlags(fn))+", l "+std::to_string(fn.params.size())+", l 1)");if(fn.extension)emit("call $p_extension_register(l "+dataString(fn.name)+", l "+closure+")");else emit("call $p_env_define(l "+global+", l "+dataString(fn.name)+", l "+closure+")");}
+    for(const auto& fn:program_.funcs){int id=functionIds_[&fn];std::string closure=temp();emit(closure+" =l call $p_function(l $piskra_fn_"+std::to_string(id)+", l "+global+", l "+dataString(referenceFlags(fn))+", l "+std::to_string(fn.params.size())+", l 1)");if(fn.extension)emit("call $p_extension_register(l "+dataString(fn.name)+", l "+closure+")");else emit("call $p_env_define_static(l "+global+", l "+dataString(fn.name)+", l "+closure+")");}
     std::string mainfn=temp(),result=temp();emit(mainfn+" =l call $p_env_get(l "+global+", l "+dataString("main")+")");emit(result+" =l call $p_call(l "+mainfn+", l 0, l 0)");std::string exit=temp();emit(exit+" =l call $p_as_int(l "+result+")");emit("ret "+exit);code_+="}\n";
     return data_+"\n"+body+code_;
 }

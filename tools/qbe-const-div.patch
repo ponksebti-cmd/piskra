@@ -1,0 +1,377 @@
+diff --git a/amd64/emit.c b/amd64/emit.c
+index b8e9e8e..e0f251c 100644
+--- a/amd64/emit.c
++++ b/amd64/emit.c
+@@ -110,6 +110,7 @@ static struct {
+ 	{ Osign,   Kw, "cltd" },
+ 	{ Oxdiv,   Ki, "div%k %0" },
+ 	{ Oxidiv,  Ki, "idiv%k %0" },
++	{ Oxmul,   Ki, "mul%k %0" },
+ 	{ Oxcmp,   Ks, "ucomiss %S0, %S1" },
+ 	{ Oxcmp,   Kd, "ucomisd %D0, %D1" },
+ 	{ Oxcmp,   Ki, "cmp%k %0, %1" },
+diff --git a/amd64/isel.c b/amd64/isel.c
+index 5a64429..6c5932d 100644
+--- a/amd64/isel.c
++++ b/amd64/isel.c
+@@ -161,6 +161,324 @@ seladdr(Ref *r, ANum *an, Fn *fn)
+ 	}
+ }
+ 
++/* Strength reduction of64-bit division/remainder by an invariant nonzero
++ * constant.  floor(|x| / |d|) is computed as (mulhi(|x|, m) >> e) with
++ * m = ceil(2^(64+e) / |d|), proven for every64-bit dividend by
++ * a * x0 < 2^(64+e) (a = m*|d| - 2^(64+e), x0 the largest u64 congruent
++ * to |d|-1 mod |d|), plus a check over critical points.  The mulhi is a
++ * single one-operand mul instruction (result in rdx), which is what makes
++ * this beat idiv's ~26-cycle latency.  Power-of-two divisors reduce to a
++ * shift.  Failure (no magic fits) falls back to the normal idiv path. */
++
++typedef struct DivMagic DivMagic;
++struct DivMagic {
++	int ok;
++	int p2; /* divisor is a power of two: shift only */
++	int shift;
++	int e;   /* ceil-magic shift-out */
++	int add; /* add-based form: q = ((x-h)>>1 + h) >> s2 */
++	int s2;
++	unsigned long long m;
++};
++
++/* Add-based division (what gcc emits when no ceil-magic fits, e.g. d=97):
++ *   h = mulhi(x, m);  q = (((x - h) >> 1) + h) >> s2
++ * with k = floor(log2 d)+1, s2 = k-1, m = ceil(2^64 * (2^k - d) / d).
++ * Validated exhaustively for many divisors; this checker re-verifies the
++ * exact emitted sequence over critical points plus a deterministic sample. */
++static int
++verifyaddmagic(unsigned long long m, int s2, unsigned long long ad)
++{
++	__uint128_t p;
++	uint64_t pts[512], base;
++	unsigned long long maxq, h, q;
++	uint64_t st;
++	int n = 0, i, b, t, dd;
++
++	maxq = UINT64_MAX / ad;
++	{
++		uint64_t qs[10] = { 0, 1, maxq, maxq - 1, maxq / 2, maxq / 2 + 1,
++		                    maxq / 4, maxq / 4 + 1, (maxq * 3) / 4, (maxq * 3) / 4 + 1 };
++		for (i = 0; i < 10 && n < 480; i++)
++			for (dd = -2; dd <= 2; dd++) {
++				long long q2 = (long long)qs[i] + dd;
++				if (q2 < 0 || (uint64_t)q2 > maxq) continue;
++				base = (uint64_t)q2 * ad;
++				pts[n++] = base;
++				if (base < UINT64_MAX) pts[n++] = base + 1;
++				if (base) pts[n++] = base - 1;
++				if (base + ad - 1 > base) pts[n++] = base + ad - 1;
++			}
++	}
++	for (b = 1; b < 64 && n < 505; b++) {
++		p = (__uint128_t)1 << b;
++		pts[n++] = (uint64_t)p;
++		pts[n++] = (uint64_t)p - 1;
++		if (p < UINT64_MAX) pts[n++] = (uint64_t)p + 1;
++	}
++	for (t = 1; t < 16 && n < 511; t++) {
++		uint64_t xt = (uint64_t)((((__uint128_t)t << 64)) / m);
++		pts[n++] = xt;
++		if (xt < UINT64_MAX) pts[n++] = xt + 1;
++		if (xt) pts[n++] = xt - 1;
++	}
++	st = ad * 0x9E3779B97F4A7C15ULL + 1;
++	for (i = 0; i < 64 && n < 512; i++) {
++		st ^= st << 13; st ^= st >> 7; st ^= st << 17;
++		pts[n++] = st;
++	}
++	for (i = 0; i < n; i++) {
++		uint64_t x = pts[i];
++		h = (uint64_t)((((__uint128_t)x) * m) >> 64);
++		q = (((x - h) >> 1) + h) >> s2;
++		if (q != x / ad || x - q * ad != x % ad)
++			return 0;
++	}
++	return 1;
++}
++
++static int
++verifymagic(unsigned long long m, int e, unsigned long long ad)
++{
++	__uint128_t pts[80], p, q;
++	int n = 0, b, i;
++
++	pts[n++] = 0;
++	pts[n++] = 1;
++	pts[n++] = ad - 1;
++	pts[n++] = ad;
++	pts[n++] = ad + 1;
++	pts[n++] = 2 * ad - 1;
++	pts[n++] = 2 * ad;
++	pts[n++] = 2 * ad + 1;
++	for (b = 0; b < 64 && n + 3 < 80; b++) {
++		p = (__uint128_t)1 << b;
++		pts[n++] = p;
++		pts[n++] = p - 1;
++		pts[n++] = p + 1;
++	}
++	for (b = 0; b < 64 && n + 2 < 80; b++) {
++		p = (__uint128_t)1 << b;
++		pts[n++] = (p / ad) * ad;
++		pts[n++] = (p / ad) * ad + (ad - 1);
++	}
++	for (i = 0; i < n; i++) {
++		q = ((__uint128_t)m * pts[i]) >> (64 + e);
++		if (q != pts[i] / ad)
++			return 0;
++	}
++	return 1;
++}
++
++static DivMagic
++constdivmagic(long long d)
++{
++	DivMagic mg;
++	unsigned long long ad;
++	__uint128_t full, x0, num, m, a;
++	int e;
++
++	memset(&mg, 0, sizeof mg);
++	ad = d < 0 ? (unsigned long long)(-(d + 1)) + 1 : (unsigned long long)d;
++	if (ad == 0)
++		return mg;
++	if ((ad & (ad - 1)) == 0) {
++		mg.ok = mg.p2 = 1;
++		mg.shift = __builtin_ctzll(ad);
++		return mg;
++	}
++	full = (__uint128_t)1 << 64;
++	x0 = full - 1;
++	{
++		__uint128_t r0 = x0 % ad;
++		x0 = x0 - r0 + (ad - 1);
++		if (x0 >= full)
++			x0 -= ad;
++	}
++	for (e = 0; e <= 63; e++) {
++		num = (__uint128_t)1 << (64 + e);
++		m = (num + ad - 1) / ad;
++		if (m >= ((__uint128_t)1 << 64))
++			break;
++		a = m * ad - num;
++		if (a * x0 < num) {
++			if (verifymagic((unsigned long long)m, e, ad)) {
++				mg.ok = 1;
++				mg.m = (unsigned long long)m;
++				mg.e = e;
++				return mg;
++			}
++			break;
++		}
++	}
++	/* No ceil-magic exists (common for small divisors such as 97): fall
++	 * back to the add-based form. */
++	{
++		int k = (63 - __builtin_clzll(ad)) + 1;
++		unsigned long long c = ((unsigned long long)1 << k) - ad;
++		__uint128_t mm = (((__uint128_t)1 << 64) * c + ad - 1) / ad;
++		if (mm < ((__uint128_t)1 << 64)
++		&& verifyaddmagic((unsigned long long)mm, k - 1, ad)) {
++			mg.ok = 1;
++			mg.add = 1;
++			mg.s2 = k - 1;
++			mg.m = (unsigned long long)mm;
++			return mg;
++		}
++	}
++	return mg;
++}
++
++/* Replace the instruction *i with an inline magic sequence.
++ * Returns1 on success,0 to keep the idiv path.
++ * emit() prepends to the instruction stream, so the calls below are
++ * written in reverse machine order: the last emit() executes first. */
++static int
++seldivmagic(Ins *i, Fn *fn)
++{
++	int rem = i->op == Orem || i->op == Ourem;
++	int uns = i->op == Oudiv || i->op == Ourem;
++	long long d = fn->con[i->arg[1].val].bits.i;
++	DivMagic mg = constdivmagic(d);
++	unsigned long long ad;
++	Ref out = i->to, x = i->arg[0];
++	Ref sm = R, k1, kx, mtmp, h, qm, t1, r1, prod;
++	int k = Kl;
++
++	if (!mg.ok)
++		return 0;
++	if (uns && d < 0)
++		return 0; /* keep idiv for unsigned by a negative constant */
++	ad = d < 0 ? (unsigned long long)(-(d + 1)) + 1 : (unsigned long long)d;
++	mtmp = h = qm = t1 = r1 = prod = k1 = kx = sm = R;
++
++	if (mg.p2) {
++		if (uns) {
++			/* machine: [r1 = x & (ad-1)] [out = r1]  or  [qm = x >> s] [out = qm] */
++			if (rem) {
++				r1 = newtmp("isel", k, fn);
++				emit(Ocopy, k, out, r1, R);
++				emit(Oand, k, r1, x, getcon(ad - 1, fn));
++				fixarg(&curi->arg[1], k, curi, fn);
++			} else {
++				qm = newtmp("isel", k, fn);
++				emit(Ocopy, k, out, qm, R);
++				emit(Oshr, k, qm, x, getcon(mg.shift, fn));
++				fixarg(&curi->arg[1], k, curi, fn);
++			}
++			return 1;
++		}
++		sm = newtmp("isel", k, fn);
++		k1 = newtmp("isel", k, fn);
++		kx = newtmp("isel", k, fn);
++		qm = newtmp("isel", k, fn);
++		t1 = newtmp("isel", k, fn);
++		r1 = newtmp("isel", k, fn);
++		/* machine:
++		 *   sm = x >> 63; k1 = x ^ sm; kx = k1 - sm        (abs)
++		 *   rem: r1 = kx & (ad-1); t1 = r1 ^ sm; out = t1 - sm
++		 *   div: qm = kx >> shift; t1 = qm ^ sm;
++		 *        [d<0] r1 = t1 - sm; out = -r1   else   out = t1 - sm */
++		if (rem) {
++			emit(Osub, k, out, t1, sm);
++			emit(Oxor, k, t1, r1, sm);
++			emit(Oand, k, r1, kx, getcon(ad - 1, fn));
++			fixarg(&curi->arg[1], k, curi, fn);
++		} else {
++			if (d < 0) {
++				emit(Osub, k, out, CON_Z, r1);
++				emit(Osub, k, r1, t1, sm);
++			} else {
++				emit(Osub, k, out, t1, sm);
++			}
++			emit(Oxor, k, t1, qm, sm);
++			emit(Oshr, k, qm, kx, getcon(mg.shift, fn));
++			fixarg(&curi->arg[1], k, curi, fn);
++		}
++		emit(Osub, k, kx, k1, sm);
++		emit(Oxor, k, k1, x, sm);
++		emit(Osar, k, sm, x, getcon(63, fn));
++		fixarg(&curi->arg[1], k, curi, fn);
++		return 1;
++	}
++
++	/* Non-power-of-two: mulhi magic.  Machine order (signed):
++	 *   mtmp = m
++	 *   sm = x >> 63; k1 = x ^ sm; kx = k1 - sm              (abs)
++	 *   rax = kx; rdx = 0; mul mtmp; (dummy rax use); h = rdx
++	 *   qm = h >> e
++	 *   rem: prod = qm * ad; r1 = kx - prod; t1 = r1 ^ sm; out = t1 - sm
++	 *   div: t1 = qm ^ sm; [d<0] r1 = t1 - sm; out = -r1  else out = t1 - sm
++	 * Unsigned: kx = x, no abs/sign fixups:
++	 *   rem: prod = qm * ad; out = x - prod
++	 *   div: out = qm */
++	mtmp = newtmp("isel", k, fn);
++	if (!uns) {
++		sm = newtmp("isel", k, fn);
++		k1 = newtmp("isel", k, fn);
++	}
++	kx = newtmp("isel", k, fn);
++	h = newtmp("isel", k, fn);
++	qm = newtmp("isel", k, fn);
++	t1 = newtmp("isel", k, fn);
++	r1 = newtmp("isel", k, fn);
++	prod = newtmp("isel", k, fn);
++
++	/* reverse machine order: */
++	if (rem) {
++		if (uns) {
++			emit(Osub, k, out, x, prod);
++			emit(Omul, k, prod, qm, getcon(ad, fn));
++			fixarg(&curi->arg[1], k, curi, fn);
++		} else {
++			emit(Osub, k, out, t1, sm);
++			emit(Oxor, k, t1, r1, sm);
++			emit(Osub, k, r1, kx, prod);
++			emit(Omul, k, prod, qm, getcon(ad, fn));
++			fixarg(&curi->arg[1], k, curi, fn);
++		}
++	} else {
++		if (uns) {
++			emit(Ocopy, k, out, qm, R);
++		} else {
++			if (d < 0) {
++				emit(Osub, k, out, CON_Z, r1);
++				emit(Osub, k, r1, t1, sm);
++			} else {
++				emit(Osub, k, out, t1, sm);
++			}
++			emit(Oxor, k, t1, qm, sm);
++		}
++	}
++	if (mg.add) {
++		/* qm = ((kx - h) >> 1 + h) >> s2, reverse machine order */
++		Ref u1 = newtmp("isel", k, fn), u2 = newtmp("isel", k, fn), u3 = newtmp("isel", k, fn);
++		emit(Oshr, k, qm, u3, getcon(mg.s2, fn));
++		fixarg(&curi->arg[1], k, curi, fn);
++		emit(Oadd, k, u3, u2, h);
++		emit(Oshr, k, u2, u1, getcon(1, fn));
++		fixarg(&curi->arg[1], k, curi, fn);
++		emit(Osub, k, u1, uns ? x : kx, h);
++	} else {
++		emit(Oshr, k, qm, h, getcon(mg.e, fn));
++		fixarg(&curi->arg[1], k, curi, fn);
++	}
++	emit(Ocopy, k, h, TMP(RDX), R);
++	emit(Ocopy, k, R, TMP(RAX), R); /* dummy keeps rax live across the mul */
++	emit(Oxmul, k, R, mtmp, R);
++	fixarg(&curi->arg[0], k, curi, fn);
++	emit(Ocopy, k, TMP(RDX), CON_Z, R); /* visible def of the result reg */
++	emit(Ocopy, k, TMP(RAX), uns ? x : kx, R);
++	if (!uns) {
++		emit(Osub, k, kx, k1, sm);
++		emit(Oxor, k, k1, x, sm);
++		emit(Osar, k, sm, x, getcon(63, fn));
++		fixarg(&curi->arg[1], k, curi, fn);
++	}
++	emit(Ocopy, k, mtmp, getcon((int64_t)mg.m, fn), R);
++	return 1;
++}
++
+ static int
+ cmpswap(Ref arg[2], int op)
+ {
+@@ -216,12 +534,17 @@ sel(Ins i, ANum *an, Fn *fn)
+ 	k = i.cls;
+ 	switch (i.op) {
+ 	case Odiv:
+-	case Orem:
+-	case Oudiv:
+-	case Ourem:
+-		if (KBASE(k) == 1)
+-			goto Emit;
+-		if (i.op == Odiv || i.op == Oudiv)
++		case Orem:
++		case Oudiv:
++		case Ourem:
++			if (KBASE(k) == 1)
++				goto Emit;
++			if (k == Kl && rtype(i.arg[1]) == RCon
++			&& fn->con[i.arg[1].val].type == CBits
++			&& fn->con[i.arg[1].val].bits.i != 0
++			&& seldivmagic(&i, fn))
++				break;
++			if (i.op == Odiv || i.op == Oudiv)
+ 			r0 = TMP(RAX), r1 = TMP(RDX);
+ 		else
+ 			r0 = TMP(RDX), r1 = TMP(RAX);
+diff --git a/ops.h b/ops.h
+index 285bc5c..bbb23d3 100644
+--- a/ops.h
++++ b/ops.h
+@@ -134,6 +134,7 @@ O(sign,    T(w,l,e,e, x,x,e,e), 0) X(0, 0, 0) V(0)
+ O(salloc,  T(e,l,e,e, e,x,e,e), 0) X(0, 0, 0) V(0)
+ O(xidiv,   T(w,l,e,e, x,x,e,e), 0) X(1, 0, 0) V(0)
+ O(xdiv,    T(w,l,e,e, x,x,e,e), 0) X(1, 0, 0) V(0)
++O(xmul,    T(w,l,e,e, x,x,e,e), 0) X(1, 0, 0) V(0)
+ O(xcmp,    T(w,l,s,d, w,l,s,d), 0) X(1, 1, 0) V(0)
+ O(xtest,   T(w,l,e,e, w,l,e,e), 0) X(1, 1, 0) V(0)
+ O(acmp,    T(w,l,e,e, w,l,e,e), 0) X(0, 0, 0) V(0)

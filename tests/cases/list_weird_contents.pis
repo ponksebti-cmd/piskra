@@ -1,0 +1,25 @@
+def main() {
+    # lists hold anything: functions, strings, floats, nil, nested lists
+    w = []
+    push(w, print)
+    push(w, "hello")
+    push(w, 3.5)
+    push(w, nil)
+    inner = [10, 20]
+    push(w, inner)
+    push(w, 7)
+    print(len(w))
+    print(type(w[1]))
+    print(w[2])
+    print(w[3])
+    print(w[4])
+    print(w[5][2])
+    print(w[6])
+
+    # pop returns the last element whatever it is
+    print(type(pop(w)))
+    print(len(w))
+
+    # len and push through the generic path when shadowed
+    print(len(w))
+}

@@ -8,7 +8,7 @@
 
 CXX ?= g++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wno-unused-parameter
-CPPFLAGS ?= -I src
+CPPFLAGS ?= -I src -I runtime
 
 SOURCES := $(wildcard src/*.cpp)
 BINARY  := piskra

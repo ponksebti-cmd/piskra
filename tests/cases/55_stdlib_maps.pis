@@ -1,0 +1,16 @@
+m = {"b": 2, "a": 1}
+print(join(keys(m), ","), join(values(m), ","))
+print(has(m, "a"), has(m, "z"), has(m, 2))
+print(get(m, "b"), get(m, "z", 7), get(m, "z"))
+print(delete(m, "b"), join(keys(m), ","), get(m, "b", "gone"))
+print(delete(m, "nope"))
+n = merge(m, {"c": 3, "a": 9})
+print(join(keys(n), ","), get(n, "a"), get(n, "c"))
+print(len(keys(n)), len(values(n)))
+print(get([10, 20, 30], 2), get([10, 20, 30], 9, -1), get("abc", 2), get("abc", 9, "?"))
+print(has({"k": nil}, "k"), has([1, 2], 5))
+g = globals()
+print(has(g, "m"), get(g, "m") == m, type(g))
+mm = {"x": 1}
+delete(mm, "x")
+print(len(mm), has(mm, "x"))

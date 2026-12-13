@@ -30,8 +30,14 @@ private:
     std::map<std::string, std::string> nativeIntBindings_;
     std::set<std::string> inlineIntShadowedNames_;
     std::set<std::string> knownEnvironmentNames_;
+    struct HoistedGuard { std::string ok; std::string rhsPre; std::string loopVar; bool usesLoopVar = false; };
+    std::map<const Stmt*, HoistedGuard> hoistedGuards_;
+    std::set<const Stmt*> fastForStmts_;
+    std::string fastOkTemp_;
+    bool hasConcurrency_ = false;
+    int icCounter_ = 0;
     int blockDepth_ = 0;
-    bool stablePushBuiltin_ = false;
+    std::set<std::string> stableBuiltins_; /* builtins that no binding site in the program can shadow */
     bool allowUnlockedMapReads_ = false;
     std::string code_;
     std::string data_;
@@ -50,6 +56,18 @@ private:
     void discoverNativeValueLocals(const FuncDef& fn);
     void discoverStringBuilders(const FuncDef& fn);
     void discoverGuardedIntLocals(const FuncDef& fn);
+    void discoverFastForLoops(const FuncDef& fn);
+    bool fastForEligible(const FuncDef& fn, const Stmt& loop);
+    bool loopVarObservedElsewhere(const FuncDef& fn, const Stmt& loop, const std::string& name);
+    bool loopBodyEnvSafe(const std::vector<StmtPtr>& body, const std::set<std::string>& boundBefore);
+    bool spawnArgUsesName(const std::vector<StmtPtr>& body, const std::string& name);
+    void emitHoistedGuards(const std::vector<StmtPtr>& body, const std::string& loopVar, bool numericLoop, bool eligible, const std::string& env);
+    bool loopBodyPureForHoist(const std::vector<StmtPtr>& body, const std::set<std::string>& sources, const Stmt* compound, const std::string& target);
+    std::string icDataSlot();
+    void emitICRead(const std::string& out, const std::string& obj, const std::string& key, bool field);
+    std::string emitConstDivMod(const std::string& x, long long d, bool wantRem);
+    std::string emitGuardedConstDivMod(const std::string& left, long long d, bool isMod);
+    void emitDivZeroGuard(const std::string& divisor, bool isMod);
     std::string referenceIdent(const std::string& name, const std::string& env);
     bool isNativeIntExpr(const Expr& expr) const;
     bool isNativeBoolExpr(const Expr& expr) const;
