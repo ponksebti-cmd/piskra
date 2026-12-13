@@ -125,8 +125,7 @@ FuncDef Parser::parseFuncDef() {
         next();
         fd.returnTypeAnn = parseTypeAnn();
     }
-    if (at("{")) fd.body = parseBlock();
-    else { fd.body = parseUntil({"end"}); expect("end"); }
+    fd.body = parseBlock();
     return fd;
 }
 
@@ -166,16 +165,6 @@ std::vector<StmtPtr> Parser::parseBlockContents() {
     return stmts;
 }
 
-std::vector<StmtPtr> Parser::parseUntil(const std::vector<std::string>& stops) {
-    std::vector<StmtPtr> stmts;
-    auto stop = [&]() { for (const auto& x : stops) if (at(x)) return true; return false; };
-    while (!stop()) {
-        if (peek().kind == TokKind::Eof) failAt("unterminated block: expected '" + stops.front() + "'");
-        stmts.push_back(parseStmt());
-    }
-    return stmts;
-}
-
 std::vector<StmtPtr> Parser::parseBlock() {
     expect("{");
     auto stmts = parseBlockContents();
@@ -188,6 +177,8 @@ StmtPtr Parser::parseStmt() {
     if (t.kind == TokKind::Ident) {
         const std::string& kw = t.text;
         if (kw == "let" || kw == "var") failAt(t, "declaration keywords 'let' and 'var' are not used; assign directly with 'name = value'");
+        if (kw == "end" || kw == "then" || kw == "do" || kw == "elseif")
+            failAt(t, "Lua-style block syntax is not supported; use brace-delimited blocks");
         if (kw == "if") { next(); return parseIfStmt(t.pos); }
         if (kw == "while") { next(); return parseWhileStmt(t.pos); }
         if (kw == "for") { next(); return parseForStmt(t.pos); }
@@ -198,7 +189,7 @@ StmtPtr Parser::parseStmt() {
             peekN(1).text != "+=" && peekN(1).text != "-=" && peekN(1).text != "*=" && peekN(1).text != "/=") {
             next(); auto call = makeExpr(ExprKind::Call, t.pos); call->name = kw;
             auto callee = makeExpr(ExprKind::Ident, t.pos); callee->name = kw; call->a = std::move(callee);
-            if (!at("end") && !at("else") && !at("}") && peek().kind != TokKind::Eof) {
+            if (!at("}") && peek().kind != TokKind::Eof) {
                 call->args.push_back(parseExpr()); while (eat(",")) call->args.push_back(parseExpr());
             }
             auto stmt = std::make_unique<Stmt>(StmtKind::ExprStmt, t.pos); stmt->expr = std::move(call);
@@ -248,64 +239,54 @@ StmtPtr Parser::parseDestructureStmt(Pos pos) {
 
 StmtPtr Parser::parseIfStmt(Pos pos) {
     auto stmt = std::make_unique<Stmt>(StmtKind::If, pos);
-    noStructLit_ = true; stmt->expr = parseExpr(); noStructLit_ = false;
-    if (!eat("then")) {
-        stmt->body = parseBlock();
-        if (eat("else")) { if (eat("if")) stmt->elseBody.push_back(parseIfStmt(peek().pos)); else stmt->elseBody=parseBlock(); }
-        return stmt;
+    noStructLit_ = true;
+    stmt->expr = parseExpr();
+    noStructLit_ = false;
+    stmt->body = parseBlock();
+    if (eat("else")) {
+        if (eat("if")) stmt->elseBody.push_back(parseIfStmt(peek().pos));
+        else stmt->elseBody = parseBlock();
     }
-    Stmt* branch=stmt.get();
-    for (;;) {
-        branch->body=parseUntil({"elseif","else","end"});
-        if(eat("elseif")){
-            auto nested=std::make_unique<Stmt>(StmtKind::If,peek().pos);
-            noStructLit_=true;nested->expr=parseExpr();noStructLit_=false;expect("then");
-            branch->elseBody.push_back(std::move(nested));branch=branch->elseBody.back().get();continue;
-        }
-        if(eat("else")){
-            if(eat("if")){
-                auto nested=std::make_unique<Stmt>(StmtKind::If,peek().pos);
-                noStructLit_=true;nested->expr=parseExpr();noStructLit_=false;expect("then");
-                branch->elseBody.push_back(std::move(nested));branch=branch->elseBody.back().get();continue;
-            }
-            branch->elseBody=parseUntil({"end"});
-        }
-        expect("end");return stmt;
-    }
+    return stmt;
 }
 
 StmtPtr Parser::parseWhileStmt(Pos pos) {
-    auto stmt=std::make_unique<Stmt>(StmtKind::While,pos);
-    noStructLit_=true;stmt->expr=parseExpr();noStructLit_=false;
-    if(eat("do")){stmt->body=parseUntil({"end"});expect("end");}
-    else stmt->body=parseBlock();
+    auto stmt = std::make_unique<Stmt>(StmtKind::While, pos);
+    noStructLit_ = true;
+    stmt->expr = parseExpr();
+    noStructLit_ = false;
+    stmt->body = parseBlock();
     return stmt;
 }
 
 StmtPtr Parser::parseForStmt(Pos pos) {
-    auto stmt=std::make_unique<Stmt>(StmtKind::For,pos);
-    if(peek().kind!=TokKind::Ident||isKeyword(peek().text))failAt("expected loop variable");
-    stmt->name=next().text;
-    if(eat("=")){
-        stmt->numericFor=true;noStructLit_=true;stmt->expr=parseExpr();expect(",");stmt->expr2=parseExpr();noStructLit_=false;
-        if (eat("do")) { stmt->body=parseUntil({"end"}); expect("end"); return stmt; }
-        else if (at("{")) { stmt->body=parseBlock(); return stmt; }
-        else failAt("expected 'do' or '{' after numeric for range");
-    }else{
-        if(eat(",")){if(peek().kind!=TokKind::Ident||isKeyword(peek().text))failAt("expected second loop variable");stmt->name2=next().text;}
-        if(!eat("in"))failAt("expected 'in' or '=' after loop variable");
-        noStructLit_=true;stmt->expr2=parseExpr();noStructLit_=false;
-        if(!eat("do")){
-            if(at("{")){stmt->body=parseBlock();return stmt;}
-            stmt->body=parseUntil({"end"});expect("end");return stmt;
+    auto stmt = std::make_unique<Stmt>(StmtKind::For, pos);
+    if (peek().kind != TokKind::Ident || isKeyword(peek().text)) failAt("expected loop variable");
+    stmt->name = next().text;
+    if (eat("=")) {
+        stmt->numericFor = true;
+        noStructLit_ = true;
+        stmt->expr = parseExpr();
+        expect(",");
+        stmt->expr2 = parseExpr();
+        noStructLit_ = false;
+    } else {
+        if (eat(",")) {
+            if (peek().kind != TokKind::Ident || isKeyword(peek().text)) failAt("expected second loop variable");
+            stmt->name2 = next().text;
         }
-        }
-    stmt->body=parseUntil({"end"});expect("end");return stmt;
+        if (!eat("in")) failAt("expected 'in' or '=' after loop variable");
+        noStructLit_ = true;
+        stmt->expr2 = parseExpr();
+        noStructLit_ = false;
+    }
+    stmt->body = parseBlock();
+    return stmt;
 }
 
 StmtPtr Parser::parseReturnStmt(Pos pos) {
     auto stmt = std::make_unique<Stmt>(StmtKind::Return, pos);
-    if (at("}") || at("end") || at("else") || at("elseif") || peek().kind == TokKind::Eof) {
+    if (at("}") || peek().kind == TokKind::Eof) {
         stmt->expr = nullptr;
     } else {
         stmt->expr = parseExpr();
@@ -630,7 +611,7 @@ ExprPtr Parser::parseMapLit() {
 ExprPtr Parser::parseFunctionExpr() {
     Token token=expect("function");auto fn=std::make_shared<FuncDef>();fn->name="__anonymous";fn->pos=token.pos;
     if(eat("(")){if(!at(")"))for(;;){if(eat("...")){fn->variadic=true;break;}fn->params.push_back(parseParam());if(eat(","))continue;break;}expect(")");}
-    if(at("{"))fn->body=parseBlock();else{fn->body=parseUntil({"end"});expect("end");}
+    fn->body = parseBlock();
     auto e=makeExpr(ExprKind::FunctionLit,token.pos);e->function=std::move(fn);return e;
 }
 

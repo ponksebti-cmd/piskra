@@ -1,10 +1,10 @@
-function label(score)
-    if score >= 50 then
+function label(score) {
+    if score >= 50 {
         return "pass"
-    else
+    } else {
         return "fail"
-    end
-end
+    }
+}
 
 choose = label
 print(choose(80))

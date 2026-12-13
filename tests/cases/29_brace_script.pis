@@ -4,9 +4,9 @@ def greet(name) {
 
 greet("world")
 
-function show_message()
+function show_message() {
     print(message)
-end
+}
 message = "global script value"
 show_message()
 

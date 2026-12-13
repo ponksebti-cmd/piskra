@@ -53,7 +53,6 @@ private:
     Param parseParam();
     std::string parseTypeAnn();
     std::vector<StmtPtr> parseBlockContents();
-    std::vector<StmtPtr> parseUntil(const std::vector<std::string>& stops);
     std::vector<StmtPtr> parseBlock();
     StmtPtr parseStmt();
     StmtPtr parseDestructureStmt(Pos pos);
