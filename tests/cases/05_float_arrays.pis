@@ -1,5 +1,5 @@
 def main() {
-    let f = [1.5, 2.5, 3.5]
+    f = [1.5, 2.5, 3.5]
     for x in f {
         print(x)
     }

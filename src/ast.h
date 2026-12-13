@@ -49,7 +49,13 @@ enum class ExprKind {
     IntLit, FloatLit, StringLit, BoolLit, NilLit,
     Ident, Binary, Unary,
     Call, Field, Index,
-    ArrayLit, StructLit, MapLit, FunctionLit, Paren, Range
+    ArrayLit, ListComp, DictComp, StructLit, MapLit, FunctionLit, Paren, Range
+};
+
+struct ComprehensionClause {
+    std::vector<std::string> targets;
+    ExprPtr iterable;
+    std::vector<ExprPtr> filters;
 };
 
 struct StrPart {
@@ -71,6 +77,7 @@ struct Expr {
 
     ExprPtr a, b;          // Binary: lhs/rhs; Unary: operand (a); Field: obj (a); Index: obj (a) & idx (b)
     std::vector<ExprPtr> args;          // Call args / ArrayLit elements / StructLit values
+    std::vector<ComprehensionClause> comprehension; // ListComp / DictComp clauses, in source order
     std::vector<std::string> fieldNames; // StructLit field names (parallel to args)
     Pos pos_str;
     std::shared_ptr<FuncDef> function; // anonymous function literal
@@ -80,8 +87,7 @@ struct Expr {
 
 // ---------- statements ----------
 enum class StmtKind {
-    Let, Var,
-    Assign, CompoundAssign,
+    Assign, CompoundAssign, Destructure,
     If, While, For, Return, Break, Continue,
     Block, ExprStmt
 };
@@ -90,8 +96,9 @@ struct Stmt {
     StmtKind kind = StmtKind::ExprStmt;
     Pos pos;
 
-    std::string name;      // Let/Var/Param name / For loop var
+    std::string name;      // Assignment / Param name / For loop variable
     std::string name2;     // optional second for-in variable (map key/value)
+    std::vector<std::string> names; // destructuring declaration names
     std::string typeAnn;   // optional annotation text (for verification)
     std::string op;        // CompoundAssign operator
 
@@ -109,6 +116,7 @@ struct Param {
     std::string name;
     std::string typeAnn;   // optional, "" if none
     Pos pos;
+    bool byReference = false; // used internally for extension-method receivers
 };
 
 struct StructField {
@@ -126,6 +134,8 @@ struct StructDef {
 struct FuncDef {
     std::string name;
     std::vector<Param> params;
+    bool extension = false;
+    bool variadic = false;
     std::string returnTypeAnn; // "" = not annotated
     std::vector<StmtPtr> body;
     Pos pos;

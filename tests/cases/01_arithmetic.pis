@@ -1,14 +1,14 @@
 def main() {
-    let a = 7
-    let b = 3
+    a = 7
+    b = 3
     print(a + b)
     print(a * b)
     print(a - b)
     print(a / b)
     print(a % b)
-    let x = 1 + 2 * 3
+    x = 1 + 2 * 3
     print(x)
-    let y = (1 + 2) * 3
+    y = (1 + 2) * 3
     print(y)
     return 0
 }

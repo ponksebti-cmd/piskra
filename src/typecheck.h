@@ -23,7 +23,7 @@ private:
     struct Symbol {
         std::string name;
         Type type;
-        bool assignable;  // true for var (mutable), false for let/param/for
+        bool assignable;  // false for parameters and loop bindings
         Pos pos;
     };
     struct Scope {

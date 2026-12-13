@@ -1,0 +1,19 @@
+squares = [n * n for n in range(8) if n % 2 == 0]
+print(squares[1], squares[2], squares[3], len(squares))
+
+products = [x * 10 + y for x in range(3) for y in range(2) if x != y]
+print(products[1], products[2], products[3], products[4])
+
+pairs = [[1, 2], [3, 4]]
+sums = [left + right for left, right in pairs]
+print(sums[1], sums[2])
+
+prices = {apple = 2, pear = 3}
+doubled = {key .. "!": value * 2 for key, value in prices}
+print(doubled["apple!"], doubled["pear!"])
+
+reverse = [n for n in range(5, 0, -2)]
+print(reverse[1], reverse[2], reverse[3])
+
+filtered = [n for n in range(8) if n > 1 if n < 4]
+print(filtered[1], filtered[2], len(filtered), type(n))

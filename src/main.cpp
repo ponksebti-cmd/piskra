@@ -328,7 +328,7 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
         std::ifstream runtimeCheck(runtimeC);
         if (!runtimeCheck.good()) runtimeC = "runtime/piskra_dynamic.c";
         std::ostringstream linkLog;
-        std::string linkCommand = shellQuote(cCompiler()) + qbeLinkArgs() + " -O2 " + shellQuote(asmFile) + " " + shellQuote(runtimeC) + " -o " + shellQuote(outBin);
+        std::string linkCommand = shellQuote(cCompiler()) + qbeLinkArgs() + " -O2 -pthread " + shellQuote(asmFile) + " " + shellQuote(runtimeC) + " -o " + shellQuote(outBin);
         int linkStatus = runCommand(linkCommand, linkLog);
         if (linkStatus != 0) {
             if (!keepSsa) { std::remove(ilFile.c_str()); std::remove(asmFile.c_str()); }

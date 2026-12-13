@@ -17,11 +17,11 @@ static bool isDigit(char c) { return std::isdigit((unsigned char)c); }
 static const char* longestSymbol(const std::string& s, int pos) {
     // Returns the longest symbol starting at pos, or nullptr.
     static const char* syms[] = {
-        "==", "!=", "<=", ">=", "&&", "||", "<<", ">>",
+        "=>", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>",
         "+=", "-=", "*=", "/=", "%=", "->",
         "=", "!", "<", ">", "&", "|", "^", "~", "+", "-",
-        "*", "/", "%", ":", ",", ";", ".", "{", "}", "(", ")", "[", "]",
-        "?", "...",
+        "*", "/", "%", ":", ",", ";", "...", "..", ".", "{", "}", "(", ")", "[", "]",
+        "?",
     };
     for (const char* sym : syms) {
         size_t len = std::strlen(sym);

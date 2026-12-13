@@ -1,11 +1,11 @@
 def main() {
-    var total = 0
+    total = 0
     for i in [1, 2, 3] {
         total = total + i
     }
     print(total)
-    let s = "hello"
-    var x = 1
+    s = "hello"
+    x = 1
     print(x + 1)
     x = x + 10
     print(x)

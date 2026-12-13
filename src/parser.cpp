@@ -7,11 +7,12 @@
 namespace piskra {
 
 bool Parser::isKeyword(const std::string& text) {
-    return text == "let" || text == "var" || text == "struct" || text == "def" || text == "function" ||
+    return text == "struct" || text == "def" || text == "function" ||
            text == "if" || text == "then" || text == "else" || text == "elseif" || text == "end" ||
            text == "while" || text == "for" || text == "do" || text == "in" ||
            text == "return" || text == "break" || text == "continue" ||
-           text == "and" || text == "or" || text == "not";
+           text == "and" || text == "or" || text == "not" ||
+           text == "spawn" || text == "parallel" || text == "await";
 }
 
 void Parser::failAt(const std::string& msg) const {
@@ -43,21 +44,23 @@ static std::string dynamicExprType(const Expr& e, const std::map<std::string,std
         case ExprKind::StringLit:return "string";
         case ExprKind::BoolLit:return "bool";
         case ExprKind::NilLit:return "nil";
-        case ExprKind::ArrayLit:return "list";
-        case ExprKind::MapLit:case ExprKind::StructLit:return "map";
+        case ExprKind::ArrayLit:case ExprKind::ListComp:return "list";
+        case ExprKind::MapLit:case ExprKind::DictComp:case ExprKind::StructLit:return "map";
         case ExprKind::FunctionLit:return "function";
         case ExprKind::Ident:{auto i=vars.find(e.name);return i==vars.end()?"":i->second;}
         case ExprKind::Paren:return dynamicExprType(*e.a,vars);
         case ExprKind::Unary:return e.op=="!"?"bool":dynamicExprType(*e.a,vars);
         case ExprKind::Binary:
             if(e.op=="=="||e.op=="!="||e.op=="<"||e.op==">"||e.op=="<="||e.op==">="||e.op=="&&"||e.op=="||")return "bool";
+            if(e.op=="..")return "string";
             if(e.op=="+") {auto a=dynamicExprType(*e.a,vars),b=dynamicExprType(*e.b,vars);if(a=="string"||b=="string")return "string";}
             return "number";
         default:return "";
     }
 }
 static bool hasDynamicExpr(const Expr& e) {
-    if(e.kind==ExprKind::MapLit||e.kind==ExprKind::FunctionLit||e.kind==ExprKind::NilLit)return true;
+    if(e.kind==ExprKind::MapLit||e.kind==ExprKind::ListComp||e.kind==ExprKind::DictComp||e.kind==ExprKind::FunctionLit||e.kind==ExprKind::NilLit)return true;
+    if(e.kind==ExprKind::Call&&e.a&&e.a->kind==ExprKind::Ident&&(e.a->name=="globals"||e.a->name=="type"))return true;
     if(e.kind==ExprKind::ArrayLit&&!e.args.empty()){
         std::string first=dynamicExprType(*e.args.front(),{});
         for(size_t i=1;i<e.args.size();++i){std::string next=dynamicExprType(*e.args[i],{});if(!first.empty()&&!next.empty()&&first!=next)return true;}
@@ -72,8 +75,7 @@ static void detectDynamicAssignments(const std::vector<StmtPtr>& stmts,std::map<
     for(const auto& s:stmts){
         if(s->expr&&hasDynamicExpr(*s->expr))dynamic=true;
         if(s->expr2&&hasDynamicExpr(*s->expr2))dynamic=true;
-        if(s->kind==StmtKind::Let||s->kind==StmtKind::Var)vars[s->name]=dynamicExprType(*s->expr,vars);
-        else if((s->kind==StmtKind::Assign||s->kind==StmtKind::CompoundAssign)&&s->target&&s->target->kind==ExprKind::Ident){
+        if((s->kind==StmtKind::Assign||s->kind==StmtKind::CompoundAssign)&&s->target&&s->target->kind==ExprKind::Ident){
             const std::string& n=s->target->name;std::string t=dynamicExprType(*s->expr,vars);
             if(n=="print"||n=="puts"||n=="len"||n=="int"||n=="float"||n=="str")dynamic=true;
             auto i=vars.find(n);if(i!=vars.end()&&((!t.empty()&&i->second!=t)||t.empty()))dynamic=true;
@@ -147,15 +149,16 @@ StructDef Parser::parseStructDef() {
 
 // ---------- functions ----------
 FuncDef Parser::parseFuncDef() {
-    Token kw = next(); // 'def'
-    if (peek().kind != TokKind::Ident || isKeyword(peek().text)) failAt("expected function name");
-    std::string name = next().text;
+    Token kw = next();
     FuncDef fd;
-    fd.name = name;
     fd.pos = kw.pos;
+    fd.extension = eat(".");
+    if (peek().kind != TokKind::Ident || isKeyword(peek().text)) failAt("expected function name");
+    fd.name = next().text;
     expect("(");
     if (!at(")")) {
         for (;;) {
+            if (eat("...")) { fd.variadic = true; break; }
             fd.params.push_back(parseParam());
             if (at(",")) {
                 next();
@@ -166,6 +169,11 @@ FuncDef Parser::parseFuncDef() {
         }
     }
     expect(")");
+    if (fd.extension) {
+        if (fd.params.empty()) failAt(kw, "extension methods require a receiver parameter");
+        fd.params.front().byReference = true;
+        dynamicSyntax_ = true;
+    }
     if (at("->")) {
         next();
         fd.returnTypeAnn = parseTypeAnn();
@@ -232,8 +240,7 @@ StmtPtr Parser::parseStmt() {
     const Token& t = peek();
     if (t.kind == TokKind::Ident) {
         const std::string& kw = t.text;
-        if (kw == "let") { next(); return parseLetStmt(t.pos); }
-        if (kw == "var") { next(); return parseVarStmt(t.pos); }
+        if (kw == "let" || kw == "var") failAt(t, "declaration keywords 'let' and 'var' are not used; assign directly with 'name = value'");
         if (kw == "if") { next(); return parseIfStmt(t.pos); }
         if (kw == "while") { next(); return parseWhileStmt(t.pos); }
         if (kw == "for") { next(); return parseForStmt(t.pos); }
@@ -251,6 +258,7 @@ StmtPtr Parser::parseStmt() {
             dynamicSyntax_ = true; return stmt;
         }
     }
+    if (at("[")) return parseDestructureStmt(t.pos);
     // expression statement (with optional assignment)
     Pos start = t.pos;
     ExprPtr expr = parseExpr();
@@ -276,33 +284,19 @@ StmtPtr Parser::parseAssign(ExprPtr target, const std::string& op, Pos start) {
     return stmt;
 }
 
-StmtPtr Parser::parseLetStmt(Pos pos) {
-    if (peek().kind != TokKind::Ident || isKeyword(peek().text)) failAt("expected variable name");
-    auto stmt = std::make_unique<Stmt>(StmtKind::Let, pos);
-    stmt->name = next().text;
-    if (at(":")) {
-        next();
-        stmt->typeAnn = parseTypeAnn();
+StmtPtr Parser::parseDestructureStmt(Pos pos) {
+    auto stmt = std::make_unique<Stmt>(StmtKind::Destructure, pos);
+    expect("[");
+    if (!at("]")) for (;;) {
+        if (peek().kind != TokKind::Ident || isKeyword(peek().text)) failAt("expected name in destructuring pattern");
+        stmt->names.push_back(next().text);
+        if (!eat(",")) break;
     }
+    expect("]");
+    if (stmt->names.empty()) failAt("destructuring pattern cannot be empty");
     expect("=");
     stmt->expr = parseExpr();
-    if (at("=") || at("+=") || at("-=") || at("*=") || at("/=") || at("%="))
-        failAt("invalid syntax");
-    return stmt;
-}
-
-StmtPtr Parser::parseVarStmt(Pos pos) {
-    if (peek().kind != TokKind::Ident || isKeyword(peek().text)) failAt("expected variable name");
-    auto stmt = std::make_unique<Stmt>(StmtKind::Var, pos);
-    stmt->name = next().text;
-    if (at(":")) {
-        next();
-        stmt->typeAnn = parseTypeAnn();
-    }
-    expect("=");
-    stmt->expr = parseExpr();
-    if (at("=") || at("+=") || at("-=") || at("*=") || at("/=") || at("%="))
-        failAt("invalid syntax");
+    dynamicSyntax_ = true;
     return stmt;
 }
 
@@ -348,9 +342,10 @@ StmtPtr Parser::parseForStmt(Pos pos) {
     if(peek().kind!=TokKind::Ident||isKeyword(peek().text))failAt("expected loop variable");
     stmt->name=next().text;
     if(eat("=")){
-        stmt->numericFor=true;stmt->expr=parseExpr();expect(",");stmt->expr2=parseExpr();
-        if(!eat("do")) failAt("expected 'do' after numeric for range");
-        dynamicSyntax_=true;
+        stmt->numericFor=true;noStructLit_=true;stmt->expr=parseExpr();expect(",");stmt->expr2=parseExpr();noStructLit_=false;
+        if (eat("do")) dynamicSyntax_=true;
+        else if (at("{")) { stmt->body=parseBlock(); return stmt; }
+        else failAt("expected 'do' or '{' after numeric for range");
     }else{
         if(eat(",")){if(peek().kind!=TokKind::Ident||isKeyword(peek().text))failAt("expected second loop variable");stmt->name2=next().text;}
         if(!eat("in"))failAt("expected 'in' or '=' after loop variable");
@@ -482,8 +477,9 @@ ExprPtr Parser::parseBitOr() {
 
 ExprPtr Parser::parseAdditive() {
     ExprPtr lhs = parseMultiplicative();
-    while (at("+") || at("-")) {
+    while (at("+") || at("-") || at("..")) {
         std::string op = next().text;
+        if (op == "..") dynamicSyntax_ = true;
         auto rhs = parseMultiplicative();
         Pos lhsPos = lhs->pos;
         lhs = makeBinary(op, std::move(lhs), std::move(rhs), lhsPos);
@@ -503,8 +499,14 @@ ExprPtr Parser::parseMultiplicative() {
 }
 
 ExprPtr Parser::parseUnary() {
-    if (at("!") || at("not") || at("-") || at("~")) {
+    if (startsArrowFunction()) return parseArrowFunction();
+    if (at("!") || at("not") || at("-") || at("~") || at("spawn") || at("parallel") || at("await")) {
         Token t = next(); auto operand=parseUnary();
+        if (t.text == "spawn" || t.text == "parallel" || t.text == "await") {
+            dynamicSyntax_ = true;
+            if ((t.text == "spawn" || t.text == "parallel") && operand->kind != ExprKind::Call)
+                failAt(t, "'" + t.text + "' expects a function call");
+        }
         return makeUnary(t.text=="not"?"!":t.text,std::move(operand),t.pos);
     }
     return parsePostfix();
@@ -554,6 +556,7 @@ ExprPtr Parser::parsePostfix() {
 
 ExprPtr Parser::parseAtom() {
     const Token& t = peek();
+    if (at("...")) { next();dynamicSyntax_=true;auto e=makeExpr(ExprKind::Ident,t.pos);e->name="...";return e; }
     if (t.kind == TokKind::Num) {
         next();
         bool isFloat = false;
@@ -617,22 +620,61 @@ ExprPtr Parser::parseArrayLit() {
     auto lit = makeExpr(ExprKind::ArrayLit, p);
     expect("[");
     if (!at("]")) {
-        for (;;) {
+        lit->args.push_back(parseExpr());
+        if (at("for")) {
+            lit->kind = ExprKind::ListComp;
+            lit->a = std::move(lit->args.front());
+            lit->args.clear();
+            dynamicSyntax_ = true;
+            parseComprehensionClauses(*lit);
+            expect("]");
+            return lit;
+        }
+        while (eat(",")) {
+            if (at("]")) break;  // trailing comma
             lit->args.push_back(parseExpr());
-            if (at(",")) {
-                next();
-                if (at("]")) break;  // trailing comma
-                continue;
-            }
-            break;
         }
     }
     expect("]");
     return lit;
 }
 
+void Parser::parseComprehensionClauses(Expr& expr) {
+    while (eat("for")) {
+        ComprehensionClause clause;
+        if (peek().kind != TokKind::Ident || isKeyword(peek().text))
+            failAt("expected comprehension target after 'for'");
+        clause.targets.push_back(next().text);
+        while (eat(",")) {
+            if (peek().kind != TokKind::Ident || isKeyword(peek().text))
+                failAt("expected name in comprehension target");
+            clause.targets.push_back(next().text);
+        }
+        expect("in");
+        clause.iterable = parseExpr();
+        while (eat("if")) clause.filters.push_back(parseExpr());
+        expr.comprehension.push_back(std::move(clause));
+    }
+    if (expr.comprehension.empty()) failAt("comprehension requires at least one 'for' clause");
+}
+
 ExprPtr Parser::parseMapLit() {
-    auto lit=makeExpr(ExprKind::MapLit,peek().pos);expect("{");
+    Pos start=peek().pos;
+    expect("{");
+    if(!at("}")) {
+        size_t saved=pos_;
+        ExprPtr keyExpr=parseExpr();
+        if(eat(":")) {
+            ExprPtr valueExpr=parseExpr();
+            if(at("for")) {
+                auto comp=makeExpr(ExprKind::DictComp,start);
+                comp->a=std::move(keyExpr);comp->b=std::move(valueExpr);
+                dynamicSyntax_=true;parseComprehensionClauses(*comp);expect("}");return comp;
+            }
+        }
+        pos_=saved;
+    }
+    auto lit=makeExpr(ExprKind::MapLit,start);
     if(!at("}"))for(;;){
         std::string key;
         if(peek().kind==TokKind::Ident&&!isKeyword(peek().text))key=next().text;
@@ -647,9 +689,36 @@ ExprPtr Parser::parseMapLit() {
 
 ExprPtr Parser::parseFunctionExpr() {
     Token token=expect("function");auto fn=std::make_shared<FuncDef>();fn->name="__anonymous";fn->pos=token.pos;
-    if(eat("(")){if(!at(")"))for(;;){fn->params.push_back(parseParam());if(eat(","))continue;break;}expect(")");}
+    if(eat("(")){if(!at(")"))for(;;){if(eat("...")){fn->variadic=true;break;}fn->params.push_back(parseParam());if(eat(","))continue;break;}expect(")");}
     if(at("{"))fn->body=parseBlock();else{fn->body=parseUntil({"end"});expect("end");}
     auto e=makeExpr(ExprKind::FunctionLit,token.pos);e->function=std::move(fn);return e;
+}
+
+bool Parser::startsArrowFunction() const {
+    if (peek().kind == TokKind::Ident && peekN(1).text == "=>") return true;
+    if (!at("(")) return false;
+    size_t i = pos_ + 1;
+    int depth = 1;
+    while (i < tokens_.size() && depth > 0) {
+        if (tokens_[i].text == "(") ++depth;
+        else if (tokens_[i].text == ")") --depth;
+        ++i;
+    }
+    return depth == 0 && i < tokens_.size() && tokens_[i].text == "=>";
+}
+
+ExprPtr Parser::parseArrowFunction() {
+    Pos start=peek().pos;auto fn=std::make_shared<FuncDef>();fn->name="__arrow";fn->pos=start;
+    if (peek().kind==TokKind::Ident) { Param p;p.pos=peek().pos;p.name=next().text;fn->params.push_back(p); }
+    else {
+        expect("(");
+        if(!at(")"))for(;;){fn->params.push_back(parseParam());if(!eat(","))break;}
+        expect(")");
+    }
+    expect("=>");
+    if(at("{"))fn->body=parseBlock();
+    else {auto ret=std::make_unique<Stmt>(StmtKind::Return,peek().pos);ret->expr=parseExpr();fn->body.push_back(std::move(ret));}
+    dynamicSyntax_=true;auto e=makeExpr(ExprKind::FunctionLit,start);e->function=std::move(fn);return e;
 }
 
 ExprPtr Parser::parseStructLit(const Token& nameToken) {

@@ -3,7 +3,7 @@ def greet(name: String) -> String {
 }
 
 def main() {
-    let s = greet("world")
+    s = greet("world")
     print(s)
     return 0
 }

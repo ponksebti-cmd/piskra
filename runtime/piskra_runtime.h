@@ -56,7 +56,7 @@ void piskra_print_bool(long v);
 void piskra_print_str(void *s);
 void *piskra_read_line(void); /* owned String, "" on EOF */
 
-/* ---- deep copies (used by let/var/params) ---- */
+/* ---- deep copies (used for bindings and parameters) ---- */
 void *piskra_str_copy(void *s);
 void *piskra_array_copy(void *arr);   /* copies header; String elements are retained */
 

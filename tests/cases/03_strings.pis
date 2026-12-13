@@ -1,11 +1,11 @@
 def main() {
-    let name = "Piskra"
-    let count = 42
+    name = "Piskra"
+    count = 42
     print("Hello, {name}! #{count}")
-    let f = 3.5
+    f = 3.5
     print("Float: {f}")
-    let lo = "ab"
-    let hi = lo + "cd"
+    lo = "ab"
+    hi = lo + "cd"
     print(hi)
     return 0
 }

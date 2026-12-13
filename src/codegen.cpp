@@ -1022,8 +1022,6 @@ void Codegen::emitStructRelease(const std::string& slot, const std::string& stru
 void Codegen::emitStmt(const Stmt& s) {
     size_t baseline = stmtFreshTemps_.size();
     switch (s.kind) {
-        case StmtKind::Let:   emitLetVar(s, false); break;
-        case StmtKind::Var:   emitLetVar(s, true); break;
         case StmtKind::Assign: emitAssign(s); break;
         case StmtKind::CompoundAssign: emitAssign(s); break;
         case StmtKind::If:     emitIf(s); break;
@@ -1044,20 +1042,6 @@ void Codegen::emitStmt(const Stmt& s) {
 
 void Codegen::emitBlock(const std::vector<StmtPtr>& stmts) {
     for (const auto& s : stmts) emitStmt(*s);
-}
-
-void Codegen::emitLetVar(const Stmt& s, bool /*var*/) {
-    std::string slot;
-    allocSlot(slot);
-    auto val = emitExpr(*s.expr);
-    bindValue(slot, val);
-    std::string structName = (val.type.cls == TC::Struct) ? val.type.structName : "";
-    // register binding symbol (with type for later reads)
-    Scope::Symbol sym{s.name, slot, val.type, structName};
-    scopes_.back().symbols.push_back(sym);
-    if (isRefType(val.type)) {
-        scopes_.back().holders.push_back({slot, val.type, structName});
-    }
 }
 
 void Codegen::emitAssign(const Stmt& s) {

@@ -1,7 +1,9 @@
 #include "dynamic_codegen.h"
+#include <functional>
 #include <sstream>
 
 namespace piskra {
+static std::string referenceFlags(const FuncDef& fn) { std::string flags; for (const auto& p : fn.params) flags.push_back(p.byReference ? '1' : '0'); return flags; }
 std::string DynamicCodegen::temp() { return "%t" + std::to_string(temp_++); }
 std::string DynamicCodegen::label(const std::string& prefix) { return prefix + "_" + std::to_string(label_++); }
 void DynamicCodegen::emit(const std::string& line) { code_ += "\t" + line + "\n"; }
@@ -28,6 +30,10 @@ void DynamicCodegen::collectExpr(const Expr& e) {
     if (e.a) collectExpr(*e.a);
     if (e.b) collectExpr(*e.b);
     for (const auto& a : e.args) if (a) collectExpr(*a);
+    for (const auto& clause : e.comprehension) {
+        if (clause.iterable) collectExpr(*clause.iterable);
+        for (const auto& filter : clause.filters) if (filter) collectExpr(*filter);
+    }
     for (const auto& p : e.strParts) if (p.expr) collectExpr(*p.expr);
 }
 void DynamicCodegen::collectStmts(const std::vector<StmtPtr>& stmts) {
@@ -58,6 +64,62 @@ std::string DynamicCodegen::argVector(const std::vector<std::string>& args) {
         emit("storel " + args[i] + ", " + addr);
     }
     return slots;
+}
+
+std::string DynamicCodegen::comprehension(const Expr& e, const std::string& env) {
+    const bool dictionary = e.kind == ExprKind::DictComp;
+    const std::string result = temp();
+    emit(result + (dictionary ? " =l call $p_map()" : " =l call $p_list()"));
+    std::function<void(size_t, const std::string&)> emitClause;
+    emitClause = [&](size_t clauseIndex, const std::string& outerEnv) {
+        const ComprehensionClause& clause = e.comprehension[clauseIndex];
+        const std::string sequence = expr(*clause.iterable, outerEnv);
+        const std::string indexSlot = temp(), zero = temp();
+        emit(indexSlot + " =l alloc8 8"); emit(zero + " =l copy 0"); emit("storel " + zero + ", " + indexSlot);
+        const std::string condition = label("comp_cond"), body = label("comp_body"),
+                           next = label("comp_next"), end = label("comp_end");
+        emit("jmp @" + condition); emitLabel(condition);
+        const std::string index = temp(), count = temp(), inBounds = temp();
+        emit(index + " =l loadl " + indexSlot);
+        emit(count + " =l call $p_iter_count(l " + sequence + ")");
+        emit(inBounds + " =l csltl " + index + ", " + count);
+        emit("jnz " + inBounds + ", @" + body + ", @" + end); emitLabel(body);
+        const std::string child = temp(); emit(child + " =l call $p_env_new(l " + outerEnv + ")");
+        if (clause.targets.size() == 1) {
+            const std::string value = temp();
+            emit(value + " =l call $p_iter_value(l " + sequence + ", l " + index + ")");
+            emit("call $p_env_define(l " + child + ", l " + dataString(clause.targets[0]) + ", l " + value + ")");
+        } else {
+            for (size_t target = 0; target < clause.targets.size(); ++target) {
+                const std::string value = temp();
+                emit(value + " =l call $p_iter_unpack(l " + sequence + ", l " + index + ", l " + std::to_string(target) + ")");
+                emit("call $p_env_define(l " + child + ", l " + dataString(clause.targets[target]) + ", l " + value + ")");
+            }
+        }
+        std::string accepted = label("comp_accept");
+        for (const auto& filter : clause.filters) {
+            const std::string value = expr(*filter, child), truth = temp(), passed = label("comp_filter_pass");
+            emit(truth + " =l call $p_truthy(l " + value + ")");
+            emit("jnz " + truth + ", @" + passed + ", @" + next); emitLabel(passed);
+        }
+        emitLabel(accepted);
+        if (clauseIndex + 1 < e.comprehension.size()) {
+            emitClause(clauseIndex + 1, child);
+        } else if (dictionary) {
+            const std::string key = expr(*e.a, child), value = expr(*e.b, child);
+            emit("call $p_index_set(l " + result + ", l " + key + ", l " + value + ")");
+        } else {
+            const std::string value = expr(*e.a, child);
+            emit("call $p_list_add(l " + result + ", l " + value + ")");
+        }
+        emit("jmp @" + next); emitLabel(next);
+        const std::string incremented = temp();
+        emit(incremented + " =l add " + index + ", 1");
+        emit("storel " + incremented + ", " + indexSlot);
+        emit("jmp @" + condition); emitLabel(end);
+    };
+    if (!e.comprehension.empty()) emitClause(0, env);
+    return result;
 }
 
 std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
@@ -99,6 +161,8 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
             for (const auto& a : e.args) { std::string v = expr(*a, env); emit("call $p_list_add(l " + out + ", l " + v + ")"); }
             return out;
         }
+        case ExprKind::ListComp:
+        case ExprKind::DictComp: return comprehension(e, env);
         case ExprKind::MapLit:
         case ExprKind::StructLit: {
             emit(out + " =l call $p_map()");
@@ -111,7 +175,7 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
         case ExprKind::FunctionLit: {
             auto it = functionIds_.find(e.function.get());
             if (it == functionIds_.end()) { emit(out + " =l call $p_nil()"); return out; }
-            emit(out + " =l call $p_function(l $piskra_fn_" + std::to_string(it->second) + ", l " + env + ")"); return out;
+            emit(out + " =l call $p_function(l $piskra_fn_" + std::to_string(it->second) + ", l " + env + ", l " + dataString(referenceFlags(*e.function)) + ", l " + std::to_string(e.function->params.size()) + ", l 1)"); return out;
         }
         case ExprKind::Field: {
             std::string obj = expr(*e.a, env);
@@ -122,6 +186,23 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
             emit(out + " =l call $p_index(l " + obj + ", l " + key + ")"); return out;
         }
         case ExprKind::Unary: {
+            if (e.op == "await") {
+                std::string task = expr(*e.a, env);
+                emit(out + " =l call $p_await(l " + task + ")"); return out;
+            }
+            if (e.op == "spawn" || e.op == "parallel") {
+                const Expr& call = *e.a;
+                std::string callee = expr(*call.a, env);
+                std::vector<std::string> args;
+                for (const auto& a : call.args) {
+                    if (a->kind == ExprKind::Ident) {
+                        std::string ref = temp(); emit(ref + " =l call $p_ref(l " + env + ", l " + dataString(a->name) + ")"); args.push_back(ref);
+                    } else args.push_back(expr(*a, env));
+                }
+                std::string argv = argVector(args);
+                emit(out + " =l call $p_spawn(l " + callee + ", l " + std::to_string(args.size()) + ", l " + argv + ", l " + (e.op == "parallel" ? "1" : "0") + ")");
+                return out;
+            }
             std::string a = expr(*e.a, env);
             std::string fn = (e.op == "!" || e.op == "not") ? "p_not" : e.op == "-" ? "p_neg" : "p_bit_not";
             emit(out + " =l call $" + fn + "(l " + a + ")"); return out;
@@ -150,7 +231,7 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
                 return out;
             }
             std::string a = expr(*e.a, env), b = expr(*e.b, env), fn;
-            if (e.op == "+") fn = "p_add";
+            if (e.op == "+" || e.op == "..") fn = "p_add";
             else if (e.op == "-") fn = "p_sub";
             else if (e.op == "*") fn = "p_mul";
             else if (e.op == "/") fn = "p_div";
@@ -172,11 +253,25 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
         case ExprKind::Call: {
             if (e.a && e.a->kind == ExprKind::Field) {
                 const Expr& field = *e.a;
-                std::string receiver = expr(*field.a, env);
-                std::vector<std::string> args; for (const auto& a : e.args) args.push_back(expr(*a, env));
+                bool extensionMethod = false;
+                for (const auto& fn : program_.funcs) if (fn.extension && fn.name == field.name) { extensionMethod = true; break; }
+                const bool nativeMethod = !extensionMethod && (field.name == "add" || field.name == "append" || field.name == "insert" || field.name == "remove" || field.name == "removeAt");
+                std::string receiver;
+                if (extensionMethod) {
+                    if (field.a->kind == ExprKind::Ident) emit((receiver = temp()) + " =l call $p_ref(l " + env + ", l " + dataString(field.a->name) + ")");
+                    else { std::string value = expr(*field.a, env); emit((receiver = temp()) + " =l call $p_ref_value(l " + value + ")"); }
+                } else receiver = expr(*field.a, env);
+                std::vector<std::string> args;
+                for (const auto& a : e.args) {
+                    if (!nativeMethod && a->kind == ExprKind::Ident) {
+                        std::string ref = temp(); emit(ref + " =l call $p_ref(l " + env + ", l " + dataString(a->name) + ")"); args.push_back(ref);
+                    } else args.push_back(expr(*a, env));
+                }
                 std::string argv = argVector(args);
-                if (field.name == "add" || field.name == "append" || field.name == "insert" || field.name == "remove" || field.name == "removeAt")
+                if (nativeMethod)
                     emit(out + " =l call $p_method(l " + receiver + ", l " + dataString(field.name) + ", l " + std::to_string(args.size()) + ", l " + argv + ")");
+                else if (extensionMethod)
+                    emit(out + " =l call $p_extension_call(l " + receiver + ", l " + dataString(field.name) + ", l " + std::to_string(args.size()) + ", l " + argv + ")");
                 else {
                     std::string f = temp(); emit(f + " =l call $p_field(l " + receiver + ", l " + dataString(field.name) + ")");
                     emit(out + " =l call $p_call(l " + f + ", l " + std::to_string(args.size()) + ", l " + argv + ")");
@@ -184,7 +279,12 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
                 return out;
             }
             std::string callee = e.a ? expr(*e.a, env) : expr(e, env);
-            std::vector<std::string> args; for (const auto& a : e.args) args.push_back(expr(*a, env));
+            std::vector<std::string> args;
+            for (const auto& a : e.args) {
+                if (a->kind == ExprKind::Ident) {
+                    std::string ref = temp(); emit(ref + " =l call $p_ref(l " + env + ", l " + dataString(a->name) + ")"); args.push_back(ref);
+                } else args.push_back(expr(*a, env));
+            }
             std::string argv = argVector(args);
             emit(out + " =l call $p_call(l " + callee + ", l " + std::to_string(args.size()) + ", l " + argv + ")");
             return out;
@@ -199,9 +299,15 @@ void DynamicCodegen::block(const std::vector<StmtPtr>& stmts, const std::string&
 }
 void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
     switch (s.kind) {
-        case StmtKind::Let: case StmtKind::Var: {
+        case StmtKind::Destructure: {
             std::string value = expr(*s.expr, env);
-            emit("call $p_env_define(l " + env + ", l " + dataString(s.name) + ", l " + value + ")");
+            for (size_t i = 0; i < s.names.size(); ++i) {
+                if (s.names[i] == "_") continue;
+                std::string index = temp(), element = temp();
+                emit(index + " =l call $p_int(l " + std::to_string(i + 1) + ")");
+                emit(element + " =l call $p_index(l " + value + ", l " + index + ")");
+                emit("call $p_env_set(l " + env + ", l " + dataString(s.names[i]) + ", l " + element + ")");
+            }
             break;
         }
         case StmtKind::Assign: case StmtKind::CompoundAssign: {
@@ -269,7 +375,8 @@ std::string DynamicCodegen::emitFunction(const FuncDef& fn) {
     std::string env=temp();
     if (program_.scriptMode && fn.name == "main") emit(env + " =l copy %captured");
     else emit(env+" =l call $p_env_new(l %captured)");
-    for(size_t i=0;i<fn.params.size();++i){std::string value=temp();emit(value+" =l call $p_arg(l %argv, l "+std::to_string(i)+", l %argc)");emit("call $p_env_define(l "+env+", l "+dataString(fn.params[i].name)+", l "+value+")");}
+    for(size_t i=0;i<fn.params.size();++i){std::string value=temp();emit(value+" =l call $p_arg(l %argv, l "+std::to_string(i)+", l %argc)");emit("call $p_env_define_param(l "+env+", l "+dataString(fn.params[i].name)+", l "+value+", l "+(fn.params[i].byReference?"1":"0")+")");}
+    if(fn.variadic){std::string rest=temp(),slot=temp();emit(rest+" =l call $p_list()");emit(slot+" =l alloc8 8");std::string start=temp();emit(start+" =l copy "+std::to_string(fn.params.size()));emit("storel "+start+", "+slot);std::string cond=label("vararg_cond"),bodyLabel=label("vararg_body"),end=label("vararg_end");emit("jmp @"+cond);emitLabel(cond);std::string i=temp(),cmp=temp();emit(i+" =l loadl "+slot);emit(cmp+" =l csltl "+i+", %argc");emit("jnz "+cmp+", @"+bodyLabel+", @"+end);emitLabel(bodyLabel);std::string value=temp();emit(value+" =l call $p_arg(l %argv, l "+i+", l %argc)");emit("call $p_list_add(l "+rest+", l "+value+")");std::string next=temp();emit(next+" =l add "+i+", 1");emit("storel "+next+", "+slot);emit("jmp @"+cond);emitLabel(end);emit("call $p_env_define(l "+env+", l "+dataString("...") + ", l "+rest+")");}
     block(fn.body,env);emitLabel("exit");emit("ret 0");code_+="}\n\n";return code_;
 }
 
@@ -280,7 +387,7 @@ std::string DynamicCodegen::emitProgram() {
     code_.clear();temp_=0;
     code_="export function l $main() {\n@start\n";
     emit("call $p_init()");std::string global=temp();emit(global+" =l call $p_env_new(l 0)");emit("call $p_install_builtins(l "+global+")");
-    for(const auto& fn:program_.funcs){int id=functionIds_[&fn];std::string closure=temp();emit(closure+" =l call $p_function(l $piskra_fn_"+std::to_string(id)+", l "+global+")");emit("call $p_env_define(l "+global+", l "+dataString(fn.name)+", l "+closure+")");}
+    for(const auto& fn:program_.funcs){int id=functionIds_[&fn];std::string closure=temp();emit(closure+" =l call $p_function(l $piskra_fn_"+std::to_string(id)+", l "+global+", l "+dataString(referenceFlags(fn))+", l "+std::to_string(fn.params.size())+", l 1)");if(fn.extension)emit("call $p_extension_register(l "+dataString(fn.name)+", l "+closure+")");else emit("call $p_env_define(l "+global+", l "+dataString(fn.name)+", l "+closure+")");}
     std::string mainfn=temp(),result=temp();emit(mainfn+" =l call $p_env_get(l "+global+", l "+dataString("main")+")");emit(result+" =l call $p_call(l "+mainfn+", l 0, l 0)");std::string exit=temp();emit(exit+" =l call $p_as_int(l "+result+")");emit("ret "+exit);code_+="}\n";
     return data_+"\n"+body+code_;
 }

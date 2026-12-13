@@ -4,10 +4,10 @@ struct Point {
 }
 
 def main() {
-    let p = Point { x: 1, y: 2 }
+    p = Point { x: 1, y: 2 }
     print(p.x)
     print(p.y)
-    var q = Point { x: 3, y: 4 }
+    q = Point { x: 3, y: 4 }
     q.x = 100
     print(q.x)
     return 0

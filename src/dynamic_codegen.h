@@ -28,6 +28,7 @@ private:
     void collectStmts(const std::vector<StmtPtr>& stmts);
     std::string emitFunction(const FuncDef& fn);
     std::string expr(const Expr& expr, const std::string& env);
+    std::string comprehension(const Expr& expr, const std::string& env);
     void stmt(const Stmt& stmt, const std::string& env);
     void block(const std::vector<StmtPtr>& stmts, const std::string& env);
     std::string temp();

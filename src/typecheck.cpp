@@ -465,18 +465,6 @@ Type TypeChecker::inferTarget(const Expr& target) {
 void TypeChecker::checkStmts(const FuncDef* fn, std::vector<StmtPtr>& stmts) {
     for (auto& s : stmts) {
         switch (s->kind) {
-            case StmtKind::Let:
-            case StmtKind::Var: {
-                Type t = infer(*s->expr);
-                if (!s->typeAnn.empty()) {
-                    Type ann = resolveTypeAnn(s->typeAnn, s->pos);
-                    if (ann == t) { /* ok */ }
-                    else if (ann.cls == TC::Float && t.cls == TC::Int) { t = ann; }
-                    else throw CompileError("annotation mismatch: declared '" + ann.name() + "' but initializer is " + t.name(), s->pos);
-                }
-                scopes_.back().symbols.push_back({s->name, t, s->kind == StmtKind::Var, s->pos});
-                break;
-            }
             case StmtKind::Assign: {
                 Type vt = infer(*s->expr);
                 // Lua-like first assignment: `score = 10` declares a mutable
@@ -491,7 +479,7 @@ void TypeChecker::checkStmts(const FuncDef* fn, std::vector<StmtPtr>& stmts) {
                 if (s->target->kind == ExprKind::Ident) {
                     auto* sym = lookupGuard(s->target->name, s->pos);
                     if (!sym->assignable)
-                        throw CompileError("cannot assign to imassignable let '" + s->target->name + "'", s->pos);
+                        throw CompileError("cannot assign to immutable binding '" + s->target->name + "'", s->pos);
                 } else if (s->target->kind == ExprKind::Field || s->target->kind == ExprKind::Index) {
                     // base must be an identifier (verified in inferTarget)
                     (void)0;
@@ -507,7 +495,7 @@ void TypeChecker::checkStmts(const FuncDef* fn, std::vector<StmtPtr>& stmts) {
                 if (s->target->kind == ExprKind::Ident) {
                     auto* sym = lookupGuard(s->target->name, s->pos);
                     if (!sym->assignable)
-                        throw CompileError("cannot assign to imassignable let '" + s->target->name + "'", s->pos);
+                        throw CompileError("cannot assign to immutable binding '" + s->target->name + "'", s->pos);
                 }
                 std::string op = s->op.substr(0, s->op.size() - 1);  // "+=" -> "+"
                 if (op == "+") {
@@ -726,9 +714,7 @@ static void scanCallsStmtsIn(const std::vector<StmtPtr>& stmts, std::map<std::st
             }
             return surfaceTypeIn(value, env);
         };
-        if (s->kind == StmtKind::Let || s->kind == StmtKind::Var)
-            env[s->name] = inferredBinding(*s->expr);
-        else if ((s->kind == StmtKind::Assign || s->kind == StmtKind::CompoundAssign) && s->target && s->target->kind == ExprKind::Ident)
+        if ((s->kind == StmtKind::Assign || s->kind == StmtKind::CompoundAssign) && s->target && s->target->kind == ExprKind::Ident)
             env[s->target->name] = inferredBinding(*s->expr);
         if (!s->body.empty()) {
             auto bodyEnv = env;

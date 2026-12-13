@@ -143,7 +143,6 @@ private:
     // ---------- statements ----------
     void emitBlock(const std::vector<StmtPtr>& stmts);
     void emitStmt(const Stmt& s);
-    void emitLetVar(const Stmt& s, bool var);
     void emitAssign(const Stmt& s);
     void emitIf(const Stmt& s);
     void emitWhile(const Stmt& s);
