@@ -1,9 +1,9 @@
-function plus_one(value)
+function plus_one(value) {
     return value + 1
-end
+}
 
-function apply(operation, value)
+function apply(operation, value) {
     return operation(value)
-end
+}
 
 print(apply(plus_one, 41))

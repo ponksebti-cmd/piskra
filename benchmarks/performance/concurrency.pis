@@ -1,0 +1,13 @@
+function work(seed) {
+    acc = 0
+    for i = 1, 2000001 {
+        acc = (acc + (i + seed) * 3) % 1000000007
+    }
+    return acc
+}
+
+a = parallel work(1)
+b = parallel work(2)
+c = parallel work(3)
+d = parallel work(4)
+print(await a + await b + await c + await d)

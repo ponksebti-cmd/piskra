@@ -1,0 +1,3 @@
+if true then
+    print("legacy block")
+end

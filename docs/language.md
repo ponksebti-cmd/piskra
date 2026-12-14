@@ -11,51 +11,56 @@ value = 5
 value = "five"
 ```
 
-There are no `let` or `var` declaration keywords. Top-level statements execute in order and are wrapped in a generated entry point. You may instead define `def main() { ... }` or `function main() ... end`; do not combine an explicit `main` with top-level executable statements.
+There are no `let` or `var` declaration keywords. Top-level statements execute in order and are wrapped in a generated entry point. You may instead define `def main() { ... }` or `function main() { ... }`; do not combine an explicit `main` with top-level executable statements.
 
 ## Control flow
 
-Lua-style blocks use `then`/`do` and close with `end`:
+All statement blocks use braces. Lua-style `then`/`do`/`end` blocks are not supported:
 
 ```pis
-if score >= 90 then
+if score >= 90 {
     print("high")
-else if score >= 50 then
+} else if score >= 50 {
     print("pass")
-else
+} else {
     print("fail")
-end
+}
 
-for item in items do
+for item in items {
     print(item)
-end
+}
 
-for i = 1, 5 do
+for i = 1, 5 {
     print(i)
-end
+}
+
+while condition {
+    print("waiting")
+    break
+}
 ```
 
-`while cond do ... end`, `break`, `continue`, and braces (`if cond { ... }`) are also supported. Logical operators include `and`, `or`, `not` and `&&`, `||`, `!` spellings.
+`break` and `continue` control loops. Logical operators include `and`, `or`, `not` and `&&`, `||`, `!` spellings.
 
 ## Functions and concurrency
 
 ```pis
-function greet(name)
+function greet(name) {
     return "Hello, " .. name
-end
+}
 
 double = x => x * 2
 add = (x, y) => x + y
 ```
 
-Functions are first-class, closures capture mutable lexical environments, and variadic functions accept `...`. Normal function arguments are copied (including nested lists and maps). Extension methods declared with a leading dot, such as `function .addSymbol(self, symbol) ... end`, receive their receiver by reference. Functions may be declared with `function` or the compatible `def name(...) { ... }` form. Type annotations, where present in existing brace-form programs, do not create a static mode or change runtime typing.
+Functions are first-class, closures capture mutable lexical environments, and variadic functions accept `...`. Normal function arguments are copied (including nested lists and maps). Extension methods declared with a leading dot, such as `function .addSymbol(self, symbol) { ... }`, receive their receiver by reference. Functions may be declared with `function` or the compatible `def name(...) { ... }` form. Type annotations, where present in existing brace-form programs, do not create a static mode or change runtime typing. Function expressions with statement bodies also require braces.
 
 `spawn` and `parallel` start native worker threads and return task handles; `await` waits and returns a result. Task arguments are copied, output and shared runtime operations are synchronized, and unawaited tasks are joined during shutdown.
 
 ```pis
-function work(n)
+function work(n) {
     return n * 2
-end
+}
 task = spawn work(21)
 print(await task)
 ```
@@ -80,6 +85,6 @@ Arithmetic and comparison operators include `+ - * / %`, `== != < <= > >=`, bitw
 
 `.pis → lexer/parser → dynamic AST → QBE IL → native assembly + tagged-value runtime`
 
-Programs are compiled to native x86-64 or ARM64 code via QBE; there is no bytecode interpreter and no static-language compiler path. For integer-only locals that cannot be observed through closures or reflection, the compiler may use native integer slots internally. All other values take the boxed dynamic path, preserving runtime behavior. Dynamic allocations are retained until process exit to avoid reference cycles; long-running programs may retain unreachable values until shutdown.
+Programs are compiled to native x86-64 or ARM64 code via QBE; there is no bytecode interpreter and no static-language compiler path. Proven integer-only locals and numeric loops can use native integer slots. For eligible side-effect-free integer worker functions, the compiler emits a guarded native specialization and dispatches to it only when the arguments are integers; all other calls use the ordinary dynamic implementation. This keeps the syntax and dynamic behavior unchanged while specializing predictable work. Dynamic allocations are retained until process exit to avoid reference cycles; long-running programs may retain unreachable values until shutdown.
 
 `piskra check file.pis` performs a syntax check. Runtime name resolution and type behavior are dynamic.

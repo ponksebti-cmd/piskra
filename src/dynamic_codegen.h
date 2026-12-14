@@ -14,6 +14,8 @@ private:
     struct Loop { std::string cont; std::string end; };
     Program& program_;
     std::map<const FuncDef*, int> functionIds_;
+    std::set<const FuncDef*> integerSpecializations_;
+    bool emitIntegerSpecialization_ = false;
     std::map<std::string, int> strings_;
     std::vector<const FuncDef*> functions_;
     std::vector<Loop> loops_;

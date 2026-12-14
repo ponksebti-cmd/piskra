@@ -1,6 +1,6 @@
-function grade(value)
+function grade(value) {
     return value + 1
-end
+}
 
 items = [10, "Ali", grade]
 items.add("new")
@@ -14,9 +14,9 @@ print(items[2](41))
 user = {
     name = "Ali",
     age = 20,
-    greet = function
+    greet = function() {
         print("Hello!")
-    end
+    }
 }
 
 user["city"] = "Algiers"
@@ -25,9 +25,9 @@ user.greet()
 print user["name"]
 print user.count
 
-for key, value in user
+for key, value in user {
     print key, value
-end
+}
 
 x = 5
 x = "hi"
@@ -40,7 +40,7 @@ print(lookup[true].count)
 
 say = print
 print = nil
-print = function(value)
+print = function(value) {
     say("replaced: " + value)
-end
+}
 print("works")

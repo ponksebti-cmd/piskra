@@ -79,7 +79,7 @@ struct Stmt {
     ExprPtr expr2;         // For: iterable or numeric-for limit
     ExprPtr target;        // Assign / CompoundAssign: target expression (Ident/Field/Index)
     bool numericFor = false;
-    std::vector<StmtPtr> body;    // Block / If-then / While / For body
+    std::vector<StmtPtr> body;    // Block or control-flow body
     std::vector<StmtPtr> elseBody;    // If-else
     explicit Stmt(StmtKind k, Pos p) : kind(k), pos(std::move(p)) {}
 };

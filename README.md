@@ -34,7 +34,7 @@ The first `make` downloads and builds the pinned QBE backend, so it needs a netw
 - Functions, arrow functions, variadic arguments, and extension methods with by-reference receivers. Normal function arguments are copied; extension receivers alias the original value.
 - `range()`, list/dictionary comprehensions, nested clauses, filters, and pair unpacking.
 - Native-thread `spawn`, `parallel`, and `await`.
-- Lua-style `function`, `if ... then`, `for ... do`, `end`, `and`, `or`, `not`, and `--` comments. Brace blocks are also accepted.
+- Brace-delimited blocks for functions and control flow, plus `and`, `or`, `not`, and `--` comments. Blocks must use `{ ... }`; `then`/`do`/`end` block syntax is not supported.
 - ARM64 and x86-64 native code generation through QBE.
 
 ```pis
@@ -84,7 +84,7 @@ The hot paths behind these functions are allocation-conscious: `type()` compiles
 
 ## Benchmarks
 
-`benchmarks/` has a dynamic integer-loop example. `benchmarks/performance/` adds comparable scalar-loop, function-call, list, map, and string workloads in Piskra, C, and Python. Run the suite after `make`:
+`benchmarks/` has a dynamic integer-loop example. `benchmarks/performance/` compares scalar-loop, function-call, list, map, and string workloads in Piskra, C, and Python, plus a CPU-bound task workload in Piskra and C (parallel and serial). Run the suite after `make`:
 
 ```sh
 python3 benchmarks/performance/run.py --runs 7

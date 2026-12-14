@@ -45,6 +45,87 @@ static bool pureNativeIntExpr(const Expr& e, const std::set<std::string>& params
     return pureNativeIntExpr(*e.a, params) && pureNativeIntExpr(*e.b, params);
 }
 
+static bool integerWorkerExpr(const Expr& e, const std::set<std::string>& locals) {
+    if (e.kind == ExprKind::IntLit) return true;
+    if (e.kind == ExprKind::Ident) return locals.count(e.name) != 0;
+    if (e.kind == ExprKind::Paren) return integerWorkerExpr(*e.a, locals);
+    if (e.kind == ExprKind::Unary)
+        return (e.op == "-" || e.op == "~") && integerWorkerExpr(*e.a, locals);
+    if (e.kind != ExprKind::Binary) return false;
+    static const std::set<std::string> ops = {"+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"};
+    if (!ops.count(e.op)) return false;
+    long long divisor;
+    if ((e.op == "/" || e.op == "%") && constIntValue(*e.b, divisor) && divisor == 0) return false;
+    return integerWorkerExpr(*e.a, locals) && integerWorkerExpr(*e.b, locals);
+}
+
+static bool containsDynamicGlobalsInStmts(const std::vector<StmtPtr>& stmts);
+
+// Only specialize a deliberately small, side-effect-free integer subset.
+// Every parameter is checked at the call boundary; non-integer calls keep the
+// ordinary dynamic implementation. Rejecting uncertain functions is the
+// correctness fallback, not an error for the user.
+static bool integerWorkerStmts(const std::vector<StmtPtr>& stmts, std::set<std::string>& locals,
+                               const std::set<std::string>& globalNames, std::set<std::string> loopNames,
+                               int loopDepth, bool& sawNumericLoop) {
+    for (const auto& ptr : stmts) {
+        const Stmt& s = *ptr;
+        switch (s.kind) {
+        case StmtKind::Assign:
+            if (!s.target || s.target->kind != ExprKind::Ident || !s.expr ||
+                loopNames.count(s.target->name) ||
+                (globalNames.count(s.target->name) && !locals.count(s.target->name)) ||
+                !integerWorkerExpr(*s.expr, locals)) return false;
+            locals.insert(s.target->name);
+            break;
+        case StmtKind::CompoundAssign:
+            if (!s.target || s.target->kind != ExprKind::Ident || !locals.count(s.target->name) ||
+                loopNames.count(s.target->name) || !s.expr ||
+                !integerWorkerExpr(*s.expr, locals) ||
+                (s.op != "+=" && s.op != "-=" && s.op != "*=" && s.op != "/=" && s.op != "%=" &&
+                 s.op != "&=" && s.op != "|=" && s.op != "^=" && s.op != "<<=" && s.op != ">>=")) return false;
+            break;
+        case StmtKind::For: {
+            if (!s.numericFor || s.name.empty() || s.name == "_" || locals.count(s.name) ||
+                !s.expr || !s.expr2 || !integerWorkerExpr(*s.expr, locals) || !integerWorkerExpr(*s.expr2, locals)) return false;
+            sawNumericLoop = true;
+            auto loopLocals = locals;
+            auto nestedLoopNames = loopNames;
+            loopLocals.insert(s.name);
+            nestedLoopNames.insert(s.name);
+            if (!integerWorkerStmts(s.body, loopLocals, globalNames, std::move(nestedLoopNames),
+                                    loopDepth + 1, sawNumericLoop)) return false;
+            if (!s.elseBody.empty()) return false;
+            break;
+        }
+        case StmtKind::Return:
+            if (s.expr && !integerWorkerExpr(*s.expr, locals)) return false;
+            break;
+        case StmtKind::Break:
+        case StmtKind::Continue:
+            if (loopDepth == 0) return false;
+            break;
+        case StmtKind::ExprStmt:
+            if (!s.expr || !integerWorkerExpr(*s.expr, locals)) return false;
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool isIntegerSpecializable(const FuncDef& fn, const std::set<std::string>& globalNames,
+                                   bool hasDynamicGlobals) {
+    if (fn.params.empty() || fn.variadic || fn.extension || hasDynamicGlobals) return false;
+    std::set<std::string> locals;
+    for (const auto& param : fn.params) {
+        if (param.byReference || !locals.insert(param.name).second) return false;
+    }
+    bool sawLoop = false;
+    return integerWorkerStmts(fn.body, locals, globalNames, {}, 0, sawLoop) && sawLoop;
+}
+
 static bool containsDynamicGlobals(const Expr& e);
 static bool containsDynamicGlobalsInStmts(const std::vector<StmtPtr>& stmts) {
     for (const auto& stmt : stmts) {
@@ -416,8 +497,8 @@ std::string DynamicCodegen::nativeBoolExpr(const Expr& e) {
 
 void DynamicCodegen::discoverNativeIntLocals(const FuncDef& fn) {
     // Keep proven integer-only locals unboxed in QBE slots. The scan rejects
-    // captures, global reflection, asynchronous access, shadowing, and any
-    // assignment that could change the value type; those cases use PValue.
+    // captures, observable environment access, shadowing, and assignments that
+    // could change type; uncertain values stay on the dynamic PValue path.
     nativeIntVars_.clear(); nativeIntSlots_.clear();
     auto integerSeed = [](const Expr& e) {
         return e.kind == ExprKind::IntLit || (e.kind == ExprKind::Unary && e.op == "-" && e.a && e.a->kind == ExprKind::IntLit);
@@ -428,9 +509,23 @@ void DynamicCodegen::discoverNativeIntLocals(const FuncDef& fn) {
 
     static const std::set<std::string> builtins = {"print", "puts", "range", "len", "str", "int", "float", "push", "pop", "type", "globals"};
     for (const auto& param : fn.params) nativeIntVars_.erase(param.name);
+    if (emitIntegerSpecialization_)
+        for (const auto& param : fn.params) nativeIntVars_.insert(param.name);
     for (const auto& builtin : builtins) nativeIntVars_.erase(builtin);
     for (const auto& function : program_.funcs) nativeIntVars_.erase(function.name);
+    if (emitIntegerSpecialization_) {
+        bool added;
+        do {
+            added = false;
+            for (const auto& stmt : fn.body) {
+                if (stmt->kind == StmtKind::Assign && stmt->target && stmt->target->kind == ExprKind::Ident &&
+                    stmt->expr && !nativeIntVars_.count(stmt->target->name) && isNativeIntExpr(*stmt->expr))
+                    added |= nativeIntVars_.insert(stmt->target->name).second;
+            }
+        } while (added);
+    }
 
+    const bool sharesGlobalEnvironment = program_.scriptMode && fn.name == "main";
     bool observesEnvironment = false;
     std::function<void(const Expr&, const FuncDef&, bool)> visitExpr;
     std::function<void(const std::vector<StmtPtr>&, const FuncDef&, bool)> visitStmts;
@@ -442,7 +537,11 @@ void DynamicCodegen::discoverNativeIntLocals(const FuncDef& fn) {
                 [&](const Param& param) { return param.name == e.name; });
             if (!isOwnerParameter) nativeIntVars_.erase(e.name);
         }
-        if (e.kind == ExprKind::Unary && (e.op == "spawn" || e.op == "parallel")) observesEnvironment = true;
+        // A task launched from the script entry can inspect or mutate its shared
+        // global environment. A regular function call gets a fresh local frame;
+        // its private locals do not become shared merely because it spawns work.
+        if (sharesGlobalEnvironment && e.kind == ExprKind::Unary &&
+            (e.op == "spawn" || e.op == "parallel")) observesEnvironment = true;
         if (e.kind == ExprKind::Call && e.a && e.a->kind == ExprKind::Field &&
             e.a->a && e.a->a->kind == ExprKind::Ident) nativeIntVars_.erase(e.a->a->name);
         for (const auto& clause : e.comprehension)
@@ -472,7 +571,15 @@ void DynamicCodegen::discoverNativeIntLocals(const FuncDef& fn) {
             visitStmts(stmt->elseBody, owner, inClosure);
         }
     };
-    for (const auto& function : program_.funcs) visitStmts(function.body, function, false);
+    if (sharesGlobalEnvironment) {
+        // Script locals live in the globally visible environment, so account
+        // for every function that could inspect or mutate them.
+        for (const auto& function : program_.funcs) visitStmts(function.body, function, false);
+    } else {
+        // A function invocation owns a fresh frame. Only nested closures can
+        // capture it, and those are visited recursively by visitExpr above.
+        visitStmts(fn.body, fn, false);
+    }
     if (observesEnvironment) { nativeIntVars_.clear(); return; }
 
     bool changed = true;
@@ -488,7 +595,15 @@ void DynamicCodegen::discoverNativeIntLocals(const FuncDef& fn) {
                         stmt->op == "^=" || stmt->op == "<<=" || stmt->op == ">>=";
                     if (!allowedCompound || !stmt->expr || !isNativeIntExpr(*stmt->expr)) nativeIntVars_.erase(stmt->target->name);
                 }
-                validateWrites(stmt->body); validateWrites(stmt->elseBody);
+                if (stmt->kind == StmtKind::For && stmt->numericFor) {
+                    auto savedBindings = nativeIntBindings_;
+                    nativeIntBindings_[stmt->name] = "0"; // numeric-for values are always integers
+                    validateWrites(stmt->body);
+                    nativeIntBindings_ = std::move(savedBindings);
+                    validateWrites(stmt->elseBody);
+                } else {
+                    validateWrites(stmt->body); validateWrites(stmt->elseBody);
+                }
             }
         };
         validateWrites(fn.body);
@@ -497,6 +612,8 @@ void DynamicCodegen::discoverNativeIntLocals(const FuncDef& fn) {
     if (nativeIntVars_.empty()) return;
 
     std::set<std::string> initialized;
+    if (emitIntegerSpecialization_)
+        for (const auto& param : fn.params) if (nativeIntVars_.count(param.name)) initialized.insert(param.name);
     std::function<bool(const Expr&, const std::set<std::string>&)> readsUninitialized;
     std::function<bool(const std::vector<StmtPtr>&, std::set<std::string>&)> validateOrder;
     readsUninitialized = [&](const Expr& e, const std::set<std::string>& ready) {
@@ -1180,7 +1297,9 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
             emit(out + " =l copy " + combined); return out;
         }
         case ExprKind::Ident: {
-            if (guardedIntVars_.count(e.name)) {
+            if (auto native = nativeIntBindings_.find(e.name); native != nativeIntBindings_.end()) {
+                emit(out + " =l call $p_int(l " + native->second + ")");
+            } else if (guardedIntVars_.count(e.name)) {
                 const std::string active = temp(), rawLabel = label("guarded_int"), boxedLabel = label("guarded_boxed"), join = label("guarded_join"), slot = temp();
                 emit(slot + " =l alloc8 8"); emit(active + " =l loadl " + guardedIntFlags_.at(e.name));
                 emit("jnz " + active + ", @" + rawLabel + ", @" + boxedLabel);
@@ -1223,7 +1342,10 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
         case ExprKind::FunctionLit: {
             auto it = functionIds_.find(e.function.get());
             if (it == functionIds_.end()) { emit(out + " =l call $p_nil()"); return out; }
-            emit(out + " =l call $p_function(l $piskra_fn_" + std::to_string(it->second) + ", l " + env + ", l " + dataString(referenceFlags(*e.function)) + ", l " + std::to_string(e.function->params.size()) + ", l 1)"); return out;
+            const std::string target = integerSpecializations_.count(e.function.get())
+                ? "$piskra_dispatch_" + std::to_string(it->second)
+                : "$piskra_fn_" + std::to_string(it->second);
+            emit(out + " =l call $p_function(l " + target + ", l " + env + ", l " + dataString(referenceFlags(*e.function)) + ", l " + std::to_string(e.function->params.size()) + ", l 1)"); return out;
         }
         case ExprKind::Field: {
             std::string obj = expr(*e.a, env);
@@ -1647,7 +1769,12 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                     else { child=temp();emit(child+" =l call $p_env_new(l "+env+")"); }
                     if(s.name!="_"){std::string val=temp();emit(val+" =l call $p_int(l "+i+")");emit("call $p_env_define_static(l "+child+", l "+dataString(s.name)+", l "+val+")");}
                 }
-                loops_.push_back({cont,end});block(s.body,child);loops_.pop_back();emitLabel(cont);std::string next=temp();emit(next+" =l add "+i+", 1");emit("storel "+next+", "+slot);emit("jmp @"+cond);emitLabel(end);
+                loops_.push_back({cont,end});
+                auto savedBindings = nativeIntBindings_;
+                if (fastLoop) nativeIntBindings_[s.name] = i;
+                block(s.body,child);
+                nativeIntBindings_ = std::move(savedBindings);
+                loops_.pop_back();emitLabel(cont);std::string next=temp();emit(next+" =l add "+i+", 1");emit("storel "+next+", "+slot);emit("jmp @"+cond);emitLabel(end);
                 hoistedGuards_ = std::move(savedGuards);
             } else {
                 std::string seq=expr(*s.expr2,env),slot=temp(),zero=temp();emit(slot+" =l alloc8 8");emit(zero+" =l copy 0");emit("storel "+zero+", "+slot);
@@ -1795,6 +1922,10 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
 
 std::string DynamicCodegen::emitFunction(const FuncDef& fn) {
     auto found=functionIds_.find(&fn);if(found==functionIds_.end())return "";
+    // Concurrency is a property of this function's body, not the whole file.
+    // Keep local loop/integer optimizations available in isolated worker
+    // functions even when the entry point launches them concurrently.
+    hasConcurrency_ = containsConcurrencyInStmts(fn.body);
     inlineIntShadowedNames_.clear();
     for (const auto& param : fn.params) inlineIntShadowedNames_.insert(param.name);
     std::function<void(const std::vector<StmtPtr>&)> collectShadowed = [&](const std::vector<StmtPtr>& stmts) {
@@ -1819,6 +1950,7 @@ std::string DynamicCodegen::emitFunction(const FuncDef& fn) {
     nativeValueSlots_.clear();
     stringBuilderSlots_.clear();
     guardedIntFlags_.clear();
+    nativeIntBindings_.clear();
     discoverNativeIntLocals(fn);
     discoverNativeValueLocals(fn);
     discoverGuardedIntLocals(fn);
@@ -1828,12 +1960,22 @@ std::string DynamicCodegen::emitFunction(const FuncDef& fn) {
     code_.clear();temp_=0;label_=0;loops_.clear();scope_=0;nativeIntBindings_.clear();
     hoistedGuards_.clear();fastOkTemp_.clear();
     const int id=found->second;
-    code_="function l $piskra_fn_"+std::to_string(id)+"(l %captured, l %argc, l %argv) {\n@start\n";
+    const std::string functionName = "$piskra_fn_" + std::to_string(id) + (emitIntegerSpecialization_ ? "_int" : "");
+    code_="function l "+functionName+"(l %captured, l %argc, l %argv) {\n@start\n";
     std::string env=temp();
     if (program_.scriptMode && fn.name == "main") emit(env + " =l copy %captured");
     else emit(env+" =l call $p_env_new(l %captured)");
-    for(size_t i=0;i<fn.params.size();++i){std::string value=temp();emit(value+" =l call $p_arg(l %argv, l "+std::to_string(i)+", l %argc)");emit("call $p_env_define_param_static(l "+env+", l "+dataString(fn.params[i].name)+", l "+value+", l "+(fn.params[i].byReference?"1":"0")+")");}
+    std::map<std::string, std::string> paramValues;
+    for(size_t i=0;i<fn.params.size();++i){std::string value=temp();emit(value+" =l call $p_arg(l %argv, l "+std::to_string(i)+", l %argc)");paramValues[fn.params[i].name]=value;emit("call $p_env_define_param_static(l "+env+", l "+dataString(fn.params[i].name)+", l "+value+", l "+(fn.params[i].byReference?"1":"0")+")");}
     for (const auto& name : nativeIntVars_) { std::string slot=temp();emit(slot+" =l alloc8 8");nativeIntSlots_[name]=slot; }
+    if (emitIntegerSpecialization_) {
+        for (const auto& param : fn.params) {
+            auto slot = nativeIntSlots_.find(param.name);
+            if (slot == nativeIntSlots_.end()) continue;
+            std::string raw = temp(); emit(raw + " =l call $p_as_int(l " + paramValues.at(param.name) + ")");
+            emit("storel " + raw + ", " + slot->second);
+        }
+    }
     for (const auto& name : guardedIntVars_) {
         std::string slot=temp(), flag=temp(), zero=temp();
         emit(slot+" =l alloc8 8"); nativeIntSlots_[name]=slot;
@@ -1854,14 +1996,61 @@ std::string DynamicCodegen::emitFunction(const FuncDef& fn) {
 
 std::string DynamicCodegen::emitProgram() {
     functionIds_.clear();functions_.clear();strings_.clear();data_.clear();stringCounter_=0;icCounter_=0;collectFunctions();prepareInlineIntFunctions();
-    hasConcurrency_ = false;
-    for (const auto& fn : program_.funcs) if (containsConcurrencyInStmts(fn.body)) { hasConcurrency_ = true; break; }
+    integerSpecializations_.clear();
+    std::set<std::string> globalNames = {"print", "puts", "range", "len", "str", "int", "float", "push", "pop", "type", "globals"};
+    bool hasDynamicGlobals = false;
+    for (const auto& fn : program_.funcs) {
+        globalNames.insert(fn.name);
+        hasDynamicGlobals |= containsDynamicGlobalsInStmts(fn.body);
+    }
+    if (program_.scriptMode) {
+        std::function<void(const std::vector<StmtPtr>&)> collectGlobals = [&](const std::vector<StmtPtr>& stmts) {
+            for (const auto& stmt : stmts) {
+                if ((stmt->kind == StmtKind::Assign || stmt->kind == StmtKind::CompoundAssign) &&
+                    stmt->target && stmt->target->kind == ExprKind::Ident)
+                    globalNames.insert(stmt->target->name);
+                if (stmt->kind == StmtKind::For) {
+                    globalNames.insert(stmt->name);
+                    if (!stmt->name2.empty()) globalNames.insert(stmt->name2);
+                }
+                for (const auto& name : stmt->names) globalNames.insert(name);
+                collectGlobals(stmt->body);
+                collectGlobals(stmt->elseBody);
+            }
+        };
+        for (const auto& fn : program_.funcs)
+            if (fn.name == "main") collectGlobals(fn.body);
+    }
+    for (const auto* fn : functions_)
+        if (isIntegerSpecializable(*fn, globalNames, hasDynamicGlobals)) integerSpecializations_.insert(fn);
     std::string body;
-    for(const auto* fn:functions_)body+=emitFunction(*fn);
+    for(const auto* fn:functions_) {
+        emitIntegerSpecialization_ = false;
+        body += emitFunction(*fn);
+        if (integerSpecializations_.count(fn)) {
+            emitIntegerSpecialization_ = true;
+            body += emitFunction(*fn);
+        }
+    }
+    emitIntegerSpecialization_ = false;
+    for (const auto* fn : integerSpecializations_) {
+        const int id = functionIds_.at(fn);
+        body += "function l $piskra_dispatch_" + std::to_string(id) + "(l %captured, l %argc, l %argv) {\n@start\n";
+        for (size_t i = 0; i < fn->params.size(); ++i) {
+            body += "\t%arg" + std::to_string(i) + " =l call $p_arg(l %argv, l " + std::to_string(i) + ", l %argc)\n";
+            body += "\t%isint" + std::to_string(i) + " =l call $p_is_int(l %arg" + std::to_string(i) + ")\n";
+            body += "\tjnz %isint" + std::to_string(i) + ", @check" + std::to_string(i + 1) + ", @dynamic\n";
+            body += "@check" + std::to_string(i + 1) + "\n";
+        }
+        body += "\t%fast =l call $piskra_fn_" + std::to_string(id) + "_int(l %captured, l %argc, l %argv)\n";
+        body += "\tret %fast\n@dynamic\n";
+        body += "\t%slow =l call $piskra_fn_" + std::to_string(id) + "(l %captured, l %argc, l %argv)\n";
+        body += "\tret %slow\n}\n\n";
+    }
     code_.clear();temp_=0;
     code_="export function l $main() {\n@start\n";
     emit("call $p_init()");std::string global=temp();emit(global+" =l call $p_env_new(l 0)");emit("call $p_install_builtins(l "+global+")");
-    for(const auto& fn:program_.funcs){int id=functionIds_[&fn];std::string closure=temp();emit(closure+" =l call $p_function(l $piskra_fn_"+std::to_string(id)+", l "+global+", l "+dataString(referenceFlags(fn))+", l "+std::to_string(fn.params.size())+", l 1)");if(fn.extension)emit("call $p_extension_register(l "+dataString(fn.name)+", l "+closure+")");else emit("call $p_env_define_static(l "+global+", l "+dataString(fn.name)+", l "+closure+")");}
+    for(const auto& fn:program_.funcs){int id=functionIds_[&fn];const std::string callTarget=integerSpecializations_.count(&fn)?"$piskra_dispatch_"+std::to_string(id):"$piskra_fn_"+std::to_string(id);std::string closure=temp();emit(closure+" =l call $p_function(l "+callTarget+", l "+global+", l "+dataString(referenceFlags(fn))+", l "+std::to_string(fn.params.size())+", l 1)");if(fn.extension)emit("call $p_extension_register(l "+dataString(fn.name)+", l "+closure+")");else emit("call $p_env_define_static(l "+global+", l "+dataString(fn.name)+", l "+closure+")");}
     std::string mainfn=temp(),result=temp();emit(mainfn+" =l call $p_env_get(l "+global+", l "+dataString("main")+")");emit(result+" =l call $p_call(l "+mainfn+", l 0, l 0)");std::string exit=temp();emit(exit+" =l call $p_as_int(l "+result+")");emit("ret "+exit);code_+="}\n";
     return data_+"\n"+body+code_;
 }
