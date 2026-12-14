@@ -2,10 +2,10 @@ x: Int = 3
 y: String = "hi"
 z: List<Int> = [1, 2, 3]
 print(x, y, len(z))
-function add(a: Int, b: Int) -> Int {
+function add(a: Int, b: Int): Int {
     return a + b
 }
-function maybe(n: Int) -> String? {
+function maybe(n: Int): String? {
     if n > 0 { return "yes" }
     return nil
 }
@@ -26,7 +26,7 @@ try {
 }
 m: Map<String, Int> = {"a": 1}
 print(m["a"])
-function wrong() -> Int {
+function wrong(): Int {
     return "str"
 }
 try {

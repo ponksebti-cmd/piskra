@@ -1,4 +1,4 @@
-def fact(n: Int) -> Int {
+def fact(n: Int): Int {
     if n <= 1 {
         return 1
     }

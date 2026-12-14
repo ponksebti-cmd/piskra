@@ -121,7 +121,7 @@ FuncDef Parser::parseFuncDef() {
         if (fd.params.empty()) failAt(kw, "extension methods require a receiver parameter");
         fd.params.front().byReference = true;
     }
-    if (at("->") || at(":")) {
+    if (at(":")) {
         next();
         fd.returnTypeAnn = parseTypeAnn();
     }

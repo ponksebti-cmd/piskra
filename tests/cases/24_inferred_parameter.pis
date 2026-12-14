@@ -1,4 +1,4 @@
-def foo(a) -> Int {
+def foo(a): Int {
     return 1
 }
 

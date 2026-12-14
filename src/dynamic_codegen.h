@@ -44,6 +44,8 @@ private:
     int icCounter_ = 0;
     int blockDepth_ = 0;
     std::set<std::string> stableBuiltins_; /* builtins that no binding site in the program can shadow */
+    std::set<std::string> stableDirectFunctions_; /* functions never rebound or exposed via globals() */
+    std::string directCallGlobalEnv_;
     bool allowUnlockedMapReads_ = false;
     std::string code_;
     std::string data_;

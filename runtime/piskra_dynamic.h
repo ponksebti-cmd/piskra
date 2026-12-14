@@ -149,7 +149,8 @@ PValue *p_ref_value(PValue *value);
 PValue *p_ref(PEnv *env, const char *name);
 
 /* ---------- environments ---------- */
-PEnv *p_env_new(PEnv *parent); /* registered on the resource stack */
+PEnv *p_env_new(PEnv *parent);
+PEnv *p_env_root(PEnv *env); /* registered on the resource stack */
 void p_env_reset_iteration(PEnv *env, const char *keepFirst, const char *keepSecond);
 void p_env_bind_iter(PEnv *env, PValue *sequence, long long index, const char *first, const char *second, long pair);
 PValue *p_globals(PEnv *env);
@@ -208,6 +209,7 @@ PValue *p_map_get_string_unlocked(PValue *map, const char *key);
 PValue *p_list_push_int(PValue *list, long long value);
 PValue *p_list_pop(PValue *list);
 void p_index_set(PValue *container, PValue *key, PValue *value);
+void p_index_set_string(PValue *container, const char *key, PValue *value);
 PValue *p_field(PValue *container, const char *key);
 void p_field_set(PValue *container, const char *key, PValue *value);
 void p_list_add(PValue *list, PValue *value);
@@ -215,6 +217,7 @@ PValue *p_method(PValue *receiver, const char *name, long argc, PValue **argv);
 long long p_count(PValue *value);
 PValue *p_type_of(PValue *value);
 PValue *p_type_of_int(long long value);
+int p_type_matches(PValue *value, const char *name);
 long long p_iter_count(PValue *value);
 PValue *p_iter_key(PValue *value, long long index);
 PValue *p_iter_value(PValue *value, long long index);

@@ -116,19 +116,28 @@ static long gcThreshold = 400000;
 static int gcCollecting;
 static long gcCollections;
 static long gcCollectedValues, gcCollectedEnvs, gcCollectedCells;
+static int runtimeProfileEnabled;
+static unsigned long long profAllocCalls, profAllocBytes, profRetains, profReleases;
+static void profile_add(unsigned long long *counter, unsigned long long value) {
+    if (runtimeProfileEnabled) __atomic_add_fetch(counter, value, __ATOMIC_RELAXED);
+}
 
 /* ---------- allocation helpers ---------- */
 static void *xmalloc(size_t n) {
+    profile_add(&profAllocCalls, 1); profile_add(&profAllocBytes, n ? n : 1);
     void *p = malloc(n ? n : 1);
     if (!p) { fprintf(stderr, "piskra: Memory: out of memory\n"); fflush(stderr); _exit(1); }
     return p;
 }
 static void *xcalloc(size_t n, size_t sz) {
-    void *p = calloc(n ? n : 1, sz ? sz : 1);
+    size_t count = n ? n : 1, size = sz ? sz : 1;
+    profile_add(&profAllocCalls, 1); profile_add(&profAllocBytes, (unsigned long long)count * size);
+    void *p = calloc(count, size);
     if (!p) { fprintf(stderr, "piskra: Memory: out of memory\n"); fflush(stderr); _exit(1); }
     return p;
 }
 static void *xrealloc(void *p, size_t n) {
+    profile_add(&profAllocCalls, 1); profile_add(&profAllocBytes, n ? n : 1);
     void *q = realloc(p, n ? n : 1);
     if (!q) { fprintf(stderr, "piskra: Memory: out of memory\n"); fflush(stdout); _exit(1); }
     return q;
@@ -346,6 +355,7 @@ static PValue *new_value(VTag tag) {
     return v;
 }
 PValue *p_retain(PValue *value) {
+    profile_add(&profRetains, 1);
     if (!value || value->rc < 0) return value;
     if (p_locks_active) __atomic_add_fetch(&value->rc, 1, __ATOMIC_RELAXED);
     else value->rc++;
@@ -469,6 +479,7 @@ static void process_destroy_work(DestroyWork *w) {
     }
 }
 void p_release(PValue *value) {
+    profile_add(&profReleases, 1);
     if (!value || value->rc < 0 || value->gcGone) return;
     long old;
     if (p_locks_active) old = __atomic_sub_fetch(&value->rc, 1, __ATOMIC_ACQ_REL);
@@ -561,6 +572,10 @@ static EnvEntry *env_add(PEnv *env, const char *name, int ownsKey, PCell *cell) 
     e->next = (EnvEntry *)env->first;
     env->first = e;
     return e;
+}
+PEnv *p_env_root(PEnv *env) {
+    while (env && env->parent) env = env->parent;
+    return env;
 }
 PEnv *p_env_new(PEnv *parent) {
     PEnv *env = (PEnv *)xcalloc(1, sizeof(PEnv));
@@ -1749,6 +1764,30 @@ void p_index_set(PValue *c, PValue *key, PValue *value) {
     }
     raise_error(P_ERR_TYPE, "indexed assignment expects list, map or string");
 }
+void p_index_set_string(PValue *c, const char *key, PValue *value) {
+    if (!c) return;
+    if (c->tag == V_REF) c = cell_get_borrowed(c->as.reference.cell);
+    if (value && value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
+    if (c && c->tag == V_MAP && key) {
+        if (c->as.map.viewEnv) { env_store(c->as.map.viewEnv, key, value, 0, 1); return; }
+        P_LOCK(valueMutex);
+        Entry *entry = map_find_string(c, key);
+        if (entry) {
+            PValue *old = entry->value;
+            entry->value = p_retain(value ? value : p_nil());
+            c->as.map.gen++;
+            P_UNLOCK(valueMutex);
+            if (old) p_release(old);
+            return;
+        }
+        P_UNLOCK(valueMutex);
+        map_set_string(c, key, value);
+        return;
+    }
+    PValue *boxedKey = raw_string(key ? key : "");
+    p_index_set(c, boxedKey, value);
+    p_release(boxedKey);
+}
 void p_field_set(PValue *c, const char *key, PValue *value) {
     if (value && value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
     if (!c || c->tag != V_MAP) { raise_error(P_ERR_TYPE, "field assignment expects a map"); return; }
@@ -2451,6 +2490,20 @@ PValue *p_type_of(PValue *v) {
     }
 }
 PValue *p_type_of_int(long long v) { (void)v; return &typeNumber; }
+int p_type_matches(PValue *v, const char *name) {
+    v = p_deref(v);
+    if (!name) return 0;
+    switch (v ? v->tag : V_NIL) {
+        case V_INT: case V_FLOAT: return strcmp(name, "number") == 0;
+        case V_BOOL: return strcmp(name, "boolean") == 0;
+        case V_STRING: return strcmp(name, "string") == 0;
+        case V_LIST: return strcmp(name, "list") == 0;
+        case V_MAP: return strcmp(name, "map") == 0;
+        case V_FUNCTION: return strcmp(name, "function") == 0;
+        case V_TASK: return strcmp(name, "task") == 0;
+        default: return strcmp(name, "nil") == 0;
+    }
+}
 
 static void check_descriptor(PValue *value, const char *desc) {
     if (!desc || !strcmp(desc, "any") || !strcmp(desc, "Any") || !*desc) return;
@@ -3396,9 +3449,18 @@ void p_shutdown(void) {
     gc_collect(1);
     gc_collect(1); /* second pass catches anything released during the first sweep */
     shuttingDown = 0;
+    if (runtimeProfileEnabled) {
+        fprintf(stderr, "Piskra runtime profile: alloc_calls=%llu requested_bytes=%llu retains=%llu releases=%llu\n",
+                __atomic_load_n(&profAllocCalls, __ATOMIC_RELAXED),
+                __atomic_load_n(&profAllocBytes, __ATOMIC_RELAXED),
+                __atomic_load_n(&profRetains, __ATOMIC_RELAXED),
+                __atomic_load_n(&profReleases, __ATOMIC_RELAXED));
+    }
 }
 void p_init(void) {
     if (initRegistered) return;
+    const char *profile = getenv("PISKRA_PROFILE_RUNTIME");
+    runtimeProfileEnabled = profile && profile[0] && strcmp(profile, "0") != 0;
     initRegistered = 1;
     t_state = NULL;
     thread_state();

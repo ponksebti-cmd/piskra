@@ -1626,6 +1626,24 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
             emit(out + " =l call $" + fn + "(l " + a + ")"); return out;
         }
         case ExprKind::Binary: {
+            // Lower the common type(value) == "name" predicate directly to a
+            // tag test. The runtime helper dereferences references and handles nil,
+            // preserving type() semantics without constructing/comparing a string.
+            if ((e.op == "==" || e.op == "!=") && stableBuiltins_.count("type") &&
+                !inlineIntShadowedNames_.count("type")) {
+                const Expr* call = nullptr;
+                const Expr* lit = nullptr;
+                if (e.a && e.a->kind == ExprKind::Call && e.a->name == "type" && !e.a->a && e.a->args.size() == 1 && e.b && e.b->kind == ExprKind::StringLit) { call = e.a.get(); lit = e.b.get(); }
+                else if (e.b && e.b->kind == ExprKind::Call && e.b->name == "type" && !e.b->a && e.b->args.size() == 1 && e.a && e.a->kind == ExprKind::StringLit) { call = e.b.get(); lit = e.a.get(); }
+                if (call && lit && lit->strParts.size() == 1 && !lit->strParts[0].expr) {
+                    std::string value = expr(*call->args[0], env), raw = temp();
+                    emit(raw + " =w call $p_type_matches(l " + value + ", l " + dataString(lit->strParts[0].text) + ")");
+                    if (e.op == "!=") emit(raw + " =w ceqw " + raw + ", 0");
+                    std::string wide = temp(); emit(wide + " =l extuw " + raw);
+                    emit(out + " =l call $p_bool(l " + wide + ")");
+                    return out;
+                }
+            }
             if (isNativeIntExpr(e)) {
                 std::string raw = nativeIntExpr(e);
                 emit(out + " =l call $p_int(l " + raw + ")"); return out;
@@ -1726,6 +1744,26 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
                 std::string raw = nativeIntExpr(e);
                 emit(out + " =l call $p_int(l " + raw + ")");
                 return out;
+            }
+            if (!e.a && stableDirectFunctions_.count(e.name) && !inlineIntShadowedNames_.count(e.name)) {
+                const FuncDef* target = nullptr;
+                bool ambiguousTarget = false;
+                for (const auto* candidate : functions_) {
+                    if (candidate->name != e.name || candidate->extension) continue;
+                    if (target) { ambiguousTarget = true; break; }
+                    target = candidate;
+                }
+                if (target && !ambiguousTarget && e.args.size() == target->params.size()) {
+                    std::vector<std::string> args;
+                    for (const auto& a : e.args) args.push_back(expr(*a, env));
+                    std::string argv = argVector(args);
+                    const int id = functionIds_.at(target);
+                    const std::string fn = integerSpecializations_.count(target)
+                        ? "$piskra_dispatch_" + std::to_string(id)
+                        : "$piskra_fn_" + std::to_string(id);
+                    emit(out + " =l call " + fn + "(l " + directCallGlobalEnv_ + ", l " + std::to_string(args.size()) + ", l " + argv + ")");
+                    return out;
+                }
             }
             if (e.a && e.a->kind == ExprKind::Field) {
                 const Expr& field = *e.a;
@@ -1943,7 +1981,13 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                 std::string old;
                 if (s.target->kind == ExprKind::Ident) { old = temp(); emit(old + " =l call $p_env_get(l " + env + ", l " + dataString(s.target->name) + ")"); }
                 else if (s.target->kind == ExprKind::Field) { std::string obj=expr(*s.target->a,env); old=temp(); emit(old+" =l call $p_field(l "+obj+", l "+dataString(s.target->name)+")"); }
-                else { std::string obj=expr(*s.target->a,env),key=expr(*s.target->b,env);old=temp();emit(old+" =l call $p_index(l "+obj+", l "+key+")"); }
+                else {
+                    std::string obj=expr(*s.target->a,env); old=temp();
+                    std::string constantKey; bool isConstantKey=s.target->b && s.target->b->kind==ExprKind::StringLit;
+                    if (isConstantKey) for (const auto& part : s.target->b->strParts) { if (part.expr) { isConstantKey=false; break; } constantKey+=part.text; }
+                    if (isConstantKey) emit(old+" =l call $p_index_string(l "+obj+", l "+dataString(constantKey)+")");
+                    else { std::string key=expr(*s.target->b,env); emit(old+" =l call $p_index(l "+obj+", l "+key+")"); }
+                }
                 std::string op=s.op.substr(0,s.op.size()-1),fn=op=="+"?"p_add":op=="-"?"p_sub":op=="*"?"p_mul":"p_div";
                 std::string combined=temp();emit(combined+" =l call $"+fn+"(l "+old+", l "+value+")");value=combined;
             }
@@ -1952,7 +1996,13 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                 if (!s.typeAnn.empty()) emit("call $p_check_type(l "+value+", l "+dataString(s.typeAnn)+")");
             }
             else if(s.target->kind==ExprKind::Field){std::string obj=expr(*s.target->a,env);emit("call $p_field_set(l "+obj+", l "+dataString(s.target->name)+", l "+value+")");}
-            else {std::string obj=expr(*s.target->a,env),key=expr(*s.target->b,env);emit("call $p_index_set(l "+obj+", l "+key+", l "+value+")");}
+            else {
+                std::string obj=expr(*s.target->a,env);
+                std::string constantKey; bool isConstantKey=s.target->b && s.target->b->kind==ExprKind::StringLit;
+                if (isConstantKey) for (const auto& part : s.target->b->strParts) { if (part.expr) { isConstantKey=false; break; } constantKey+=part.text; }
+                if (isConstantKey) emit("call $p_index_set_string(l "+obj+", l "+dataString(constantKey)+", l "+value+")");
+                else { std::string key=expr(*s.target->b,env);emit("call $p_index_set(l "+obj+", l "+key+", l "+value+")"); }
+            }
             break;
         }
         case StmtKind::ExprStmt: (void)expr(*s.expr,env); break;
@@ -1992,6 +2042,13 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
             fastOkTemp_.clear();
             emitHoistedGuards(s.body, "", false, false, env);
             const bool markBody = loopBodyMayAllocate(s.body);
+            const bool reuseEnvironment = needsChildEnvironment(s.body) &&
+                                          canReuseIterationEnvironment(s.body, "", "");
+            std::string child = env;
+            if (reuseEnvironment) {
+                child = temp();
+                emit(child + " =l call $p_env_new(l " + env + ")");
+            }
             std::string iterMark;
             if (markBody) iterMark=temp();
             emit("jmp @"+cond);emitLabel(cond);
@@ -2000,7 +2057,9 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
             else { std::string value=expr(*s.expr,env);truth=temp();emit(truth+" =l call $p_truthy(l "+value+")"); }
             emit("jnz "+truth+", @"+body+", @"+exit);emitLabel(body);
             if (markBody) emit(iterMark+" =l call $p_mark()");
-            std::string child=env;if(needsChildEnvironment(s.body)){child=temp();emit(child+" =l call $p_env_new(l "+env+")");}loops_.push_back({cond,end,iterMark});block(s.body,child);loops_.pop_back();
+            if (reuseEnvironment) emit("call $p_env_reset_iteration(l " + child + ", l 0, l 0)");
+            else if (needsChildEnvironment(s.body)) { child=temp();emit(child+" =l call $p_env_new(l "+env+")"); }
+            loops_.push_back({cond,end,iterMark});block(s.body,child);loops_.pop_back();
             if (markBody) emit("call $p_pop(l "+iterMark+")");
             emit("jmp @"+cond);emitLabel(exit);
             if (markBody) emit("call $p_pop(l "+iterMark+")");
@@ -2359,6 +2418,8 @@ std::string DynamicCodegen::emitFunction(const FuncDef& fn) {
     std::string env=temp();
     if (program_.scriptMode && fn.name == "main") emit(env + " =l copy %captured");
     else emit(env+" =l call $p_env_new(l %captured)");
+    directCallGlobalEnv_ = temp();
+    emit(directCallGlobalEnv_ + " =l call $p_env_root(l %captured)");
     std::map<std::string, std::string> paramValues;
     for(size_t i=0;i<fn.params.size();++i){std::string value=temp();emit(value+" =l call $p_arg_raw(l %argv, l "+std::to_string(i)+", l %argc)");paramValues[fn.params[i].name]=value;emit("call $p_env_define_param_static(l "+env+", l "+dataString(fn.params[i].name)+", l "+value+", l "+(fn.params[i].byReference?"1":"0")+")");if(!fn.params[i].typeAnn.empty())emit("call $p_check_type(l "+value+", l "+dataString(fn.params[i].typeAnn)+")");}
     for (const auto& name : nativeIntVars_) { std::string slot=temp();emit(slot+" =l alloc8 8");nativeIntSlots_[name]=slot; }
@@ -2413,6 +2474,26 @@ std::string DynamicCodegen::emitProgram() {
         };
         for (const auto& fn : program_.funcs)
             if (fn.name == "main") collectGlobals(fn.body);
+    }
+    stableDirectFunctions_.clear();
+    if (!hasDynamicGlobals) {
+        std::set<std::string> rebound;
+        std::function<void(const std::vector<StmtPtr>&)> collectRebound = [&](const std::vector<StmtPtr>& stmts) {
+            for (const auto& stmt : stmts) {
+                if ((stmt->kind == StmtKind::Assign || stmt->kind == StmtKind::CompoundAssign) &&
+                    stmt->target && stmt->target->kind == ExprKind::Ident) rebound.insert(stmt->target->name);
+                if (stmt->kind == StmtKind::For) { rebound.insert(stmt->name); if (!stmt->name2.empty()) rebound.insert(stmt->name2); }
+                for (const auto& name : stmt->names) rebound.insert(name);
+                if (stmt->kind == StmtKind::Try && !stmt->catchName.empty()) rebound.insert(stmt->catchName);
+                collectRebound(stmt->body); collectRebound(stmt->elseBody); collectRebound(stmt->finallyBody);
+            }
+        };
+        for (const auto* fn : functions_) collectRebound(fn->body);
+        for (const auto& fn : program_.funcs) if (!fn.extension && !fn.variadic && !rebound.count(fn.name)) {
+            bool supported = true;
+            for (const auto& param : fn.params) if (param.byReference) supported = false;
+            if (supported) stableDirectFunctions_.insert(fn.name);
+        }
     }
     for (const auto* fn : functions_)
         if (isIntegerSpecializable(*fn, globalNames, hasDynamicGlobals)) integerSpecializations_.insert(fn);

@@ -23,7 +23,7 @@ greet("Piskra")
 
 - **Dynamic values:** numbers, booleans, strings, nil, lists, maps, functions, tasks, and references.
 - **Functions and closures:** named and anonymous functions, parameters, return values, and captured environments.
-- **Optional annotations:** variable, parameter, return, and struct-field annotations. Examples include `count: Int = 0`, `function add(a: Int, b: Int) -> Int { ... }`, and `function add(a: Int): Int { ... }`. Annotations are runtime-checked; the exact `Int` annotation is also used as an optimization fact when the compiler can prove the optimized path safe.
+- **Optional annotations:** variable, parameter, return, and struct-field annotations. Examples include `count: Int = 0`, `function add(a: Int, b: Int): Int { ... }`, and `function add(a: Int): Int { ... }`. Annotations are runtime-checked; the exact `Int` annotation is also used as an optimization fact when the compiler can prove the optimized path safe.
 - **Lists and maps:** `[]` list literals, `{}` map literals, indexing, iteration, and built-in collection operations. Lists and maps are shared references; use `copy()` when a deep copy is required.
 - **Control flow:** `if`/`else`, `while`, `for`, `break`, and `continue`.
 - **Errors:** `try`/`catch`/`finally`, `throw`, and structured runtime errors.

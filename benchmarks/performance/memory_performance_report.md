@@ -33,3 +33,35 @@ Isolated nine-run comparisons with identical outputs:
 ## Takeaway
 
 The memory stress and sanitizer checks found no failure, and the collector reports reclaimed cyclic values. The builder optimization brings the string benchmark close to C, and allocation-free inlined calls now measure within about 18% of C in the calls workload. Maps and non-inlined/dynamic calls remain the next measurable targets. These are microbenchmarks, not an application-level performance guarantee. A direct-call prototype was measured and discarded because its specialized call workload was slower (348.7 ms without it, 368.4 ms with it).
+
+## Dynamic mixed-value workload (2026-12-14)
+
+Added `benchmarks/performance/dynamic.pis` as a deliberately less-specializable case: an unannotated function receives alternating numbers and strings, checks runtime type, reads mixed list elements, mutates a shared map through an alias, and returns a dynamic result. The first version accidentally indexed the 1-based list at `i % 6`, so it read `nil` at index zero and never read the final element; its `399997` output and 239.7 ms median were not the intended workload. Corrected the index to `(i % 6) + 1`; the workload now produces the independently expected `533331`. The corrected compiled Piskra executable measured a **261.9 ms median** across 15 process-level runs (range **234.4–322.5 ms**; compilation excluded). After adding a guarded compiler fast path for comparisons of stable `type(value)` calls against string literals, the same workload still outputs `533331` and measured **214.5 ms** across 15 runs (range **204.5–227.1 ms**), about **18% lower median** in this sequential run. This is a preliminary measurement; system load and run-order effects may contribute.
+
+This is a single Piskra measurement, not a valid cross-language comparison: an initial Python translation did not produce identical output, so it was discarded rather than reporting incomparable timings. The result establishes that the favorable integer-list result does not describe this dynamic path; it does not imply that all dynamic programs have this profile.
+
+### First ablation profile
+
+To localize the work without relying on unavailable system profilers, I compiled variants of the corrected 200,000-iteration workload and timed each executable nine times. These are diagnostic ablations, not additive per-operation costs:
+
+| Variant | Median | Output |
+|---|---:|---:|
+| Full workload | 214.1 ms | 533331 |
+| Inline `consume` body (no function call) | 165.7 ms | 533331 |
+| No map mutation / no output accumulation | 141.0 ms | 0 |
+| List index only (with loop and modulo) | 118.8 ms | 0 |
+| Empty loop (still increments `i`) | 1.3 ms | 0 |
+
+This points first to dynamic list indexing plus index-expression work (about 118 ms remains in the index-only variant), then function dispatch (about 48 ms difference from the inline-body variant), then map mutation and dynamic branch work. The deltas interact and should not be interpreted as exact isolated costs.
+
+A first candidate fast path attempted to call a raw-integer indexing helper when the index expression was statically known to be native integer, retaining a generic fallback for non-list containers. It preserved the benchmark output and passed 68/68 tests, but measured 226.3 ms median (15 runs, 208.7–262.7 ms) versus the preceding 214.1 ms nine-run result. Given noise and no demonstrated gain, the code was reverted. The generated QBE showed that the loop allocates a fresh child environment inside each iteration, boxes the native computed index, then calls generic `p_index`.
+
+The first retained backend-only change reuses a while-loop child environment when a conservative safety analysis proves there are no function literals or dynamic-global accesses in the body. It resets that environment at the start of each iteration; closure-producing/dynamic-global loops keep the old fresh-environment behavior. The dynamic benchmark output remains `533331`, the suite passes 68/68, and the optimized QBE now has `p_env_new` before the loop and `p_env_reset_iteration` in the loop. A 15-run median measured **205.2 ms** (range **202.0–215.0 ms**) versus the previous 15-run corrected baseline at 214.5 ms: about 4% lower median, which is a modest result subject to run-order/system noise. This is safe progress, not a route to 1 ms by itself.
+
+A second backend-only optimization directly calls a top-level function when whole-program analysis proves its name is never rebound and dynamic globals are not observed. It emits the known function entry with the root global environment, bypassing `p_env_get` plus generic `p_call`; functions with by-reference/variadic signatures or any possibility of rebinding retain generic dispatch. The QBE for the workload now directly calls `piskra_fn_0` from the loop. The output remains `533331`; 15 runs measured **197.5 ms** (range **193.5–213.0 ms**) after the environment-reuse change's 205.2 ms median. Since these are sequential runs, the additional ~4% is suggestive, not conclusive. Regression suite: **69/69**, including a test that reassigns a function name and confirms normal dynamic dispatch.
+
+### Allocation profile and constant-string indexed assignment
+
+Added opt-in `PISKRA_PROFILE_RUNTIME=1` counters for the runtime allocation wrappers and public PValue retain/release calls. This first profile is intentionally low-overhead when disabled and is diagnostic (allocation bytes are requested bytes, including realloc requests; it does not count direct libc allocations). On the corrected dynamic workload before the constant-key update fast path, it reported **3,000,112 allocation calls**, **433,598,045 requested bytes**, **3,200,082 retains**, and **2,999,560 releases**.
+
+The hot `state["sum"] += delta` code had been boxing the constant string key on both read and write. Added backend lowering to `p_index_string` and `p_index_set_string` for literal-string indexed compound assignments, with the generic path preserved for nonliteral keys and non-map containers. Existing map entries update under the runtime lock and retain/release their value exactly as before; missing keys and globals-view maps use normal insertion/storage behavior. The benchmark output remains `533331`; tests pass **69/69**. The runtime profile now reports **2,200,112 allocation calls** and **391,998,045 requested bytes** (about 800,000 fewer allocation calls in this workload). A 15-run median is **158.5 ms** (range **155.3–209.0 ms**) versus the preceding 197.5 ms median; treat this sequential comparison as preliminary because of run variability. This is a substantial targeted improvement while retaining pointer-based PValue semantics; it is not yet the proposed by-value hybrid ABI.

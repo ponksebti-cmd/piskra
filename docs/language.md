@@ -13,7 +13,7 @@ value = "five"
 
 There are no `let` or `var` declaration keywords. Top-level statements execute in order and are wrapped in a generated entry point. You may instead define `def main() { ... }` or `function main() { ... }`; do not combine an explicit `main` with top-level executable statements.
 
-Optional type annotations are checked at runtime when the annotated binding is assigned. Variables, parameters, and function return types may carry them. Return types accept either `-> Type` or the `: Type` spelling. A `local` prefix is also accepted for annotated bindings. Function-valued annotations can use `function(ParamType, ...): ReturnType`; `List<T>` and `Map<K, V>` are recognized container types, while annotations remain dynamic runtime checks:
+Optional type annotations are checked at runtime when the annotated binding is assigned. Variables, parameters, and function return types may carry them. Function return types use the `: Type` spelling. A `local` prefix is also accepted for annotated bindings. Function-valued annotations can use `function(ParamType, ...): ReturnType`; `List<T>` and `Map<K, V>` are recognized container types, while annotations remain dynamic runtime checks:
 
 ```pis
 count: Int = 0
@@ -21,7 +21,7 @@ names: List<String> = ["a", "b"]
 table: Map<String, Int> = {"one": 1}
 maybe: String? = nil          -- `Type?` accepts nil
 
-function add(a: Int, b: Int) -> Int {
+function add(a: Int, b: Int): Int {
     return a + b
 }
 ```
