@@ -1,13 +1,13 @@
 # Memory and performance report
 
 **Date:** 2026-12-14  
-**Revision tested:** worktree based on `86399c3` plus the map-specialization changes
+**Revision tested:** worktree based on `d7c1486` plus the string-builder fast path
 **Platform:** Arena sandbox; benchmark driver uses seven-run medians unless otherwise noted.
 
 ## Correctness and memory handling
 
-- Regression suite: **64/64 passed** (`bash tests/run_tests.sh`).
-- AddressSanitizer/UndefinedBehaviorSanitizer: the full suite passed **63/63** before adding the new stress case. The new stress case also passed separately under `CC=/tmp/sancc ASAN_OPTIONS=detect_leaks=0`.
+- Regression suite: **66/66 passed** (`bash tests/run_tests.sh`).
+- AddressSanitizer/UndefinedBehaviorSanitizer: the full suite passed **63/63** before the later targeted regression cases were added. The cyclic-memory stress case, map-specialization safety case, string-builder fast case, and string-builder alias fallback case also passed individually under `CC=/tmp/sancc ASAN_OPTIONS=detect_leaks=0`.
 - Stress case performs 2,000 iterations building self-referential lists and maps, drops the external references, then forces collection through `memoryStats()`. Both `collections > 0` and `collectedObjects > 0` were true under normal and sanitizer runs.
 - Sanitizer invocation disables leak detection (`detect_leaks=0`); this run checks address/undefined behavior, not process-exit leak totals.
 
