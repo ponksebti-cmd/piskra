@@ -26,6 +26,7 @@ private:
     std::map<std::string, std::string> nativeIntSlots_;
     std::set<std::string> nativeValueVars_;
     std::set<std::string> nativeMapVars_;
+    std::map<std::string, std::map<std::string, long long>> staticMapIntFields_;
     std::map<std::string, std::string> nativeValueSlots_;
     std::set<std::string> stringBuilderVars_;
     std::map<std::string, std::string> stringBuilderSlots_;

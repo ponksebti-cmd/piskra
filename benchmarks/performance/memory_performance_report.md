@@ -1,8 +1,8 @@
 # Memory and performance report
 
 **Date:** 2026-12-14  
-**Revision tested:** `4d3b7de` (with uncommitted memory-stress regression test)  
-**Platform:** Arena sandbox; benchmark driver uses seven-run medians.
+**Revision tested:** worktree based on `86399c3` plus the map-specialization changes
+**Platform:** Arena sandbox; benchmark driver uses seven-run medians unless otherwise noted.
 
 ## Correctness and memory handling
 
@@ -17,14 +17,16 @@ Seven-run medians from `python3 benchmarks/performance/run.py --runs 7`; outputs
 
 | Workload | Piskra | C `-O2` | Piskra / C | Output |
 |---|---:|---:|---:|---:|
-| scalar | 20.443 ms | 18.165 ms | 1.13x | 992237507 |
-| calls | 6.041 ms | 1.531 ms | 3.95x | 14399202 |
-| list | 5.498 ms | 2.101 ms | 2.62x | 2878839 |
-| map | 4.283 ms | 1.237 ms | 3.46x | 3500000 |
-| string | 4.822 ms | 1.428 ms | 3.38x | 6000 |
+| scalar | 17.591 ms | 17.256 ms | 1.02x | 992237507 |
+| calls | 3.682 ms | 1.806 ms | 2.04x | 14399202 |
+| list | 3.263 ms | 1.642 ms | 1.99x | 2878839 |
+| map | 3.828 ms | 1.313 ms | 2.92x | 3500000 |
+| string | 5.029 ms | 1.367 ms | 3.68x | 6000 |
 
-Concurrency outputs matched (`95832042`): Piskra parallel **20.847 ms** vs C pthreads **26.162 ms** (Piskra 20% faster); Piskra serial **29.325 ms** vs C serial **37.552 ms** (Piskra 22% faster).
+Concurrency outputs matched (`95832042`): Piskra parallel **25.568 ms** vs C pthreads **26.326 ms** (Piskra 3% faster); Piskra serial **28.152 ms** vs C serial **28.335 ms** (Piskra 1% faster).
+
+An isolated nine-run comparison of the map workload, compiling the same source with the previous code generator versus the proven-static-map-field optimization, measured **3.798 ms → 3.474 ms** (about 8.5% faster), with identical output. This small win applies only to statically proven maps with a single top-level write of an integer literal to a literal string key and no escaping aliases.
 
 ## Takeaway
 
-The memory stress and sanitizer checks found no failure, and the collector reports reclaimed cyclic values. On these runs Piskra is close to C for scalar arithmetic and faster on the included concurrency workload, but function calls and collection-heavy list/map/string workloads have notable overhead. These are microbenchmarks, not a broad application-level performance guarantee.
+The memory stress and sanitizer checks found no failure, and the collector reports reclaimed cyclic values. The new conservative map optimization provides a modest, isolated improvement; function calls and string operations still have notable overhead, and the broader workloads remain microbenchmarks rather than an application-level performance guarantee. A direct-call prototype was measured and discarded because its specialized call workload was slower (348.7 ms without it, 368.4 ms with it).

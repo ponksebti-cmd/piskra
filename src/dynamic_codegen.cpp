@@ -465,6 +465,12 @@ std::string DynamicCodegen::argVector(const std::vector<std::string>& args) {
 bool DynamicCodegen::isNativeIntExpr(const Expr& e) const {
     if (e.kind == ExprKind::IntLit) return true;
     if (e.kind == ExprKind::Ident) return nativeIntBindings_.count(e.name) || nativeIntVars_.count(e.name);
+    if (e.kind == ExprKind::Index && e.a && e.a->kind == ExprKind::Ident && e.b && e.b->kind == ExprKind::StringLit) {
+        std::string key;
+        for (const auto& part : e.b->strParts) { if (part.expr) return false; key += part.text; }
+        auto map = staticMapIntFields_.find(e.a->name);
+        return map != staticMapIntFields_.end() && map->second.count(key);
+    }
     if (e.kind == ExprKind::Call) return canInlineIntCall(e);
     if (e.kind == ExprKind::Paren) return isNativeIntExpr(*e.a);
     if (e.kind == ExprKind::Unary) return (e.op == "-" || e.op == "~") && isNativeIntExpr(*e.a);
@@ -508,6 +514,12 @@ std::string DynamicCodegen::nativeIntExpr(const Expr& e) {
         auto binding = nativeIntBindings_.find(e.name);
         if (binding != nativeIntBindings_.end()) return binding->second;
         std::string value = temp(); emit(value + " =l loadl " + nativeIntSlots_.at(e.name)); return value;
+    }
+    if (e.kind == ExprKind::Index && e.a && e.a->kind == ExprKind::Ident && e.b && e.b->kind == ExprKind::StringLit) {
+        std::string key;
+        for (const auto& part : e.b->strParts) if (!part.expr) key += part.text;
+        long long number = staticMapIntFields_.at(e.a->name).at(key);
+        std::string value = temp(); emit(value + " =l copy " + std::to_string(number)); return value;
     }
     if (e.kind == ExprKind::Unary) {
         std::string operand = nativeIntExpr(*e.a), value = temp();
@@ -771,6 +783,85 @@ void DynamicCodegen::discoverNativeValueLocals(const FuncDef& fn) {
         if (safe) {
             nativeValueVars_.insert(name);
             if (seed->expr->kind == ExprKind::MapLit || seed->expr->kind == ExprKind::StructLit) nativeMapVars_.insert(name);
+        }
+    }
+
+    /* For a private, non-escaping script map with one top-level write to a
+       literal string key, retain immutable integer fields as compile-time
+       facts. This is deliberately narrow: aliases, dynamic keys, nested writes,
+       and closures all force the ordinary map lookup path. */
+    staticMapIntFields_.clear();
+    if (!program_.scriptMode || fn.name != "main") return;
+    auto literalKey = [](const Expr& e, std::string& key) {
+        if (e.kind != ExprKind::StringLit) return false;
+        key.clear();
+        for (const auto& part : e.strParts) {
+            if (part.expr) return false;
+            key += part.text;
+        }
+        return true;
+    };
+    auto literalInt = [](const Expr& e, long long& value) {
+        if (e.kind == ExprKind::IntLit) { value = e.intVal; return true; }
+        if (e.kind == ExprKind::Unary && e.op == "-" && e.a && e.a->kind == ExprKind::IntLit) {
+            value = -e.a->intVal; return true;
+        }
+        return false;
+    };
+    for (const auto& name : nativeMapVars_) {
+        std::map<std::string, long long> fieldValues;
+        std::map<std::string, int> writes;
+        std::set<std::string> initializedFields;
+        bool safe = true;
+        std::function<void(const Expr&, bool)> inspectExpr;
+        inspectExpr = [&](const Expr& e, bool permittedMapBase) {
+            if (e.kind == ExprKind::Ident && e.name == name) {
+                if (!permittedMapBase) safe = false;
+                return;
+            }
+            if (e.kind == ExprKind::Index && e.a && e.a->kind == ExprKind::Ident && e.a->name == name) {
+                std::string key;
+                if (!e.b || !literalKey(*e.b, key) || !initializedFields.count(key)) { safe = false; return; }
+                return;
+            }
+            if (e.a) inspectExpr(*e.a, false);
+            if (e.b) inspectExpr(*e.b, false);
+            for (const auto& arg : e.args) if (arg) inspectExpr(*arg, false);
+            for (const auto& part : e.strParts) if (part.expr) inspectExpr(*part.expr, false);
+            for (const auto& clause : e.comprehension) {
+                if (clause.iterable) inspectExpr(*clause.iterable, false);
+                for (const auto& filter : clause.filters) if (filter) inspectExpr(*filter, false);
+            }
+            if (e.function) safe = false;
+        };
+        std::function<void(const std::vector<StmtPtr>&, int)> inspectStmts;
+        inspectStmts = [&](const std::vector<StmtPtr>& stmts, int depth) {
+            for (const auto& st : stmts) {
+                if (st->target && st->target->kind == ExprKind::Index && st->target->a &&
+                    st->target->a->kind == ExprKind::Ident && st->target->a->name == name) {
+                    std::string key;
+                    long long value;
+                    if (depth != 0 || !st->target->b || !literalKey(*st->target->b, key) ||
+                        !st->expr || !literalInt(*st->expr, value) || ++writes[key] != 1) safe = false;
+                    else { fieldValues[key] = value; initializedFields.insert(key); }
+                    inspectExpr(*st->target->b, false);
+                } else if (st->target) {
+                    const bool mapSeed = st->target->kind == ExprKind::Ident && st->target->name == name &&
+                        st->expr && st->expr->kind == ExprKind::MapLit && depth == 0;
+                    if (!mapSeed) inspectExpr(*st->target, false);
+                    if (st->target->kind == ExprKind::Ident && st->target->name == name && !mapSeed) safe = false;
+                }
+                if (st->expr) inspectExpr(*st->expr, false);
+                if (st->expr2) inspectExpr(*st->expr2, false);
+                inspectStmts(st->body, depth + 1);
+                inspectStmts(st->elseBody, depth + 1);
+                inspectStmts(st->finallyBody, depth + 1);
+            }
+        };
+        inspectStmts(fn.body, 0);
+        if (!safe) continue;
+        for (const auto& [key, value] : fieldValues) {
+            if (writes[key] == 1) staticMapIntFields_[name][key] = value;
         }
     }
 }
@@ -2219,8 +2310,9 @@ std::string DynamicCodegen::emitFunction(const FuncDef& fn) {
     stringBuilderSlots_.clear();
     guardedIntFlags_.clear();
     nativeIntBindings_.clear();
-    discoverNativeIntLocals(fn);
+    nativeIntVars_.clear(); nativeIntSlots_.clear();
     discoverNativeValueLocals(fn);
+    discoverNativeIntLocals(fn);
     discoverGuardedIntLocals(fn);
     discoverStringBuilders(fn);
     knownEnvironmentNames_.insert(stringBuilderVars_.begin(), stringBuilderVars_.end());
