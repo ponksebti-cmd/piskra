@@ -11,13 +11,16 @@ public:
     explicit DynamicCodegen(Program& program) : program_(program) {}
     std::string emitProgram();
 private:
-    struct Loop { std::string cont; std::string end; };
+    struct Loop { std::string cont; std::string end; std::string mark; };
     Program& program_;
     std::map<const FuncDef*, int> functionIds_;
     std::set<const FuncDef*> integerSpecializations_;
     bool emitIntegerSpecialization_ = false;
     std::map<std::string, int> strings_;
     std::vector<const FuncDef*> functions_;
+    std::vector<std::shared_ptr<FuncDef>> armStorage_; /* try/catch/finally arms compiled as functions */
+    struct TryArms { int tryId = -1; int catchId = -1; int finallyId = -1; };
+    std::map<const Stmt*, TryArms> tryArms_;
     std::vector<Loop> loops_;
     std::set<std::string> nativeIntVars_;
     std::map<std::string, std::string> nativeIntSlots_;
@@ -47,6 +50,9 @@ private:
     int label_ = 0;
     int scope_ = 0;
     int stringCounter_ = 0;
+    std::string fnMark_;
+    bool armFlow_ = false;       /* resource-stack mark at the current function entry */
+    std::string fnReturnType_; /* type annotation on the current function ("" = none) */
 
     void collectFunctions();
     void prepareInlineIntFunctions();
@@ -60,6 +66,8 @@ private:
     void discoverGuardedIntLocals(const FuncDef& fn);
     void discoverFastForLoops(const FuncDef& fn);
     bool fastForEligible(const FuncDef& fn, const Stmt& loop);
+    bool stmtMayAllocate(const Stmt& s);
+    bool loopBodyMayAllocate(const std::vector<StmtPtr>& body);
     bool loopVarObservedElsewhere(const FuncDef& fn, const Stmt& loop, const std::string& name);
     bool loopBodyEnvSafe(const std::vector<StmtPtr>& body, const std::set<std::string>& boundBefore);
     bool spawnArgUsesName(const std::vector<StmtPtr>& body, const std::string& name);
@@ -77,6 +85,8 @@ private:
     std::string nativeBoolExpr(const Expr& expr);
     bool needsChildEnvironment(const std::vector<StmtPtr>& stmts) const;
     bool canReuseIterationEnvironment(const std::vector<StmtPtr>& stmts, const std::string& first, const std::string& second) const;
+    void emitTypeCheck(const std::string& value, const std::string& descriptor);
+    void releaseStringBuilders();
     std::string expr(const Expr& expr, const std::string& env);
     std::string comprehension(const Expr& expr, const std::string& env);
     void stmt(const Stmt& stmt, const std::string& env);
@@ -85,6 +95,7 @@ private:
     std::string label(const std::string& prefix);
     std::string dataString(const std::string& text);
     void emit(const std::string& line);
+    void emitFlowReturnless(const char* flowFn);
     void emitLabel(const std::string& name);
     std::string argVector(const std::vector<std::string>& args);
 };

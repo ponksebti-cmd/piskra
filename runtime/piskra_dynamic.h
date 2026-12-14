@@ -2,78 +2,180 @@
 #define PISKRA_DYNAMIC_H
 #include <stddef.h>
 
-/* Value tags and layouts are shared with the compiler so generated QBE IL
-   can inline fast paths (tag checks, unboxed list reads, map inline caches)
-   against the exact same offsets the runtime uses. */
-typedef enum { V_NIL, V_INT, V_FLOAT, V_BOOL, V_STRING, V_LIST, V_MAP, V_FUNCTION, V_REF, V_TASK } VTag;
+/* Value tags and layouts are shared with the compiler so generated QBE IL can
+   inline fast paths against the exact same offsets the runtime uses.
+
+   MEMORY MODEL
+   ------------
+   Every heap object (value, environment, binding cell) is reference counted.
+   Generated code never touches reference counts directly: exported runtime
+   functions returning PValue* return an OWNED reference already registered on
+   the calling thread's resource stack, and p_mark()/p_pop(mark) bracket
+   statement and function scopes. Arguments are borrowed. Values stored into
+   containers, environments or closures are retained by the callee.
+
+   Reference cycles (list/map cycles, closure<->environment cycles) are
+   reclaimed automatically by a deterministic mark/sweep cycle collector that
+   runs at statement boundaries when no native task is executing, and
+   unconditionally at shutdown. There are no weak references and no user-facing
+   manual memory management. */
+typedef enum {
+    V_NIL, V_INT, V_FLOAT, V_BOOL, V_STRING, V_LIST, V_MAP, V_FUNCTION,
+    V_REF, V_TASK
+} VTag;
+
 typedef struct PValue PValue;
-typedef struct Entry Entry;
 typedef struct PEnv PEnv;
+typedef struct PCell PCell;
+typedef struct Entry Entry;
 typedef struct PTask PTask;
+typedef struct PStringBuilder PStringBuilder;
 typedef PValue *(*PFunction)(PEnv *, long, PValue **);
 
-struct Entry { char *key; PValue *keyValue; PValue *value; PValue **alias; Entry *next; };
-struct PEnv { PEnv *parent; Entry *first; };
+/* A binding cell is one mutable variable slot. It is owned by an environment
+   entry, a closure reference value, or the resource stack. */
+struct PCell {
+    long rc;
+    long gcTrial;
+    int gcTracked;
+    int gcGone;
+    int gcMark;
+    PCell *gcPrev, *gcNext;
+    PValue *value; /* owned */
+};
+
+/* Map entry. `value` is at offset 8, which the compiler's inline cache reads
+   directly. Both the key and the value are owned references. */
+struct Entry {
+    PValue *keyValue;
+    PValue *value;
+    Entry *next;
+};
+
+struct PEnv {
+    PEnv *parent; /* owned */
+    void *first;  /* EnvEntry*, runtime-private */
+    long rc;
+    long gcTrial;
+    int gcTracked;
+    int gcGone;
+    int gcMark;
+    PEnv *gcPrev, *gcNext;
+};
+
 struct PValue {
     VTag tag;
+    long rc; /* < 0 => immortal singleton */
+    long gcTrial;
+    int gcTracked;
+    int gcGone;
+    int gcMark;
+    PValue *gcPrev, *gcNext;
     union {
         long long integer;
         double real;
         int boolean;
-        char *string;
-        struct { PValue **items; long long *intItems; size_t len; size_t cap; int integerOnly; int width; unsigned rc; } list;
-        struct { Entry *first; Entry *last; size_t len; PEnv *viewEnv; unsigned long long gen; } map;
-        struct { PFunction call; PEnv *env; const char *referenceFlags; long paramCount; int copyArgs; } function;
-        struct { PValue **slot; } reference;
+        struct { char *data; long len; long cap; } string; /* mutable, NUL-terminated */
+        struct {
+            PValue **items;
+            long long *intItems;
+            size_t len;
+            size_t cap;
+            int integerOnly;
+            int width;
+        } list;
+        struct {
+            Entry *first;
+            Entry *last;
+            size_t len;
+            PEnv *viewEnv;
+            unsigned long long gen;
+        } map;
+        struct {
+            PFunction call;
+            PEnv *env;
+            const char *referenceFlags;
+            long paramCount;
+            int copyArgs;
+        } function;
+        struct { PCell *cell; } reference;
         PTask *task;
     } as;
 };
 
-/* Monomorphic inline-cache slot for constant-key map reads. */
-typedef struct { PValue *map; Entry *entry; unsigned long long gen; } MapIC;
-
 /* Set to 1 immediately before the first native task is created and never
-   cleared. While it is 0 the process is single-threaded and every runtime
-   mutex can be skipped; only the main thread ever observes0, and the main
-   thread serializes its own sections, so lock elision is safe. */
+   cleared. While it is 0 the process is single-threaded: locking and atomic
+   reference counts are elided. */
 extern volatile int p_locks_active;
 
 void p_init(void);
 void p_shutdown(void);
+
+/* ---------- temporary resource stack ---------- */
+long p_mark(void);
+void p_pop(long mark);
+void p_push_value(PValue *value);
+void p_push_env(PEnv *env);
+PValue *p_retain(PValue *value);
+void p_release(PValue *value);
+PValue *p_own_borrowed(PValue *value); /* retain + register a borrowed value */
+/* Retain `result`, release everything created since `mark`, register result
+   and return it. Generated functions use this as their return path. */
+PValue *p_exit(PValue *result, long mark);
+
+/* ---------- values (all exported constructors register heap results) ---------- */
 PValue *p_nil(void);
 PValue *p_int(long long n);
 PValue *p_float(double n);
 PValue *p_bool(long b);
 PValue *p_string(const char *s);
-typedef struct PStringBuilder PStringBuilder;
-PStringBuilder *p_string_builder_new(PValue *initial);
-void p_string_builder_append_literal(PStringBuilder *builder, const char *text);
-PValue *p_string_builder_value(PStringBuilder *builder);
+PValue *p_string_len(const char *s, long len);
+PValue *p_literal_string(const char *text);
 PValue *p_list(void);
 PValue *p_map(void);
 PValue *p_function(PFunction fn, PEnv *env, const char *referenceFlags, long paramCount, long copyArgs);
-PEnv *p_env_new(PEnv *parent);
+PValue *p_copy_value(PValue *value); /* explicit deep copy (.copy()) */
+
+PStringBuilder *p_string_builder_new(PValue *initial);
+void p_string_builder_append_literal(PStringBuilder *builder, const char *text);
+PValue *p_string_builder_value(PStringBuilder *builder);
+
+/* ---------- binding cells ---------- */
+PCell *p_cell_new(void);
+PValue *p_cell_get(PCell *cell);
+void p_cell_set(PCell *cell, PValue *value);
+PValue *p_ref_cell(PCell *cell);
+PValue *p_ref_value(PValue *value);
+PValue *p_ref(PEnv *env, const char *name);
+
+/* ---------- environments ---------- */
+PEnv *p_env_new(PEnv *parent); /* registered on the resource stack */
 void p_env_reset_iteration(PEnv *env, const char *keepFirst, const char *keepSecond);
 void p_env_bind_iter(PEnv *env, PValue *sequence, long long index, const char *first, const char *second, long pair);
-PValue *p_ref(PEnv *env, const char *name);
-PValue *p_ref_value(PValue *value);
-PValue *p_ref_slot(PValue **slot);
-void p_extension_register(const char *name, PValue *function);
-PValue *p_extension_call(PValue *receiverRef, const char *name, long argc, PValue **argv);
-void p_env_define_param(PEnv *env, const char *name, PValue *value, long byReference);
 PValue *p_globals(PEnv *env);
 PValue *p_env_get(PEnv *env, const char *name);
 void p_env_set(PEnv *env, const char *name, PValue *value);
-void p_env_define(PEnv *env, const char *name, PValue *value);
-/* Static-key variants: `name` must outlive the env (e.g. a QBE data string). */
 void p_env_set_static(PEnv *env, const char *name, PValue *value);
+void p_env_define(PEnv *env, const char *name, PValue *value);
 void p_env_define_static(PEnv *env, const char *name, PValue *value);
+void p_env_define_param(PEnv *env, const char *name, PValue *value, long byReference);
 void p_env_define_param_static(PEnv *env, const char *name, PValue *value, long byReference);
+void p_env_add_assign_static(PEnv *env, const char *name, PValue *value);
+void p_extend_receiver(PEnv *env, const char *name, PValue *value);
 void p_install_builtins(PEnv *env);
+
+/* ---------- calls, arguments, tasks ---------- */
 PValue *p_call(PValue *fn, long argc, PValue **argv);
 PValue *p_spawn(PValue *fn, long argc, PValue **argv, long parallel);
 PValue *p_await(PValue *task);
-PValue *p_arg(PValue **argv, long index, long argc);
+PValue *p_arg_raw(PValue **argv, long index, long argc); /* borrowed; may be V_REF */
+PValue *p_deref(PValue *value);                          /* borrowed */
+PValue **p_args_copy(PValue **argv, long argc, long count); /* registered malloc'd array */
+PValue *p_call_top(PValue *fn, long argc, PValue **argv);  /* guarded entry point */
+void p_extension_register(const char *name, PValue *function);
+PValue *p_extension_call(PValue *receiverRef, const char *name, long argc, PValue **argv);
+
+/* ---------- operators ---------- */
 PValue *p_add(PValue *a, PValue *b);
 PValue *p_sub(PValue *a, PValue *b);
 PValue *p_mul(PValue *a, PValue *b);
@@ -95,6 +197,11 @@ long long p_as_int(PValue *v);
 long p_is_int(PValue *v);
 PValue *p_to_string(PValue *v);
 PValue *p_concat(PValue *a, PValue *b);
+void p_string_append_inplace(PValue *s, PValue *text); /* append in place (shared alias semantics) */
+long long p_string_length(PValue *v); /* borrowed; 0 unless v is a string */
+PValue *p_int_unchecked(long long n); /* same as p_int; no range check needed */
+
+/* ---------- containers, strings, misc ---------- */
 PValue *p_index(PValue *container, PValue *key);
 PValue *p_index_string(PValue *container, const char *key);
 PValue *p_map_get_string_unlocked(PValue *map, const char *key);
@@ -106,9 +213,8 @@ void p_field_set(PValue *container, const char *key, PValue *value);
 void p_list_add(PValue *list, PValue *value);
 PValue *p_method(PValue *receiver, const char *name, long argc, PValue **argv);
 long long p_count(PValue *value);
-PValue *p_type_of(PValue *value); /* shared static singletons — no allocation */
-PValue *p_type_of_int(long long value); /* type(native int) without boxing */
-PValue *p_literal_string(const char *text); /* memoized string literals */
+PValue *p_type_of(PValue *value);
+PValue *p_type_of_int(long long value);
 long long p_iter_count(PValue *value);
 PValue *p_iter_key(PValue *value, long long index);
 PValue *p_iter_value(PValue *value, long long index);
@@ -116,14 +222,40 @@ PValue *p_iter_unpack(PValue *value, long long index, long long targetIndex);
 PValue *p_print_values(long argc, PValue **argv);
 PValue *p_nil_value(void);
 
-/* Constant-divisor division errors, matching p_div/p_mod messages. */
 void p_div_zero(void);
 void p_mod_zero(void);
 
-/* Inline-cache helpers: return the value for a constant string key,
-   recording the map/entry/generation in *ic for the compiler's inline
-   fast path. Fallbacks preserve p_index_string / p_field semantics. */
+/* ---------- annotations ---------- */
+void p_check_type(PValue *value, const char *descriptor);
+
+/* ---------- structured errors ---------- */
+enum { P_TRY_NORMAL = 0, P_TRY_RETURN = 1, P_TRY_BREAK = 2, P_TRY_CONTINUE = 3, P_TRY_EXCEPTION = 4 };
+enum { P_ERR_MATH = 0, P_ERR_TYPE = 1, P_ERR_INDEX = 2, P_ERR_MEMORY = 3, P_ERR_IO = 4, P_ERR_USER = 5 };
+
+void p_flow_return(PValue *value);
+void p_flow_break(void);
+void p_flow_continue(void);
+void p_flow_take(long *status, PValue **value);
+
+void p_raise(long type, const char *message);
+void p_raise_value(PValue *error);
+void p_rethrow(PValue *error);
+PValue *p_make_error(PValue *message, PValue *type);
+/* tryFn/catchFn(optional)/finallyFn(optional) are function values. Results:
+   outStatus receives P_TRY_*, outValue/outError receive registered owned
+   values (outError only meaningful for P_TRY_EXCEPTION). */
+void p_try_exec(PValue *tryFn, PValue *catchFn, PValue *finallyFn,
+                long *outStatus, PValue **outValue, PValue **outError);
+PValue *p_warn_fn(long argc, PValue **argv);
+PValue *p_error_fn(long argc, PValue **argv);
+PValue *p_throw_fn(long argc, PValue **argv);
+PValue *p_error_types(void);
+PValue *p_memory_stats(void);
+
+/* ---------- inline cache helpers for constant-key reads ---------- */
+typedef struct { PValue *map; Entry *entry; unsigned long long gen; } MapIC;
 PValue *p_ic_index(PValue *obj, const char *key, MapIC *ic);
 PValue *p_ic_field(PValue *obj, const char *key, MapIC *ic);
+PValue *p_own_cached(PValue *value); /* register a borrowed cached value */
 
 #endif

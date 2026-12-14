@@ -62,6 +62,8 @@ private:
     StmtPtr parseReturnStmt(Pos pos);
     StmtPtr parseBreakStmt(Pos pos);
     StmtPtr parseContinueStmt(Pos pos);
+    StmtPtr parseTryStmt(Pos pos);
+    bool tryTypeAnnEndsExpr() const;
     StmtPtr parseAssign(ExprPtr target, const std::string& op, Pos start);
 
     // ---------- expressions ----------

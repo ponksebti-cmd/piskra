@@ -1,0 +1,82 @@
+try {
+    print("before")
+    x = 1 / 0
+    print("after")
+} catch e {
+    print("caught", e.type, e.message)
+}
+try {
+    throw("boom", "User")
+} catch err {
+    print(err.type, err.message)
+}
+function f() {
+    try {
+        return 7
+    } finally {
+        print("cleanup")
+    }
+    return 9
+}
+print("f", f())
+function g() {
+    try {
+        return 1
+    } finally {
+        return 2
+    }
+}
+print("g", g())
+try {
+    error("bad thing")
+} catch e {
+    print("got", e.type, e.message)
+}
+i = 0
+out = []
+while i < 4 {
+    i += 1
+    try {
+        if i == 2 { continue }
+        if i == 4 { break }
+        push(out, i)
+    } finally {
+        push(out, 0 - i)
+    }
+}
+print(len(out), join(out, ","))
+try {
+    try {
+        throw("inner")
+    } finally {
+        print("inner finally")
+    }
+} catch e {
+    print("outer", e.message)
+}
+try {
+    throw("plain")
+} catch e {
+    print(e.type, e.message)
+}
+print(ErrorType.Math, ErrorType.Type, ErrorType.User)
+n = 0
+try {
+    n = n + 1
+} catch {
+    n = 99
+} finally {
+    n = n + 10
+}
+print(n)
+function h(x) {
+    try {
+        if x > 0 {
+            return "pos"
+        }
+        throw("neg")
+    } catch e {
+        return "caught:" + e.message
+    }
+}
+print(h(1), h(-1))

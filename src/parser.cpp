@@ -142,17 +142,24 @@ Param Parser::parseParam() {
 }
 
 std::string Parser::parseTypeAnn() {
-    // IDENT  |  Array< TYPE >
-    if (peek().kind == TokKind::Ident && peek().text == "Array" && peekN(1).text == "<") {
-        next();
-        expect("<");
-        std::string inner = parseTypeAnn();
-        expect(">");
-        return "Array<" + inner + ">";
-    }
+    // IDENT  |  IDENT< TYPE, ... >  |  any of those followed by '?' (optional)
     if (peek().kind != TokKind::Ident || isKeyword(peek().text))
         failAt("expected a type name");
-    return next().text;
+    std::string name = next().text;
+    if (at("<")) {
+        next();
+        std::string inner;
+        int depth = 1;
+        while (depth > 0) {
+            if (peek().kind == TokKind::Eof) failAt("unterminated generic type annotation");
+            if (at("<")) depth++;
+            else if (at(">")) { depth--; if (depth == 0) { next(); break; } }
+            if (depth > 0) inner += next().text;
+        }
+        name = name + "<" + inner + ">";
+    }
+    if (at("?")) { next(); name += "?"; }
+    return name;
 }
 
 // ---------- blocks & statements ----------
@@ -179,6 +186,7 @@ StmtPtr Parser::parseStmt() {
         if (kw == "let" || kw == "var") failAt(t, "declaration keywords 'let' and 'var' are not used; assign directly with 'name = value'");
         if (kw == "end" || kw == "then" || kw == "do" || kw == "elseif")
             failAt(t, "Lua-style block syntax is not supported; use brace-delimited blocks");
+        if (kw == "try") { next(); return parseTryStmt(t.pos); }
         if (kw == "if") { next(); return parseIfStmt(t.pos); }
         if (kw == "while") { next(); return parseWhileStmt(t.pos); }
         if (kw == "for") { next(); return parseForStmt(t.pos); }
@@ -197,6 +205,23 @@ StmtPtr Parser::parseStmt() {
         }
     }
     if (at("[")) return parseDestructureStmt(t.pos);
+    // optional binding annotation before assignment: `name: Type = value`
+    if (t.kind == TokKind::Ident && peekN(1).text == ":" && peekN(2).kind == TokKind::Ident) {
+        size_t save = pos_;
+        std::string name = next().text;
+        next(); // ':'
+        std::string ann;
+        try { ann = parseTypeAnn(); } catch (CompileError&) { ann.clear(); pos_ = save; }
+        if (!ann.empty() && at("=")) {
+            next();
+            auto target = makeExpr(ExprKind::Ident, t.pos);
+            target->name = name;
+            auto stmt = parseAssign(std::move(target), "=", t.pos);
+            stmt->typeAnn = ann;
+            return stmt;
+        }
+        pos_ = save;
+    }
     // expression statement (with optional assignment)
     Pos start = t.pos;
     ExprPtr expr = parseExpr();
@@ -300,6 +325,31 @@ StmtPtr Parser::parseBreakStmt(Pos pos) {
 
 StmtPtr Parser::parseContinueStmt(Pos pos) {
     return std::make_unique<Stmt>(StmtKind::Continue, pos);
+}
+
+/* try { ... } catch name { ... } finally { ... }
+   catch and finally are optional; at least one handler must be present. */
+StmtPtr Parser::parseTryStmt(Pos pos) {
+    auto stmt = std::make_unique<Stmt>(StmtKind::Try, pos);
+    stmt->body = parseBlock();
+    bool sawHandler = false;
+    if (at("catch")) {
+        next();
+        if (peek().kind == TokKind::Ident && !isKeyword(peek().text) && peek().text != "catch" && peek().text != "finally" && peekN(1).text == "{") {
+            stmt->catchName = next().text;
+        }
+        stmt->hasCatch = true;
+        stmt->elseBody = parseBlock();
+        sawHandler = true;
+    }
+    if (at("finally")) {
+        next();
+        stmt->hasFinally = true;
+        stmt->finallyBody = parseBlock();
+        sawHandler = true;
+    }
+    if (!sawHandler) failAt("try requires a catch or finally block");
+    return stmt;
 }
 
 

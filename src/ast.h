@@ -63,7 +63,7 @@ struct Expr {
 enum class StmtKind {
     Assign, CompoundAssign, Destructure,
     If, While, For, Return, Break, Continue,
-    Block, ExprStmt
+    Block, ExprStmt, Try
 };
 
 struct Stmt {
@@ -74,13 +74,18 @@ struct Stmt {
     std::string name2;     // optional second for-in variable (map key/value)
     std::vector<std::string> names; // destructuring declaration names
     std::string op;        // CompoundAssign operator
+    std::string typeAnn;   // optional annotation on a binding/return/field
+    std::string catchName; // try/catch optional error binding name
+    bool hasCatch = false;
+    bool hasFinally = false;
 
     ExprPtr expr;          // initializer / value / condition / return value / numeric-for start
     ExprPtr expr2;         // For: iterable or numeric-for limit
     ExprPtr target;        // Assign / CompoundAssign: target expression (Ident/Field/Index)
     bool numericFor = false;
     std::vector<StmtPtr> body;    // Block or control-flow body
-    std::vector<StmtPtr> elseBody;    // If-else
+    std::vector<StmtPtr> elseBody;    // If-else / catch body
+    std::vector<StmtPtr> finallyBody; // try/finally cleanup body
     explicit Stmt(StmtKind k, Pos p) : kind(k), pos(std::move(p)) {}
 };
 
@@ -110,6 +115,10 @@ struct FuncDef {
     bool extension = false;
     bool variadic = false;
     std::string returnTypeAnn; // optional legacy annotation, ignored
+    // Try-statement arm bodies compile as separate functions: return/break/
+    // continue inside them propagate to the enclosing statement through the
+    // runtime flow slot (so `finally` still runs) instead of returning here.
+    bool tryArm = false;
     std::vector<StmtPtr> body;
     Pos pos;
 };

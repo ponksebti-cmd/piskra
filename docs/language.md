@@ -13,6 +13,21 @@ value = "five"
 
 There are no `let` or `var` declaration keywords. Top-level statements execute in order and are wrapped in a generated entry point. You may instead define `def main() { ... }` or `function main() { ... }`; do not combine an explicit `main` with top-level executable statements.
 
+Optional type annotations are checked at runtime when the annotated binding is assigned. Variables, parameters, and function return types may carry them:
+
+```pis
+count: Int = 0
+names: List<String> = ["a", "b"]
+table: Map<String, Int> = {"one": 1}
+maybe: String? = nil          -- `Type?` accepts nil
+
+function add(a: Int, b: Int) -> Int {
+    return a + b
+}
+```
+
+Annotations never change the language's dynamic typing or arithmetic: they only validate values as they flow through annotated positions, raising a `Type` error when a value does not match. Generic argument lists (`List<Int>`, `Map<String, Int>`) and the optional `Type?` form are accepted; unrecognised annotation names are compared against runtime type names.
+
 ## Control flow
 
 All statement blocks use braces. Lua-style `then`/`do`/`end` blocks are not supported:
@@ -42,6 +57,24 @@ while condition {
 
 `break` and `continue` control loops. Logical operators include `and`, `or`, `not` and `&&`, `||`, `!` spellings.
 
+### Errors and exceptions
+
+Runtime failures (division by zero, out-of-range indexes, type errors, bad calls, `throw(...)`, `error(...)`) raise an error value: a map with `type` and `message` fields. `ErrorType` names the built-in categories (`Math`, `Type`, `Index`, `Memory`, `IO`, `User`). `warn(...)` writes a warning line to stderr and does not raise.
+
+`try { ... } catch name { ... } finally { ... }` catches errors; both `catch` and `finally` are optional, and the catch binding may be omitted (`catch { ... }`). `throw(message, type)` raises with an explicit type (default `User`), and rethrowing the caught value with `throw(e)` or `error(...)` inside a catch works as expected.
+
+```pis
+try {
+    risky()
+} catch e {
+    print("failed:", e.type, e.message)
+} finally {
+    print("always runs")
+}
+```
+
+`finally` runs on every exit from the `try`/`catch` block: normal completion, an escaping error, or a `return`, `break`, or `continue` that leaves the block. An explicit `return`/`break`/`continue` inside `finally` overrides the pending one. Errors that no `try` catches end the program with a `piskra: Type: message` line on stderr and a non-zero exit status. Compiling a function that contains `try` disables unboxed-slot and fast-loop optimizations in that function so bindings remain visible to the handler arms.
+
 ## Functions and concurrency
 
 ```pis
@@ -53,9 +86,9 @@ double = x => x * 2
 add = (x, y) => x + y
 ```
 
-Functions are first-class, closures capture mutable lexical environments, and variadic functions accept `...`. Normal function arguments are copied (including nested lists and maps). Extension methods declared with a leading dot, such as `function .addSymbol(self, symbol) { ... }`, receive their receiver by reference. Functions may be declared with `function` or the compatible `def name(...) { ... }` form. Type annotations, where present in existing brace-form programs, do not create a static mode or change runtime typing. Function expressions with statement bodies also require braces.
+Functions are first-class, closures capture mutable lexical environments, and variadic functions accept `...`. Lists, maps, and strings are shared objects: function arguments and assignments share the same value, so a callee that pushes to a list mutates the caller's list. Use `copy(value)` (or `value.copy()`) for a deep copy. Extension methods declared with a leading dot, such as `function .addSymbol(self, symbol) { ... }`, receive their receiver by reference. Functions may be declared with `function` or the compatible `def name(...) { ... }` form. Type annotations do not create a static mode; they are checked at runtime as described above. Function expressions with statement bodies also require braces.
 
-`spawn` and `parallel` start native worker threads and return task handles; `await` waits and returns a result. Task arguments are copied, output and shared runtime operations are synchronized, and unawaited tasks are joined during shutdown.
+`spawn` and `parallel` start native worker threads and return task handles; `await` waits and returns a result. Task arguments are shared values; output and shared runtime operations are synchronized, and unawaited tasks are joined during shutdown.
 
 ```pis
 function work(n) {
@@ -85,6 +118,6 @@ Arithmetic and comparison operators include `+ - * / %`, `== != < <= > >=`, bitw
 
 `.pis → lexer/parser → dynamic AST → QBE IL → native assembly + tagged-value runtime`
 
-Programs are compiled to native x86-64 or ARM64 code via QBE; there is no bytecode interpreter and no static-language compiler path. Proven integer-only locals and numeric loops can use native integer slots. For eligible side-effect-free integer worker functions, the compiler emits a guarded native specialization and dispatches to it only when the arguments are integers; all other calls use the ordinary dynamic implementation. This keeps the syntax and dynamic behavior unchanged while specializing predictable work. Dynamic allocations are retained until process exit to avoid reference cycles; long-running programs may retain unreachable values until shutdown.
+Programs are compiled to native x86-64 or ARM64 code via QBE; there is no bytecode interpreter and no static-language compiler path. Proven integer-only locals and numeric loops can use native integer slots. For eligible side-effect-free integer worker functions, the compiler emits a guarded native specialization and dispatches to it only when the arguments are integers; all other calls use the ordinary dynamic implementation. This keeps the syntax and dynamic behavior unchanged while specializing predictable work. Dynamic values are reference-counted. Values a program creates are reclaimed as scopes and function calls unwind, and a cyclic garbage collector periodically frees unreachable cycles (for example a list that contains itself). The collector does not run while native tasks are active or shared runtime locks are held. Memory statistics are available through `memoryStats()` and extension code may call `p_memory_stats`.
 
 `piskra check file.pis` performs a syntax check. Runtime name resolution and type behavior are dynamic.
