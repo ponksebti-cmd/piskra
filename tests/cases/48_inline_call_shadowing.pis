@@ -1,0 +1,9 @@
+function step(value) {
+    return value + 1
+}
+
+function invoke(step, value) {
+    return step(value)
+}
+
+print(invoke(function(value) { return value + 10 }, 5))

@@ -1,0 +1,8 @@
+def foo(a) -> Int {
+    return 1
+}
+
+def main() {
+    print(foo(1))
+    return 0
+}

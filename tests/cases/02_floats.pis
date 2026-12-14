@@ -1,0 +1,12 @@
+def main() {
+    x = 1.5 + 2.25
+    print(x)
+    y = 1.5 * 2
+    print(y)
+    z = 3 / 2
+    print(z)
+    w = 1
+    v = w + 0.5
+    print(v)
+    return 0
+}

@@ -1,0 +1,4 @@
+pairs = {"first": 3, "second": 4}
+for key, _ in pairs {
+    print(key)
+}

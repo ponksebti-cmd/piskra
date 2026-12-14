@@ -1,0 +1,7 @@
+def main() {
+    print(int(true))
+    print(int(false))
+    print(int("42"))
+    print(float("3.5"))
+    return 0
+}

@@ -1,0 +1,6 @@
+function add_one(value) {
+    return value + 1
+}
+
+operation = add_one
+print(operation(41))

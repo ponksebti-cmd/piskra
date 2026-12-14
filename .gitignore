@@ -1,0 +1,11 @@
+# Build artifacts
+piskra
+piskra_out
+piskra_out.*
+*.ssa
+*.s
+.qbe-build/
+
+# Editors
+.DS_Store
+*.swp

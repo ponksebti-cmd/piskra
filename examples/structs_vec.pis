@@ -1,0 +1,25 @@
+# Structs — a tiny vector-ish demo using struct fields.
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+def add(p: Point, q: Point) -> Point {
+    return Point { x: p.x + q.x, y: p.y + q.y }
+}
+
+def main() {
+    p = Point { x: 3, y: 4 }
+    q = Point { x: 1, y: 2 }
+    r = add(p, q)
+    print(r.x)
+    print(r.y)
+
+    s = Point { x: 0, y: 0 }
+    s.x = 5
+    s.y = 6
+    print(s.x)
+    print(s.y)
+
+    return 0
+}

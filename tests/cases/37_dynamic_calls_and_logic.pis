@@ -1,0 +1,7 @@
+function show(value) {
+    print(value)
+}
+
+false and show("should not print")
+true or show("should not print")
+show()

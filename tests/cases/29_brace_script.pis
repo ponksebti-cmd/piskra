@@ -1,0 +1,17 @@
+def greet(name) {
+    print("hello, " + name)
+}
+
+greet("world")
+
+function show_message() {
+    print(message)
+}
+message = "global script value"
+show_message()
+
+count = 1
+while count <= 3 {
+    print(count)
+    count += 1
+}

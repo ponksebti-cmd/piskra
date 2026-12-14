@@ -1,0 +1,31 @@
+def custom(a, b) {
+    return 99
+}
+def mylen(x) {
+    return -1
+}
+def count(len) {
+    return len
+}
+
+def main() {
+    # every way of binding a builtin name must keep calls going through the
+    # rebound value, not the intrinsic
+    push = custom
+    print(push([1], 2))
+
+    len = mylen
+    print(len([1, 2]))
+
+    xs = [1, 2, 3]
+
+    # parameter and loop-variable shadowing
+    print(count(42))
+    for pop in [7] {
+        print(pop)
+    }
+
+    # unshadowed builtins still work
+    push = "shadowed"
+    print(push)
+}

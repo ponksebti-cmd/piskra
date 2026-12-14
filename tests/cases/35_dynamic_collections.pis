@@ -1,0 +1,46 @@
+function grade(value) {
+    return value + 1
+}
+
+items = [10, "Ali", grade]
+items.add("new")
+items.insert(1, true)
+items.remove("Ali")
+items.removeAt(2)
+print(items[1])
+print(items.count)
+print(items[2](41))
+
+user = {
+    name = "Ali",
+    age = 20,
+    greet = function() {
+        print("Hello!")
+    }
+}
+
+user["city"] = "Algiers"
+user.remove("age")
+user.greet()
+print user["name"]
+print user.count
+
+for key, value in user {
+    print key, value
+}
+
+x = 5
+x = "hi"
+print(x)
+lookup = {}
+lookup[1] = "one"
+lookup[true] = items
+print(lookup[1])
+print(lookup[true].count)
+
+say = print
+print = nil
+print = function(value) {
+    say("replaced: " + value)
+}
+print("works")

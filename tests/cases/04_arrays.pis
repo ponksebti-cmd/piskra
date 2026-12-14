@@ -1,0 +1,14 @@
+def main() {
+    nums = [1, 2, 3, 4]
+    print(nums[0])
+    print(nums[2])
+    x = 99
+    nums[2] = x
+    print(nums[2])
+    push(nums, 5)
+    print(len(nums))
+    for v in nums {
+        print(v)
+    }
+    return 0
+}

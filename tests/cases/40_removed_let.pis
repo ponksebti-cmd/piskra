@@ -1,0 +1,4 @@
+def main() {
+    let value = 1
+    return 0
+}
