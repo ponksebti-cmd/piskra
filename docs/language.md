@@ -26,7 +26,7 @@ function add(a: Int, b: Int) -> Int {
 }
 ```
 
-Annotations never change the language's dynamic typing or arithmetic: they only validate values as they flow through annotated positions, raising a `Type` error when a value does not match. Generic argument lists (`List<Int>`, `Map<String, Int>`) and the optional `Type?` form are accepted; unrecognised annotation names are compared against runtime type names.
+Annotations never change the language's dynamic typing or arithmetic: they validate values as they flow through annotated positions, raising a `Type` error when a value does not match. The compiler also uses proven `Int` annotations as optimization facts: integer parameters and locals can use unboxed machine-word slots and native arithmetic after their runtime boundary check. If control flow, reassignment, capture, or an operation makes the type uncertain, code generation falls back to ordinary dynamic values. Generic argument lists (`List<Int>`, `Map<String, Int>`) and the optional `Type?` form are accepted; unrecognised annotation names are compared against runtime type names.
 
 ## Control flow
 

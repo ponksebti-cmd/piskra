@@ -551,12 +551,15 @@ void DynamicCodegen::discoverNativeIntLocals(const FuncDef& fn) {
     };
     for (const auto& stmt : fn.body)
         if (stmt->kind == StmtKind::Assign && stmt->target && stmt->target->kind == ExprKind::Ident &&
-            stmt->expr && integerSeed(*stmt->expr)) nativeIntVars_.insert(stmt->target->name);
+            stmt->expr && (integerSeed(*stmt->expr) || stmt->typeAnn == "Int" || stmt->typeAnn == "int"))
+            nativeIntVars_.insert(stmt->target->name);
 
     static const std::set<std::string> builtins = {"print", "puts", "range", "len", "str", "int", "float", "push", "pop", "type", "globals"};
-    for (const auto& param : fn.params) nativeIntVars_.erase(param.name);
-    if (emitIntegerSpecialization_)
-        for (const auto& param : fn.params) nativeIntVars_.insert(param.name);
+    for (const auto& param : fn.params) {
+        nativeIntVars_.erase(param.name);
+        if (param.typeAnn == "Int" || param.typeAnn == "int" || emitIntegerSpecialization_)
+            nativeIntVars_.insert(param.name);
+    }
     for (const auto& builtin : builtins) nativeIntVars_.erase(builtin);
     for (const auto& function : program_.funcs) nativeIntVars_.erase(function.name);
     if (emitIntegerSpecialization_) {
@@ -659,8 +662,9 @@ void DynamicCodegen::discoverNativeIntLocals(const FuncDef& fn) {
     if (nativeIntVars_.empty()) return;
 
     std::set<std::string> initialized;
-    if (emitIntegerSpecialization_)
-        for (const auto& param : fn.params) if (nativeIntVars_.count(param.name)) initialized.insert(param.name);
+    for (const auto& param : fn.params)
+        if (nativeIntVars_.count(param.name) && (emitIntegerSpecialization_ || param.typeAnn == "Int" || param.typeAnn == "int"))
+            initialized.insert(param.name);
     std::function<bool(const Expr&, const std::set<std::string>&)> readsUninitialized;
     std::function<bool(const std::vector<StmtPtr>&, std::set<std::string>&)> validateOrder;
     readsUninitialized = [&](const Expr& e, const std::set<std::string>& ready) {
@@ -2257,13 +2261,12 @@ std::string DynamicCodegen::emitFunction(const FuncDef& fn) {
     std::map<std::string, std::string> paramValues;
     for(size_t i=0;i<fn.params.size();++i){std::string value=temp();emit(value+" =l call $p_arg_raw(l %argv, l "+std::to_string(i)+", l %argc)");paramValues[fn.params[i].name]=value;emit("call $p_env_define_param_static(l "+env+", l "+dataString(fn.params[i].name)+", l "+value+", l "+(fn.params[i].byReference?"1":"0")+")");if(!fn.params[i].typeAnn.empty())emit("call $p_check_type(l "+value+", l "+dataString(fn.params[i].typeAnn)+")");}
     for (const auto& name : nativeIntVars_) { std::string slot=temp();emit(slot+" =l alloc8 8");nativeIntSlots_[name]=slot; }
-    if (emitIntegerSpecialization_) {
-        for (const auto& param : fn.params) {
-            auto slot = nativeIntSlots_.find(param.name);
-            if (slot == nativeIntSlots_.end()) continue;
-            std::string raw = temp(); emit(raw + " =l call $p_as_int(l " + paramValues.at(param.name) + ")");
-            emit("storel " + raw + ", " + slot->second);
-        }
+    for (const auto& param : fn.params) {
+        if (!emitIntegerSpecialization_ && param.typeAnn != "Int" && param.typeAnn != "int") continue;
+        auto slot = nativeIntSlots_.find(param.name);
+        if (slot == nativeIntSlots_.end()) continue;
+        std::string raw = temp(); emit(raw + " =l call $p_as_int(l " + paramValues.at(param.name) + ")");
+        emit("storel " + raw + ", " + slot->second);
     }
     for (const auto& name : guardedIntVars_) {
         std::string slot=temp(), flag=temp(), zero=temp();
