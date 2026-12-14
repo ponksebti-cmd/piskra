@@ -894,11 +894,12 @@ void DynamicCodegen::discoverStringBuilders(const FuncDef& fn) {
         if (expr.kind == ExprKind::Ident && expr.name == name && (owner != &fn || inClosure || mayAlias)) safe = false;
         if (expr.kind == ExprKind::Call) {
             static const std::set<std::string> byValueBuiltins = {"print", "puts", "range", "len", "str", "int", "float", "type"};
+            const bool safeByValueCall = byValueBuiltins.count(expr.name) && stableBuiltins_.count(expr.name);
             if (expr.name == name) safe = false;
             if (expr.a && expr.a->kind == ExprKind::Field && expr.a->a && expr.a->a->kind == ExprKind::Ident && expr.a->a->name == name)
                 safe = false;
             if (expr.a) scanExpr(*expr.a, owner, inClosure, mayAlias);
-            for (const auto& arg : expr.args) if (arg) scanExpr(*arg, owner, inClosure, mayAlias || !byValueBuiltins.count(expr.name));
+            for (const auto& arg : expr.args) if (arg) scanExpr(*arg, owner, inClosure, mayAlias || !safeByValueCall);
         } else {
             if (expr.a) scanExpr(*expr.a, owner, inClosure, mayAlias);
             for (const auto& arg : expr.args) if (arg) scanExpr(*arg, owner, inClosure, mayAlias);
@@ -926,15 +927,17 @@ void DynamicCodegen::discoverStringBuilders(const FuncDef& fn) {
             if ((stmt->expr && containsDynamicGlobals(*stmt->expr)) ||
                 (stmt->expr2 && containsDynamicGlobals(*stmt->expr2)) ||
                 (stmt->target && containsDynamicGlobals(*stmt->target))) safe = false;
-            /* Reading the built string anywhere other than as the LHS of its
-               own append sequence may alias it (copy = s, print(s), ...).
-               Aliases observe the value stored in the environment, so those
-               programs keep the ordinary fresh-concatenation path. */
+            /* Storing the built string in another binding may create an
+               observable alias. Stable value-consuming builtins are safe:
+               the builder materializes a snapshot for each argument. */
             const bool selfAppend = stmt.get() != seed &&
                 (stmt->kind == StmtKind::Assign || stmt->kind == StmtKind::CompoundAssign) &&
                 stmt->target && stmt->target->kind == ExprKind::Ident && stmt->target->name == name &&
                 appendAssignment(*stmt);
-            if (stmt->expr) scanExpr(*stmt->expr, owner, inClosure, !selfAppend);
+            bool exprMayAlias = !selfAppend;
+            if (stmt->kind == StmtKind::ExprStmt && stmt->expr && stmt->expr->kind == ExprKind::Call &&
+                stableBuiltins_.count(stmt->expr->name)) exprMayAlias = false;
+            if (stmt->expr) scanExpr(*stmt->expr, owner, inClosure, exprMayAlias);
             if (stmt->expr2) scanExpr(*stmt->expr2, owner, inClosure, true);
             if (stmt->target && !(stmt.get() == seed && stmt->target->kind == ExprKind::Ident))
                 scanExpr(*stmt->target, owner, inClosure, !selfAppend);

@@ -17,16 +17,18 @@ Seven-run medians from `python3 benchmarks/performance/run.py --runs 7`; outputs
 
 | Workload | Piskra | C `-O2` | Piskra / C | Output |
 |---|---:|---:|---:|---:|
-| scalar | 17.591 ms | 17.256 ms | 1.02x | 992237507 |
-| calls | 3.682 ms | 1.806 ms | 2.04x | 14399202 |
-| list | 3.263 ms | 1.642 ms | 1.99x | 2878839 |
-| map | 3.828 ms | 1.313 ms | 2.92x | 3500000 |
-| string | 5.029 ms | 1.367 ms | 3.68x | 6000 |
+| scalar | 17.772 ms | 17.548 ms | 1.01x | 992237507 |
+| calls | 2.847 ms | 1.455 ms | 1.96x | 14399202 |
+| list | 2.173 ms | 1.196 ms | 1.82x | 2878839 |
+| map | 3.654 ms | 1.135 ms | 3.22x | 3500000 |
+| string | 1.449 ms | 1.062 ms | 1.36x | 6000 |
 
-Concurrency outputs matched (`95832042`): Piskra parallel **25.568 ms** vs C pthreads **26.326 ms** (Piskra 3% faster); Piskra serial **28.152 ms** vs C serial **28.335 ms** (Piskra 1% faster).
+Concurrency outputs matched (`95832042`): Piskra parallel **19.933 ms** vs C pthreads **25.921 ms** (Piskra 23% faster); Piskra serial **25.875 ms** vs C serial **26.675 ms** (Piskra 3% faster).
 
-An isolated nine-run comparison of the map workload, compiling the same source with the previous code generator versus the proven-static-map-field optimization, measured **3.798 ms → 3.474 ms** (about 8.5% faster), with identical output. This small win applies only to statically proven maps with a single top-level write of an integer literal to a literal string key and no escaping aliases.
+Isolated nine-run comparisons with identical outputs:
+- Map workload, previous code generator vs proven static map-field optimization: **3.798 ms → 3.474 ms** (about 8.5% faster).
+- String workload, repeated fresh concatenation vs builder fast path: **3.876 ms → 1.478 ms** (about 2.6x faster). The builder keeps a geometrically grown buffer, appends literal fragments, and materializes a string snapshot only when observed. The fast path is enabled only when conservative alias analysis proves the binding safe; escaping aliases retain the ordinary concatenation path.
 
 ## Takeaway
 
-The memory stress and sanitizer checks found no failure, and the collector reports reclaimed cyclic values. The new conservative map optimization provides a modest, isolated improvement; function calls and string operations still have notable overhead, and the broader workloads remain microbenchmarks rather than an application-level performance guarantee. A direct-call prototype was measured and discarded because its specialized call workload was slower (348.7 ms without it, 368.4 ms with it).
+The memory stress and sanitizer checks found no failure, and the collector reports reclaimed cyclic values. The builder optimization brings the string benchmark close to C. Function calls and maps remain slower and are the next measurable targets. These are microbenchmarks, not an application-level performance guarantee. A direct-call prototype was measured and discarded because its specialized call workload was slower (348.7 ms without it, 368.4 ms with it).
