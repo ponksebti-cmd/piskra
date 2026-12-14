@@ -1043,6 +1043,12 @@ void DynamicCodegen::discoverGuardedIntLocals(const FuncDef& fn) {
    enclosing mark to release it. Purely arithmetic/branching statements over
    existing variables do not, so their loops can skip the per-iteration mark. */
 bool DynamicCodegen::stmtMayAllocate(const Stmt& s) {
+    /* When an assignment is lowered wholly into an unboxed integer slot,
+       even an inlined user-function call in its RHS creates no runtime value
+       or resource-stack entry. Do not emit a mark/pop around that loop body. */
+    if ((s.kind == StmtKind::Assign || s.kind == StmtKind::CompoundAssign) && s.target &&
+        s.target->kind == ExprKind::Ident && nativeIntVars_.count(s.target->name) && s.expr &&
+        isNativeIntExpr(*s.expr)) return false;
     bool alloc = false;
     std::function<void(const Expr&)> scanExpr = [&](const Expr& e) {
         if (alloc) return;
