@@ -132,7 +132,7 @@ static PValue *gcValues;
 static PEnv *gcEnvs;
 static PCell *gcCells;
 static long gcAllocSinceCollect;
-static long gcThreshold = 400000;
+static long gcTracked; /* live GC-tracked objects; sweep pacing heuristic only */
 static int gcCollecting;
 static long gcCollections;
 static long gcCollectedValues, gcCollectedEnvs, gcCollectedCells;
@@ -327,6 +327,7 @@ static void gc_link_value(PValue *v) {
     v->gcNext = gcValues;
     if (gcValues) gcValues->gcPrev = v;
     gcValues = v;
+    gcTracked++;
     gcAllocSinceCollect++;
 }
 static void gc_unlink_value(PValue *v) {
@@ -336,6 +337,7 @@ static void gc_unlink_value(PValue *v) {
     if (v->gcNext) v->gcNext->gcPrev = v->gcPrev;
     v->gcPrev = v->gcNext = NULL;
     v->gcTracked = 0;
+    gcTracked--;
 }
 static void gc_link_env(PEnv *e) {
     e->gcTracked = 1;
@@ -343,6 +345,7 @@ static void gc_link_env(PEnv *e) {
     e->gcNext = gcEnvs;
     if (gcEnvs) gcEnvs->gcPrev = e;
     gcEnvs = e;
+    gcTracked++;
     gcAllocSinceCollect++;
 }
 static void gc_unlink_env(PEnv *e) {
@@ -352,6 +355,7 @@ static void gc_unlink_env(PEnv *e) {
     if (e->gcNext) e->gcNext->gcPrev = e->gcPrev;
     e->gcPrev = e->gcNext = NULL;
     e->gcTracked = 0;
+    gcTracked--;
 }
 static void gc_link_cell(PCell *c) {
     c->gcTracked = 1;
@@ -359,6 +363,7 @@ static void gc_link_cell(PCell *c) {
     c->gcNext = gcCells;
     if (gcCells) gcCells->gcPrev = c;
     gcCells = c;
+    gcTracked++;
     gcAllocSinceCollect++;
 }
 static void gc_unlink_cell(PCell *c) {
@@ -368,84 +373,143 @@ static void gc_unlink_cell(PCell *c) {
     if (c->gcNext) c->gcNext->gcPrev = c->gcPrev;
     c->gcPrev = c->gcNext = NULL;
     c->gcTracked = 0;
+    gcTracked--;
 }
 
-/* ---------- fixed-size object pools ----------
+/* ---------- fixed-size object pools (slabs) ----------
    Frame churn (a PEnv plus binding cells/entries per call, a boxed PValue
-   per arithmetic result) otherwise pays a malloc/free pair for every short
-   lived object. Freed objects are GC-unlinked by the destruction cascade
-   before they reach these thread-local freelists, zeroed on return, and
-   re-linked/populated exactly like fresh calloc memory on reuse. The lists
-   are capped; surplus objects go back to libc. Pool links reuse the gcNext
-   (values/envs/cells) or next (entries) field, which is dead once unlinked. */
-#define POOL_MAX 512
-static _Thread_local PValue *poolValues;
-static _Thread_local PEnv *poolEnvs;
-static _Thread_local PCell *poolCells;
-static _Thread_local EnvEntry *poolEntries;
-static _Thread_local long poolValuesN, poolEnvsN, poolCellsN, poolEntriesN;
-static PValue *pool_get_value(void) {
-    PValue *v = poolValues;
-    if (!v) return (PValue *)xcalloc(1, sizeof(PValue));
-    poolValues = v->gcNext;
-    poolValuesN--;
-    return v; /* zeroed when pooled */
-}
-static void pool_put_value(PValue *v) {
-    if (poolValuesN >= POOL_MAX) { free(v); return; }
-    memset(v, 0, sizeof(PValue));
-    v->gcNext = poolValues;
-    poolValues = v;
-    poolValuesN++;
-}
-static PEnv *pool_get_env(void) {
-    PEnv *e = poolEnvs;
-    if (!e) return (PEnv *)xcalloc(1, sizeof(PEnv));
-    poolEnvs = e->gcNext;
-    poolEnvsN--;
-    return e;
-}
-static void pool_put_env(PEnv *e) {
-    if (poolEnvsN >= POOL_MAX) { free(e); return; }
-    memset(e, 0, sizeof(PEnv));
-    e->gcNext = poolEnvs;
-    poolEnvs = e;
-    poolEnvsN++;
-}
-static PCell *pool_get_cell(void) {
-    PCell *c = poolCells;
-    if (!c) return (PCell *)xcalloc(1, sizeof(PCell));
-    poolCells = c->gcNext;
-    poolCellsN--;
-    return c;
-}
-static void pool_put_cell(PCell *c) {
-    if (poolCellsN >= POOL_MAX) { free(c); return; }
-    memset(c, 0, sizeof(PCell));
-    c->gcNext = poolCells;
-    poolCells = c;
-    poolCellsN++;
-}
-static EnvEntry *pool_get_entry(void) {
-    EnvEntry *e = poolEntries;
-    if (!e) return (EnvEntry *)xcalloc(1, sizeof(EnvEntry));
-    poolEntries = e->next;
-    poolEntriesN--;
-    return e; /* zeroed when pooled */
-}
-static void pool_put_entry(EnvEntry *e) {
-    if (poolEntriesN >= POOL_MAX) { free(e); return; }
-    memset(e, 0, sizeof(EnvEntry));
-    e->next = poolEntries;
-    poolEntries = e;
-    poolEntriesN++;
-}
+   per arithmetic result, an Entry per map insertion) otherwise pays a
+   malloc/free pair for every short-lived object. Objects are carved from
+   32 KiB slabs (one header + fixed-size slots) on the thread that needs
+   them and recycled through thread-local freelists, zeroed on return,
+   re-linked/populated exactly like fresh calloc memory on reuse. A slab
+   is released wholesale when every slot is back on its owner thread's
+   freelist; frees by other threads go to the slab's atomic return stack
+   and are drained by the owner. Slabs still live at thread exit move to
+   a global orphan list freed at shutdown. Pool links reuse the gcNext
+   (values/envs/cells) or next (entries) field, dead once unlinked. */
+typedef struct SlabHdr {
+    long onFree;               /* slots currently on the owner's freelist */
+    void *owner;               /* owning ThreadState*, NULL once orphaned */
+    void *retHead;             /* atomic return stack for foreign frees */
+    struct SlabHdr *next;      /* owner registry / orphan list link */
+} SlabHdr;
+#define SLAB_BYTES 32768
+static pthread_mutex_t slabOrphanMutex = PTHREAD_MUTEX_INITIALIZER;
+#define SLAB_OF(ptr) ((SlabHdr *)((uintptr_t)(ptr) & ~(uintptr_t)(SLAB_BYTES - 1)))
+#define DEFINE_SLAB_POOL(TYPE, LINK, SING, PLUR) \
+    static _Thread_local TYPE *pool##PLUR; \
+    static _Thread_local long pool##PLUR##N; \
+    static _Thread_local SlabHdr *slab##PLUR; \
+    static SlabHdr *orphan##PLUR; \
+    enum { SLAB_SLOTS_##PLUR = (SLAB_BYTES - (int)sizeof(SlabHdr)) / (int)sizeof(TYPE) }; \
+    static void slab_release_##PLUR(SlabHdr *h) { \
+        TYPE **link = &pool##PLUR; \
+        while (*link) { \
+            TYPE *cur = *link; \
+            if ((uintptr_t)cur >= (uintptr_t)h && (uintptr_t)cur < (uintptr_t)h + SLAB_BYTES) { *link = cur->LINK; pool##PLUR##N--; } \
+            else link = &cur->LINK; \
+        } \
+        SlabHdr **reg = &slab##PLUR; \
+        while (*reg && *reg != h) reg = &(*reg)->next; \
+        if (*reg) *reg = h->next; \
+        free(h); \
+    } \
+    static int slab_drain_##PLUR(SlabHdr *h) { \
+        TYPE *chain = (TYPE *)__atomic_exchange_n((TYPE **)&h->retHead, NULL, __ATOMIC_ACQ_REL); \
+        if (!chain) return 0; \
+        long n = 0; \
+        TYPE *tail = chain; \
+        for (TYPE *c = chain; c; c = c->LINK) { n++; tail = c; } \
+        h->onFree += n; \
+        if (h->onFree >= SLAB_SLOTS_##PLUR) { slab_release_##PLUR(h); return 1; } \
+        tail->LINK = pool##PLUR; \
+        pool##PLUR = chain; \
+        pool##PLUR##N += n; \
+        return 0; \
+    } \
+    static TYPE *pool_get_##SING(void) { \
+        TYPE *v = pool##PLUR; \
+        if (!v) { \
+            for (SlabHdr *h = slab##PLUR; h && !v;) { SlabHdr *next = h->next; slab_drain_##PLUR(h); h = next; } \
+            v = pool##PLUR; \
+        } \
+        if (!v) { \
+            void *base = NULL; \
+            if (posix_memalign(&base, SLAB_BYTES, SLAB_BYTES) != 0 || !base) { \
+                fprintf(stderr, "piskra: Memory: out of memory\n"); fflush(stderr); _exit(1); \
+            } \
+            memset(base, 0, SLAB_BYTES); \
+            SlabHdr *h = (SlabHdr *)base; \
+            h->onFree = 0; \
+            h->owner = thread_state(); \
+            h->retHead = NULL; \
+            h->next = slab##PLUR; \
+            slab##PLUR = h; \
+            TYPE *objs = (TYPE *)((char *)base + sizeof(SlabHdr)); \
+            for (long i = 0; i < SLAB_SLOTS_##PLUR; i++) { objs[i].LINK = pool##PLUR; pool##PLUR = &objs[i]; pool##PLUR##N++; } \
+            profile_add(&profAllocCalls, 1); profile_add(&profAllocBytes, SLAB_BYTES); \
+            v = pool##PLUR; \
+        } \
+        pool##PLUR = v->LINK; \
+        pool##PLUR##N--; \
+        SLAB_OF(v)->onFree--; \
+        return v; \
+    } \
+    static void pool_put_##SING(TYPE *v) { \
+        SlabHdr *h = SLAB_OF(v); \
+        memset(v, 0, sizeof(TYPE)); \
+        if (h->owner != thread_state()) { \
+            TYPE *head; \
+            do { head = (TYPE *)h->retHead; v->LINK = head; } \
+            while (!__atomic_compare_exchange_n((TYPE **)&h->retHead, &head, v, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)); \
+            return; \
+        } \
+        v->LINK = pool##PLUR; \
+        pool##PLUR = v; \
+        pool##PLUR##N++; \
+        if (++h->onFree >= SLAB_SLOTS_##PLUR) slab_release_##PLUR(h); \
+    } \
+    static void pool_drain_##PLUR(void) { \
+        pool##PLUR = NULL; \
+        pool##PLUR##N = 0; \
+        SlabHdr *h = slab##PLUR; \
+        slab##PLUR = NULL; \
+        while (h) { \
+            SlabHdr *next = h->next; \
+            if (!slab_drain_##PLUR(h)) { \
+                h->owner = NULL; \
+                pthread_mutex_lock(&slabOrphanMutex); \
+                h->next = orphan##PLUR; \
+                orphan##PLUR = h; \
+                pthread_mutex_unlock(&slabOrphanMutex); \
+            } \
+            h = next; \
+        } \
+    } \
+    static void slab_free_orphans_##PLUR(void) { \
+        SlabHdr *h = orphan##PLUR; \
+        orphan##PLUR = NULL; \
+        while (h) { SlabHdr *next = h->next; free(h); h = next; } \
+    }
+DEFINE_SLAB_POOL(PValue, gcNext, value, Values)
+DEFINE_SLAB_POOL(PEnv, gcNext, env, Envs)
+DEFINE_SLAB_POOL(PCell, gcNext, cell, Cells)
+DEFINE_SLAB_POOL(EnvEntry, next, entry, Entries)
+DEFINE_SLAB_POOL(Entry, next, mapentry, MapEntries)
 static void pools_drain(void) {
-    while (poolValues) { PValue *v = poolValues; poolValues = v->gcNext; free(v); }
-    while (poolEnvs) { PEnv *e = poolEnvs; poolEnvs = e->gcNext; free(e); }
-    while (poolCells) { PCell *c = poolCells; poolCells = c->gcNext; free(c); }
-    while (poolEntries) { EnvEntry *e = poolEntries; poolEntries = e->next; free(e); }
-    poolValuesN = poolEnvsN = poolCellsN = poolEntriesN = 0;
+    pool_drain_Values();
+    pool_drain_Envs();
+    pool_drain_Cells();
+    pool_drain_Entries();
+    pool_drain_MapEntries();
+}
+static void slabs_free_orphans(void) {
+    slab_free_orphans_Values();
+    slab_free_orphans_Envs();
+    slab_free_orphans_Cells();
+    slab_free_orphans_Entries();
+    slab_free_orphans_MapEntries();
 }
 
 static PValue *new_value(VTag tag) {
@@ -536,7 +600,7 @@ static void free_value_payload(PValue *v, DestroyWork *w) {
                 Entry *next = e->next;
                 release_value_into(e->keyValue, w);
                 release_value_into(e->value, w);
-                free(e);
+                pool_put_mapentry(e);
                 e = next;
             }
             free(v->mapBuckets);
@@ -1802,7 +1866,7 @@ static void map_set_value(PValue *m, PValue *key, PValue *value) {
         if (old) p_release(old);
         return;
     }
-    e = (Entry *)xmalloc(sizeof(Entry));
+    e = pool_get_mapentry();
     e->keyValue = p_retain(key);
     e->value = p_retain(value);
     e->next = NULL;
@@ -2397,7 +2461,7 @@ PValue *p_method(PValue *r, const char *name, long argc, PValue **argv) {
                     P_UNLOCK(valueMutex);
                     p_release(e->keyValue);
                     p_release(e->value);
-                    free(e);
+                    pool_put_mapentry(e);
                     return own(p_retain(recv));
                 }
                 prev = e;
@@ -2964,7 +3028,12 @@ static void gc_collect(int all) {
 }
 static void gc_maybe(void) {
     if (gcCollecting) return;
-    if (gcAllocSinceCollect < gcThreshold) return;
+    /* Pace sweeps by tracked live set: cost per sweep is O(tracked), so
+       triggering after O(tracked) allocations keeps it amortized O(1) and
+       off allocation hot paths (bounded between 4k and 1M allocations). */
+    long thr = gcTracked + 4096;
+    if (thr > 1048576) thr = 1048576;
+    if (gcAllocSinceCollect < thr) return;
     if (insideTask) return;
     gcAllocSinceCollect = 0;
     gc_collect(0);
@@ -3529,7 +3598,7 @@ static PValue *bi_delete(PEnv *e, long n, PValue **a) {
             P_UNLOCK(valueMutex);
             p_release(cur->keyValue);
             p_release(cur->value);
-            free(cur);
+            pool_put_mapentry(cur);
             return own(removed);
         }
         prev = cur;
@@ -3989,6 +4058,7 @@ void p_shutdown(void) {
     gcAllocSinceCollect = 0;
     gc_collect(1);
     gc_collect(1); /* second pass catches anything released during the first sweep */
+    slabs_free_orphans();
     shuttingDown = 0;
     if (runtimeProfileEnabled) {
         fprintf(stderr, "Piskra runtime profile: alloc_calls=%llu requested_bytes=%llu retains=%llu releases=%llu\n",
