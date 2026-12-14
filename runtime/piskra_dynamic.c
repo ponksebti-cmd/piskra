@@ -1882,6 +1882,43 @@ void p_index_set(PValue *c, PValue *key, PValue *value) {
     }
     raise_error(P_ERR_TYPE, "indexed assignment expects list, map or string");
 }
+/* Same semantics as p_index_set(c, p_int(key), p_int(value)) without boxing
+   either operand on the list path. Non-list containers keep the generic
+   boxed behaviour via p_index_set itself. */
+void p_index_set_int(PValue *c, long long key, long long value) {
+    if (!c) return;
+    PValue *container = p_deref(c);
+    if (container && container->tag == V_LIST) {
+        P_LOCK(valueMutex);
+        if (key == (long long)container->as.list.len + 1) {
+            P_UNLOCK(valueMutex);
+            list_add_long(container, value);
+            return;
+        }
+        if (key < 1 || (size_t)key > container->as.list.len) {
+            P_UNLOCK(valueMutex);
+            raise_error(P_ERR_INDEX, "list index out of range");
+            return;
+        }
+        if (container->as.list.integerOnly) {
+            list_ensure_width(container, value);
+            list_store_int(container, (size_t)key - 1, value);
+            P_UNLOCK(valueMutex);
+            return;
+        }
+        PValue *boxed = raw_int(value);
+        PValue *old = container->as.list.items[key - 1];
+        container->as.list.items[key - 1] = boxed; /* owned by the list */
+        P_UNLOCK(valueMutex);
+        if (old) p_release(old);
+        return;
+    }
+    PValue *boxedKey = raw_int(key);
+    PValue *boxedValue = raw_int(value);
+    p_index_set(c, boxedKey, boxedValue);
+    if (boxedKey->rc >= 0) p_release(boxedKey);
+    if (boxedValue->rc >= 0) p_release(boxedValue);
+}
 void p_index_set_string(PValue *c, const char *key, PValue *value) {
     if (!c) return;
     if (c->tag == V_REF) c = cell_get_borrowed(c->as.reference.cell);

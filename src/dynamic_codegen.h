@@ -84,6 +84,12 @@ private:
     bool loopBodyPureForHoist(const std::vector<StmtPtr>& body, const std::set<std::string>& sources, const Stmt* compound, const std::string& target);
     std::string icDataSlot();
     void emitICRead(const std::string& out, const std::string& obj, const std::string& key, bool field);
+    void emitPackedIntLoad(const std::string& out, const std::string& items, const std::string& index, const std::string& width);
+    void emitPackedIntStore(const std::string& items, const std::string& index, const std::string& value, const std::string& width);
+    void emitIntWidthFitGuard(const std::string& value, const std::string& width, const std::string& successLabel, const std::string& failLabel);
+    void emitGuardedIntListIndex(const std::string& out, const std::string& obj, const std::string& rawIndex);
+    void emitGuardedIntListPush(const std::string& out, const std::string& list, const std::string& value);
+    void emitGuardedIntListIndexSet(const std::string& obj, const std::string& rawIndex, const std::string& rawValue);
     std::string emitConstDivMod(const std::string& x, long long d, bool wantRem);
     std::string emitGuardedConstDivMod(const std::string& left, long long d, bool isMod);
     void emitDivZeroGuard(const std::string& divisor, bool isMod);

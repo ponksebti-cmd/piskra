@@ -210,6 +210,7 @@ PValue *p_map_get_string_unlocked(PValue *map, const char *key);
 PValue *p_list_push_int(PValue *list, long long value);
 PValue *p_list_pop(PValue *list);
 void p_index_set(PValue *container, PValue *key, PValue *value);
+void p_index_set_int(PValue *container, long long key, long long value); /* p_index_set with proven-native integer key/value */
 void p_index_set_string(PValue *container, const char *key, PValue *value);
 /* Fused `container[key] += delta` (or -= when subtract != 0) for constant
    string keys. When the container is a plain map whose existing entry is an

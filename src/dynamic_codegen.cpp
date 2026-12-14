@@ -267,6 +267,311 @@ void DynamicCodegen::emitICRead(const std::string& out, const std::string& obj, 
     emitLabel(done);
 }
 
+/* Width-aware packed-integer element load/store. `width` is a QBE temp
+   holding the list's element width (1, 2, 4 or 8); anything else takes the
+   8-byte path, matching the runtime's list_load_int/list_store_int. */
+void DynamicCodegen::emitPackedIntLoad(const std::string& out, const std::string& items,
+                                       const std::string& index, const std::string& width) {
+    const std::string n1 = label("pli_n1"), n2 = label("pli_n2"), n4 = label("pli_n4");
+    const std::string w1 = label("pli_w1"), w2 = label("pli_w2"), w4 = label("pli_w4"),
+                      w8 = label("pli_w8"), done = label("pli_done");
+    std::string c = temp();
+    emit(c + " =l ceql " + width + ", 1");
+    emit("jnz " + c + ", @" + w1 + ", @" + n1);
+    emitLabel(n1);
+    c = temp(); emit(c + " =l ceql " + width + ", 2");
+    emit("jnz " + c + ", @" + w2 + ", @" + n2);
+    emitLabel(n2);
+    c = temp(); emit(c + " =l ceql " + width + ", 4");
+    emit("jnz " + c + ", @" + w4 + ", @" + w8);
+    emitLabel(w8);
+    {
+        std::string sh = temp(), addr = temp();
+        emit(sh + " =l shl " + index + ", 3");
+        emit(addr + " =l add " + items + ", " + sh);
+        emit(out + " =l loadl " + addr);
+        emit("jmp @" + done);
+    }
+    emitLabel(w1);
+    {
+        std::string addr = temp();
+        emit(addr + " =l add " + items + ", " + index);
+        emit(out + " =l loadsb " + addr);
+        emit("jmp @" + done);
+    }
+    emitLabel(w2);
+    {
+        std::string sh = temp(), addr = temp();
+        emit(sh + " =l shl " + index + ", 1");
+        emit(addr + " =l add " + items + ", " + sh);
+        emit(out + " =l loadsh " + addr);
+        emit("jmp @" + done);
+    }
+    emitLabel(w4);
+    {
+        std::string sh = temp(), addr = temp();
+        emit(sh + " =l shl " + index + ", 2");
+        emit(addr + " =l add " + items + ", " + sh);
+        emit(out + " =l loadsw " + addr);
+    }
+    emitLabel(done);
+}
+
+void DynamicCodegen::emitPackedIntStore(const std::string& items, const std::string& index,
+                                        const std::string& value0, const std::string& width) {
+    /* Round-trip through an opaque add/subtract of the runtime width so a
+       literal-propagated constant is never emitted as an immediate operand
+       of a narrow store (the assembler warns about shortening it, even
+       though the width-fit guard makes the truncation exact). */
+    std::string value = temp();
+    {
+        std::string t1 = temp(), v = temp();
+        emit(t1 + " =l add " + value0 + ", " + width);
+        emit(v + " =l sub " + t1 + ", " + width);
+        value = v;
+    }
+    const std::string n1 = label("psi_n1"), n2 = label("psi_n2"), n4 = label("psi_n4");
+    const std::string w1 = label("psi_w1"), w2 = label("psi_w2"), w4 = label("psi_w4"),
+                      w8 = label("psi_w8"), done = label("psi_done");
+    std::string c = temp();
+    emit(c + " =l ceql " + width + ", 1");
+    emit("jnz " + c + ", @" + w1 + ", @" + n1);
+    emitLabel(n1);
+    c = temp(); emit(c + " =l ceql " + width + ", 2");
+    emit("jnz " + c + ", @" + w2 + ", @" + n2);
+    emitLabel(n2);
+    c = temp(); emit(c + " =l ceql " + width + ", 4");
+    emit("jnz " + c + ", @" + w4 + ", @" + w8);
+    emitLabel(w8);
+    {
+        std::string sh = temp(), addr = temp();
+        emit(sh + " =l shl " + index + ", 3");
+        emit(addr + " =l add " + items + ", " + sh);
+        emit("storel " + value + ", " + addr);
+        emit("jmp @" + done);
+    }
+    emitLabel(w1);
+    {
+        std::string addr = temp();
+        emit(addr + " =l add " + items + ", " + index);
+        emit("storeb " + value + ", " + addr);
+        emit("jmp @" + done);
+    }
+    emitLabel(w2);
+    {
+        std::string sh = temp(), addr = temp();
+        emit(sh + " =l shl " + index + ", 1");
+        emit(addr + " =l add " + items + ", " + sh);
+        emit("storeh " + value + ", " + addr);
+        emit("jmp @" + done);
+    }
+    emitLabel(w4);
+    {
+        std::string sh = temp(), addr = temp();
+        emit(sh + " =l shl " + index + ", 2");
+        emit(addr + " =l add " + items + ", " + sh);
+        emit("storew " + value + ", " + addr);
+    }
+    emitLabel(done);
+}
+
+/* Jump to successLabel when `value` fits the packed element `width`, else
+   to failLabel. Width 0 (a still-empty integer list) and any other width
+   fail, so the runtime fallback establishes/widens the storage. */
+void DynamicCodegen::emitIntWidthFitGuard(const std::string& value, const std::string& width,
+                                          const std::string& successLabel, const std::string& failLabel) {
+    /* Arithmetic fit test: sign-extending the low `width` bytes must
+       reproduce the whole value. Width 0 (still-empty list) fails so the
+       runtime fallback establishes storage. */
+    std::string zero = temp(), bits = temp(), shift = temp(), lo = temp(), sign = temp(), eq = temp();
+    const std::string ok = label("fit_ok");
+    emit(zero + " =l ceql " + width + ", 0");
+    emit("jnz " + zero + ", @" + failLabel + ", @" + ok);
+    emitLabel(ok);
+    emit(bits + " =l mul " + width + ", 8");
+    emit(shift + " =l sub 64, " + bits);
+    emit(lo + " =l shl " + value + ", " + shift);
+    emit(sign + " =l sar " + lo + ", " + shift);
+    emit(eq + " =l ceql " + sign + ", " + value);
+    emit("jnz " + eq + ", @" + successLabel + ", @" + failLabel);
+}
+
+/* Guarded inline `list[rawIndex]` for a proven-integer 1-based index: when
+   the container is a non-null integer-only list and rawIndex is in bounds,
+   load the packed element directly and box it; otherwise fall back to
+   p_index_int (generic lists, maps, strings, refs, out-of-range). Callers
+   only emit this sequence when the program has no concurrency, so the
+   unlocked reads cannot race a mutation. */
+void DynamicCodegen::emitGuardedIntListIndex(const std::string& out, const std::string& obj,
+                                             const std::string& rawIndex) {
+    const std::string slow = label("li_slow"), done = label("li_done"), fast = label("li_fast");
+    const std::string c2 = label("li_c2"), c3 = label("li_c3"), c4 = label("li_c4");
+    std::string t = temp();
+    emit(t + " =l ceql " + obj + ", 0");
+    emit("jnz " + t + ", @" + slow + ", @" + c2);
+    emitLabel(c2);
+    {
+        std::string tagw = temp(), isList = temp();
+        emit(tagw + " =l loadw " + obj);
+        emit(isList + " =l ceql " + tagw + ", " + std::to_string((int)V_LIST));
+        emit("jnz " + isList + ", @" + c3 + ", @" + slow);
+    }
+    emitLabel(c3);
+    {
+        std::string addr = temp(), io = temp(), hasIo = temp();
+        emit(addr + " =l add " + obj + ", " + std::to_string((long long)offsetof(PValue, as.list.integerOnly)));
+        emit(io + " =l loadw " + addr);
+        emit(hasIo + " =l cnel " + io + ", 0");
+        emit("jnz " + hasIo + ", @" + c4 + ", @" + slow);
+    }
+    emitLabel(c4);
+    std::string len = temp(), idx0 = temp();
+    {
+        std::string addr = temp(), inb = temp(), nonneg = temp(), ok = temp();
+        emit(addr + " =l add " + obj + ", " + std::to_string((long long)offsetof(PValue, as.list.len)));
+        emit(len + " =l loadl " + addr);
+        emit(idx0 + " =l sub " + rawIndex + ", 1");
+        emit(nonneg + " =l cslel 0, " + idx0);
+        emit(inb + " =l csltl " + idx0 + ", " + len);
+        emit(ok + " =l and " + nonneg + ", " + inb);
+        emit("jnz " + ok + ", @" + fast + ", @" + slow);
+    }
+    emitLabel(fast);
+    {
+        std::string iaddr = temp(), items = temp(), waddr = temp(), width = temp(), raw = temp(), boxed = temp();
+        emit(iaddr + " =l add " + obj + ", " + std::to_string((long long)offsetof(PValue, as.list.intItems)));
+        emit(items + " =l loadl " + iaddr);
+        emit(waddr + " =l add " + obj + ", " + std::to_string((long long)offsetof(PValue, as.list.width)));
+        emit(width + " =l loadw " + waddr);
+        emitPackedIntLoad(raw, items, idx0, width);
+        emit(boxed + " =l call $p_int(l " + raw + ")");
+        emit(out + " =l copy " + boxed);
+        emit("jmp @" + done);
+    }
+    emitLabel(slow);
+    emit(out + " =l call $p_index_int(l " + obj + ", l " + rawIndex + ")");
+    emitLabel(done);
+}
+
+/* Guarded inline push of a proven integer onto an integer-only list with
+   spare capacity and a fitting element width; every other case (generic
+   list, full buffer, width establishment/widening, locks active) falls
+   back to p_list_push_int. Callers only emit this when the program has
+   no concurrency. */
+void DynamicCodegen::emitGuardedIntListPush(const std::string& out, const std::string& list,
+                                            const std::string& value) {
+    const std::string slow = label("lp_slow"), done = label("lp_done"), fast = label("lp_fast");
+    const std::string c2 = label("lp_c2"), c3 = label("lp_c3"), c4 = label("lp_c4");
+    std::string t = temp();
+    emit(t + " =l ceql " + list + ", 0");
+    emit("jnz " + t + ", @" + slow + ", @" + c2);
+    emitLabel(c2);
+    {
+        std::string tagw = temp(), isList = temp();
+        emit(tagw + " =l loadw " + list);
+        emit(isList + " =l ceql " + tagw + ", " + std::to_string((int)V_LIST));
+        emit("jnz " + isList + ", @" + c3 + ", @" + slow);
+    }
+    emitLabel(c3);
+    {
+        std::string addr = temp(), io = temp(), hasIo = temp();
+        emit(addr + " =l add " + list + ", " + std::to_string((long long)offsetof(PValue, as.list.integerOnly)));
+        emit(io + " =l loadw " + addr);
+        emit(hasIo + " =l cnel " + io + ", 0");
+        emit("jnz " + hasIo + ", @" + c4 + ", @" + slow);
+    }
+    emitLabel(c4);
+    std::string len = temp(), width = temp();
+    {
+        std::string laddr = temp(), caddr = temp(), cap = temp(), hasRoom = temp();
+        emit(laddr + " =l add " + list + ", " + std::to_string((long long)offsetof(PValue, as.list.len)));
+        emit(len + " =l loadl " + laddr);
+        emit(caddr + " =l add " + list + ", " + std::to_string((long long)offsetof(PValue, as.list.cap)));
+        emit(cap + " =l loadl " + caddr);
+        emit(hasRoom + " =l csltl " + len + ", " + cap);
+        std::string waddr = temp();
+        emit(waddr + " =l add " + list + ", " + std::to_string((long long)offsetof(PValue, as.list.width)));
+        emit(width + " =l loadw " + waddr);
+        emit("jnz " + hasRoom + ", @" + c4 + "_fit, @" + slow);
+    }
+    const std::string fitEntry = c4 + "_fit";
+    emitLabel(fitEntry);
+    emitIntWidthFitGuard(value, width, fast, slow);
+    emitLabel(fast);
+    {
+        std::string iaddr = temp(), items = temp();
+        emit(iaddr + " =l add " + list + ", " + std::to_string((long long)offsetof(PValue, as.list.intItems)));
+        emit(items + " =l loadl " + iaddr);
+        emitPackedIntStore(items, len, value, width);
+        std::string laddr = temp(), next = temp();
+        emit(laddr + " =l add " + list + ", " + std::to_string((long long)offsetof(PValue, as.list.len)));
+        emit(next + " =l add " + len + ", 1");
+        emit("storel " + next + ", " + laddr);
+        emit(out + " =l call $p_nil()");
+        emit("jmp @" + done);
+    }
+    emitLabel(slow);
+    emit(out + " =l call $p_list_push_int(l " + list + ", l " + value + ")");
+    emitLabel(done);
+}
+
+/* Guarded inline `list[rawIndex] = rawValue` for proven integers: stores
+   directly when the container is an in-bounds integer-only list and the
+   value fits the element width; otherwise falls back to p_index_set_int,
+   which handles append-at-len+1, widening, promotion and errors. */
+void DynamicCodegen::emitGuardedIntListIndexSet(const std::string& obj, const std::string& rawIndex,
+                                                const std::string& rawValue) {
+    const std::string slow = label("ls_slow"), done = label("ls_done"), fast = label("ls_fast");
+    const std::string c2 = label("ls_c2"), c3 = label("ls_c3"), c4 = label("ls_c4");
+    std::string t = temp();
+    emit(t + " =l ceql " + obj + ", 0");
+    emit("jnz " + t + ", @" + slow + ", @" + c2);
+    emitLabel(c2);
+    {
+        std::string tagw = temp(), isList = temp();
+        emit(tagw + " =l loadw " + obj);
+        emit(isList + " =l ceql " + tagw + ", " + std::to_string((int)V_LIST));
+        emit("jnz " + isList + ", @" + c3 + ", @" + slow);
+    }
+    emitLabel(c3);
+    {
+        std::string addr = temp(), io = temp(), hasIo = temp();
+        emit(addr + " =l add " + obj + ", " + std::to_string((long long)offsetof(PValue, as.list.integerOnly)));
+        emit(io + " =l loadw " + addr);
+        emit(hasIo + " =l cnel " + io + ", 0");
+        emit("jnz " + hasIo + ", @" + c4 + ", @" + slow);
+    }
+    emitLabel(c4);
+    std::string idx0 = temp(), width = temp();
+    {
+        std::string laddr = temp(), len = temp(), nonneg = temp(), inb = temp(), ok = temp();
+        emit(laddr + " =l add " + obj + ", " + std::to_string((long long)offsetof(PValue, as.list.len)));
+        emit(len + " =l loadl " + laddr);
+        emit(idx0 + " =l sub " + rawIndex + ", 1");
+        emit(nonneg + " =l cslel 0, " + idx0);
+        emit(inb + " =l csltl " + idx0 + ", " + len);
+        emit(ok + " =l and " + nonneg + ", " + inb);
+        std::string waddr = temp();
+        emit(waddr + " =l add " + obj + ", " + std::to_string((long long)offsetof(PValue, as.list.width)));
+        emit(width + " =l loadw " + waddr);
+        emit("jnz " + ok + ", @" + c4 + "_fit, @" + slow);
+    }
+    const std::string fitEntry = c4 + "_fit";
+    emitLabel(fitEntry);
+    emitIntWidthFitGuard(rawValue, width, fast, slow);
+    emitLabel(fast);
+    {
+        std::string iaddr = temp(), items = temp();
+        emit(iaddr + " =l add " + obj + ", " + std::to_string((long long)offsetof(PValue, as.list.intItems)));
+        emit(items + " =l loadl " + iaddr);
+        emitPackedIntStore(items, idx0, rawValue, width);
+        emit("jmp @" + done);
+    }
+    emitLabel(slow);
+    emit("call $p_index_set_int(l " + obj + ", l " + rawIndex + ", l " + rawValue + ")");
+    emitLabel(done);
+}
+
 /* Truncating division / remainder of a raw int64 by a nonzero int64
    constant. Returns the quotient (wantRem=false) or the remainder (true). */
 std::string DynamicCodegen::emitConstDivMod(const std::string& x, long long d, bool wantRem) {
@@ -1363,6 +1668,23 @@ bool DynamicCodegen::stmtMayAllocate(const Stmt& s) {
     if ((s.kind == StmtKind::Assign || s.kind == StmtKind::CompoundAssign) && s.target &&
         s.target->kind == ExprKind::Ident && nativeIntVars_.count(s.target->name) && s.expr &&
         isNativeIntExpr(*s.expr)) return false;
+    /* Guarded integer-list operations on a slot-loaded list register no
+       resource-stack entry on either path: the inline path touches only
+       the packed buffer, and the fallbacks (p_list_push_int /
+       p_index_set_int) allocate only unregistered storage owned by the
+       list. A slot load (unlike p_env_get) also registers nothing. */
+    auto slotLoadedList = [&](const Expr* e) {
+        return e && e->kind == ExprKind::Ident && nativeValueSlots_.count(e->name);
+    };
+    if (s.kind == StmtKind::ExprStmt && s.expr && s.expr->kind == ExprKind::Call &&
+        s.expr->name == "push" && !s.expr->a && stableBuiltins_.count("push") &&
+        !inlineIntShadowedNames_.count("push") && s.expr->args.size() == 2 &&
+        slotLoadedList(s.expr->args[0].get()) && isNativeIntExpr(*s.expr->args[1]))
+        return false;
+    if (s.kind == StmtKind::Assign && s.target && s.target->kind == ExprKind::Index &&
+        slotLoadedList(s.target->a.get()) && s.target->b && isNativeIntExpr(*s.target->b) &&
+        s.expr && isNativeIntExpr(*s.expr))
+        return false;
     bool alloc = false;
     std::function<void(const Expr&)> scanExpr = [&](const Expr& e) {
         if (alloc) return;
@@ -1917,7 +2239,9 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
             if (e.b && isNativeIntExpr(*e.b)) {
                 std::string obj = expr(*e.a, env);
                 std::string raw = nativeIntExpr(*e.b);
-                emit(out + " =l call $p_index_int(l " + obj + ", l " + raw + ")"); return out;
+                if (allowUnlockedMapReads_) emitGuardedIntListIndex(out, obj, raw);
+                else emit(out + " =l call $p_index_int(l " + obj + ", l " + raw + ")");
+                return out;
             }
             std::string obj = expr(*e.a, env), key = expr(*e.b, env);
             emit(out + " =l call $p_index(l " + obj + ", l " + key + ")"); return out;
@@ -2028,7 +2352,8 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
                 std::string list = expr(*e.args[0], env);
                 if (isNativeIntExpr(*e.args[1])) {
                     std::string value = nativeIntExpr(*e.args[1]);
-                    emit(out + " =l call $p_list_push_int(l " + list + ", l " + value + ")");
+                    if (allowUnlockedMapReads_) emitGuardedIntListPush(out, list, value);
+                    else emit(out + " =l call $p_list_push_int(l " + list + ", l " + value + ")");
                 } else {
                     std::string value = expr(*e.args[1], env);
                     emit("call $p_list_add(l " + list + ", l " + value + ")");
@@ -2339,6 +2664,21 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                          ", l " + value + ", l " + (s.op == "-=" ? "1" : "0") + ")");
                     break;
                 }
+            }
+            /* Guarded integer indexed assignment (`xs[i] = v` with proven
+               integer index and value): evaluation order matches the generic
+               path (RHS, container, index); the fast path stores into the
+               packed buffer in place, and p_index_set_int covers append,
+               widening, promotion, non-list containers and errors. */
+            if (s.kind == StmtKind::Assign && s.target && s.target->kind == ExprKind::Index &&
+                s.target->a && s.target->b && s.expr &&
+                isNativeIntExpr(*s.target->b) && isNativeIntExpr(*s.expr)) {
+                std::string value = nativeIntExpr(*s.expr);
+                std::string obj = expr(*s.target->a, env);
+                std::string rawIndex = nativeIntExpr(*s.target->b);
+                if (allowUnlockedMapReads_) emitGuardedIntListIndexSet(obj, rawIndex, value);
+                else emit("call $p_index_set_int(l " + obj + ", l " + rawIndex + ", l " + value + ")");
+                break;
             }
             std::string value = expr(*s.expr, env);
             if (s.kind == StmtKind::CompoundAssign) {
