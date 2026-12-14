@@ -1975,6 +1975,31 @@ void p_index_add_string(PValue *container, const char *key, PValue *delta, long 
     PValue *result = subtract ? p_sub(old, delta) : p_add(old, delta);
     p_index_set_string(container, key, result);
 }
+void p_index_add_string_len(PValue *container, const char *key, PValue *value, long subtract) {
+    long long len = p_count(value);
+    if (!p_locks_active && container && key) {
+        PValue *c = p_deref(container);
+        if (c && c->tag == V_MAP && !c->as.map.viewEnv) {
+            P_LOCK(valueMutex);
+            Entry *entry = map_find_string(c, key);
+            if (entry && entry->value && entry->value->tag == V_INT && entry->value->rc == 1) {
+                unsigned long long result = (unsigned long long)entry->value->as.integer +
+                    (subtract ? 0ULL - (unsigned long long)len : (unsigned long long)len);
+                entry->value->as.integer = (long long)result;
+                P_UNLOCK(valueMutex);
+                return;
+            }
+            P_UNLOCK(valueMutex);
+        }
+    }
+    /* Generic fallback: same read-add-store sequence as the compiler's
+       len() + fused-add lowering, with the length boxed only here. */
+    PValue *boxedLen = raw_int(len);
+    PValue *old = p_index_string(container, key);
+    PValue *result = subtract ? p_sub(old, boxedLen) : p_add(old, boxedLen);
+    if (boxedLen->rc >= 0) p_release(boxedLen);
+    p_index_set_string(container, key, result);
+}
 void p_field_set(PValue *c, const char *key, PValue *value) {
     if (value && value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
     if (!c || c->tag != V_MAP) { raise_error(P_ERR_TYPE, "field assignment expects a map"); return; }

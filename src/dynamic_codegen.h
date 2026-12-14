@@ -29,6 +29,7 @@ private:
     std::set<std::string> paramNoEnvVars_; /* slotted params never assigned in the body: no env cell is created (rooted via p_own_borrowed) */
     bool frameless_ = false; /* current function needs no frame environment at all */
     std::set<std::string> loopSlotVars_;  /* while-body locals mirrored into QBE slots (env cell still owns the value) */
+    std::set<std::string> loopSlotBareVars_; /* loop slots whose loop body has no try: env store may be skipped (slot is the only reader) */
     std::set<std::string> rootSlotVars_;  /* root-assigned locals mirrored into QBE slots (env cell still owns the value) */
     std::set<std::string> nativeMapVars_;
     std::map<std::string, std::map<std::string, long long>> staticMapIntFields_;
@@ -82,6 +83,8 @@ private:
     bool spawnArgUsesName(const std::vector<StmtPtr>& body, const std::string& name);
     void emitHoistedGuards(const std::vector<StmtPtr>& body, const std::string& loopVar, bool numericLoop, bool eligible, const std::string& env);
     bool loopBodyPureForHoist(const std::vector<StmtPtr>& body, const std::set<std::string>& sources, const Stmt* compound, const std::string& target);
+    bool matchTypeTest(const Expr& e, const Expr*& call, const Expr*& lit) const;
+    bool emitTypeTestTruth(const Expr& e, const std::string& env, std::string& truth);
     std::string icDataSlot();
     void emitICRead(const std::string& out, const std::string& obj, const std::string& key, bool field);
     void emitPackedIntLoad(const std::string& out, const std::string& items, const std::string& index, const std::string& width);

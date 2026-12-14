@@ -219,6 +219,11 @@ void p_index_set_string(PValue *container, const char *key, PValue *value);
    read-add-store sequence. Temps created by the fallback are registered on
    the resource stack like the generic code path. */
 void p_index_add_string(PValue *container, const char *key, PValue *delta, long subtract);
+/* Fused `container[key] += len(value)` (or -= when subtract != 0) for
+   constant string keys: like p_index_add_string, but the length is taken
+   on a raw long long inside the runtime, so no boxed length temporary is
+   created on the fast path. */
+void p_index_add_string_len(PValue *container, const char *key, PValue *value, long subtract);
 PValue *p_field(PValue *container, const char *key);
 void p_field_set(PValue *container, const char *key, PValue *value);
 void p_list_add(PValue *list, PValue *value);

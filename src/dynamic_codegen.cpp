@@ -1353,7 +1353,7 @@ void DynamicCodegen::discoverGuardedIntLocals(const FuncDef& fn) {
 void DynamicCodegen::discoverSlotLocals(const FuncDef& fn) {
     paramSlotVars_.clear();
     paramNoEnvVars_.clear();
-    loopSlotVars_.clear();
+    loopSlotVars_.clear(); loopSlotBareVars_.clear();
     rootSlotVars_.clear();
     frameless_ = false;
     if (emitIntegerSpecialization_ || fn.extension || fn.variadic || fn.tryArm) return;
@@ -1572,6 +1572,18 @@ void DynamicCodegen::discoverSlotLocals(const FuncDef& fn) {
                 if (stmtReads(*s, name, w)) bad = true;
             if (bad) continue;
             loopSlotVars_.insert(name);
+            {
+                std::function<bool(const Stmt&)> hasTry = [&](const Stmt& st) {
+                    if (st.kind == StmtKind::Try) return true;
+                    for (const auto& sub : st.body) if (hasTry(*sub)) return true;
+                    for (const auto& sub : st.elseBody) if (hasTry(*sub)) return true;
+                    for (const auto& sub : st.finallyBody) if (hasTry(*sub)) return true;
+                    return false;
+                };
+                bool anyTry = false;
+                for (const auto& sub : w->body) if (hasTry(*sub)) { anyTry = true; break; }
+                if (!anyTry) loopSlotBareVars_.insert(name);
+            }
         }
     }
 
@@ -2015,6 +2027,41 @@ void DynamicCodegen::releaseStringBuilders() {
         emit("storel " + zero + ", " + slot->second);
         emit("call $p_string_builder_free(l " + handle + ")");
     }
+}
+
+/* Match `type(x) == "lit"` / `!=` (either operand order) under a stable,
+   unshadowed `type` builtin. On a match, `call` is the type() call and
+   `lit` the literal-string operand. */
+bool DynamicCodegen::matchTypeTest(const Expr& e, const Expr*& call, const Expr*& lit) const {
+    call = nullptr; lit = nullptr;
+    if (e.kind != ExprKind::Binary || (e.op != "==" && e.op != "!=")) return false;
+    if (!stableBuiltins_.count("type") || inlineIntShadowedNames_.count("type")) return false;
+    auto isTypeCall = [](const Expr* x) {
+        return x && x->kind == ExprKind::Call && x->name == "type" && !x->a && x->args.size() == 1;
+    };
+    auto isLit = [](const Expr* x) {
+        return x && x->kind == ExprKind::StringLit && x->strParts.size() == 1 && !x->strParts[0].expr;
+    };
+    if (isTypeCall(e.a.get()) && isLit(e.b.get())) { call = e.a.get(); lit = e.b.get(); return true; }
+    if (isTypeCall(e.b.get()) && isLit(e.a.get())) { call = e.b.get(); lit = e.a.get(); return true; }
+    return false;
+}
+
+/* Emit a type() test directly as a raw 0/1 truth value (no boxed bool, no
+   p_truthy call). Returns false when the expression is not a type test. */
+bool DynamicCodegen::emitTypeTestTruth(const Expr& e, const std::string& env, std::string& truth) {
+    const Expr* call = nullptr; const Expr* lit = nullptr;
+    if (!matchTypeTest(e, call, lit)) return false;
+    std::string value = expr(*call->args[0], env), raw = temp();
+    emit(raw + " =w call $p_type_matches(l " + value + ", l " + dataString(lit->strParts[0].text) + ")");
+    if (e.op == "!=") {
+        std::string inv = temp();
+        emit(inv + " =w ceqw " + raw + ", 0");
+        raw = inv;
+    }
+    truth = temp();
+    emit(truth + " =l extuw " + raw);
+    return true;
 }
 
 void DynamicCodegen::emitTypeCheck(const std::string& value, const std::string& descriptor) {
@@ -2465,14 +2512,25 @@ void DynamicCodegen::block(const std::vector<StmtPtr>& stmts, const std::string&
     for (const auto& s : stmts) {
         /* Each statement owns a resource-stack scope: temporaries and frame
            environments created by the statement are released at its end.
-           Return/break/continue exit through their own marks. */
+           Return/break/continue exit through their own marks. Two shapes
+           need no scope of their own: a Return exits through p_exit to the
+           function mark (its statement pop is unreachable), and an If with
+           a register-free condition (native bool or type test) leaves its
+           temporaries to the branch bodies' own per-statement scopes. */
+        bool markStmt = perStmtMarks;
+        if (markStmt && s->kind == StmtKind::Return) markStmt = false;
+        if (markStmt && s->kind == StmtKind::If && s->expr &&
+            !needsChildEnvironment(s->body) && !needsChildEnvironment(s->elseBody)) {
+            const Expr* call = nullptr; const Expr* lit = nullptr;
+            if (isNativeBoolExpr(*s->expr) || matchTypeTest(*s->expr, call, lit)) markStmt = false;
+        }
         std::string mark;
-        if (perStmtMarks) {
+        if (markStmt) {
             mark = temp();
             emit(mark + " =l call $p_mark()");
         }
         stmt(*s, env);
-        if (perStmtMarks) emit("call $p_pop(l " + mark + ")");
+        if (markStmt) emit("call $p_pop(l " + mark + ")");
         if (root && s->kind == StmtKind::Assign && s->target && s->target->kind == ExprKind::Ident)
             knownEnvironmentNames_.insert(s->target->name);
     }
@@ -2598,8 +2656,13 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                 /* Root the container in the frame environment: the slot is a
                    borrowed fast-path copy, the environment keeps it alive for
                    the whole function scope (and visible to the cycle
-                   collector as a root). */
-                emit("call $p_env_set_static(l " + env + ", l " + dataString(s.target->name) + ", l " + value + ")");
+                   collector as a root). Loop-slot locals are the exception:
+                   discovery proves they are written once per iteration
+                   before any read, never read outside the loop, and never
+                   captured or exposed, so the slot is the only reader and
+                   the environment store per iteration is unobservable. */
+                if (!loopSlotBareVars_.count(s.target->name))
+                    emit("call $p_env_set_static(l " + env + ", l " + dataString(s.target->name) + ", l " + value + ")");
                 break;
             }
             if (s.target && s.target->kind == ExprKind::Ident && nativeIntSlots_.count(s.target->name) && isNativeIntExpr(*s.expr)) {
@@ -2658,6 +2721,19 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                     constantKey += part.text;
                 }
                 if (isConstantKey) {
+                    /* `container[key] += len(x)`: hand the runtime the raw
+                       value so the length never boxes on the fast path. */
+                    const Expr* rhs = s.expr.get();
+                    while (rhs && rhs->kind == ExprKind::Paren) rhs = rhs->a.get();
+                    if (rhs && rhs->kind == ExprKind::Call && rhs->name == "len" && !rhs->a &&
+                        rhs->args.size() == 1 && stableBuiltins_.count("len") &&
+                        !inlineIntShadowedNames_.count("len")) {
+                        std::string lenArg = expr(*rhs->args[0], env);
+                        std::string obj = expr(*s.target->a, env);
+                        emit("call $p_index_add_string_len(l " + obj + ", l " + dataString(constantKey) +
+                             ", l " + lenArg + ", l " + (s.op == "-=" ? "1" : "0") + ")");
+                        break;
+                    }
                     std::string value = expr(*s.expr, env);
                     std::string obj = expr(*s.target->a, env);
                     emit("call $p_index_add_string(l " + obj + ", l " + dataString(constantKey) +
@@ -2733,6 +2809,7 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
         case StmtKind::If: {
             std::string truth;
             if (isNativeBoolExpr(*s.expr)) truth = nativeBoolExpr(*s.expr);
+            else if (emitTypeTestTruth(*s.expr, env, truth)) {}
             else { std::string cond=expr(*s.expr,env);truth=temp();emit(truth+" =l call $p_truthy(l "+cond+")"); }
             std::string yes=label("if_yes"),no=label("if_no"),join=label("if_join");emit("jnz "+truth+", @"+yes+", @"+no);emitLabel(yes);
             std::string child=env;if(needsChildEnvironment(s.body)){child=temp();emit(child+" =l call $p_env_new(l "+env+")");}block(s.body,child);emit("jmp @"+join);emitLabel(no);
@@ -2797,6 +2874,7 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
             emit("jmp @"+cond);emitLabel(cond);
             std::string truth;
             if (isNativeBoolExpr(*s.expr)) truth=nativeBoolExpr(*s.expr);
+            else if (emitTypeTestTruth(*s.expr, env, truth)) {}
             else { std::string value=expr(*s.expr,env);truth=temp();emit(truth+" =l call $p_truthy(l "+value+")"); }
             emit("jnz "+truth+", @"+body+", @"+exit);emitLabel(body);
             if (markBody) emit(iterMark+" =l call $p_mark()");
@@ -3122,7 +3200,7 @@ std::string DynamicCodegen::emitFunction(const FuncDef& fn) {
     guardedIntFlags_.clear();
     nativeIntBindings_.clear();
     nativeIntVars_.clear(); nativeIntSlots_.clear();
-    paramSlotVars_.clear(); paramNoEnvVars_.clear(); loopSlotVars_.clear(); rootSlotVars_.clear();
+    paramSlotVars_.clear(); paramNoEnvVars_.clear(); loopSlotVars_.clear(); loopSlotBareVars_.clear(); rootSlotVars_.clear();
     discoverNativeValueLocals(fn);
     discoverNativeIntLocals(fn);
     discoverGuardedIntLocals(fn);
@@ -3146,7 +3224,7 @@ std::string DynamicCodegen::emitFunction(const FuncDef& fn) {
         if (hasTry) {
             nativeIntVars_.clear(); nativeIntSlots_.clear();
             nativeValueVars_.clear(); nativeValueSlots_.clear();
-            paramSlotVars_.clear(); paramNoEnvVars_.clear(); loopSlotVars_.clear(); rootSlotVars_.clear();
+            paramSlotVars_.clear(); paramNoEnvVars_.clear(); loopSlotVars_.clear(); loopSlotBareVars_.clear(); rootSlotVars_.clear();
             frameless_ = false;
             guardedIntVars_.clear(); guardedIntFlags_.clear();
             stringBuilderVars_.clear(); stringBuilderSlots_.clear();
