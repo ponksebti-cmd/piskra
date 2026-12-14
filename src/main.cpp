@@ -7,6 +7,7 @@
 #include "dynamic_codegen.h"
 #include "lexer.h"
 #include "parser.h"
+#include "semantic.h"
 #include "util.h"
 
 #include <unistd.h>
@@ -289,6 +290,15 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
         return 1;
     }
 
+    // Semantic analysis (const enforcement, annotation checking, ...) runs
+    // before code generation; failures are compile-time errors.
+    try {
+        piskra::checkProgram(program);
+    } catch (const piskra::CompileError& e) {
+        std::cerr << "error: " << e.what() << "\n";
+        return 1;
+    }
+
     // Every source program lowers through the same dynamic-value backend.
     piskra::DynamicCodegen dynamicCodegen(program);
     std::string il = dynamicCodegen.emitProgram();
@@ -338,7 +348,7 @@ void printUsage(const char* argv0) {
     std::cerr << "usage: " << argv0 << " <command> ...\n\n"
               << "  piskra compile <file.pis> [-o <bin>] [--ssa <ssa-out>] [--keep-ssa]\n"
               << "  piskra run <file.pis>      compile and run\n"
-              << "  piskra check <file.pis>    parse only\n"
+              << "  piskra check <file.pis>    parse + semantic check (no codegen)\n"
               << "  piskra help\n"
               << "\n"
               << "QBE backend: built by `make qbe` or found via QBE_BIN.\n";
@@ -381,6 +391,7 @@ int main(int argc, char** argv) {
             auto tokens = piskra::lex(slurp(argv[2]), argv[2]);
             piskra::Parser parser(tokens, argv[2]);
             auto program = parser.parseProgram();
+            piskra::checkProgram(program);
             std::cout << "ok\n";
             return 0;
         } catch (const piskra::CompileError& e) {

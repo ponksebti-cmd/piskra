@@ -98,3 +98,22 @@ Re-profiling the dynamic workload at about **14.6 ms** (runtime profile still 27
 - Loop-slot locals whose loop body contains no `try` skip the per-iteration environment store: discovery already proves the slot is written before any read each iteration and never read outside the loop, captured, or exposed, so the slot is the only reader. (Bodies containing `try` keep the store, since a catch block could otherwise observe a stale slot after a throwing right-hand side.)
 
 Interleaved 31-run medians on this sandbox: **14.77 → 12.27 ms** (output `533331`), with retains/releases falling by exactly 200,000 each. The other five serial workloads are unchanged. Regression case 65 covers the new paths (type-test conditions in `if`/`while`, fused len-add with a shared entry fallback, loop slot with `try` in the body). Suite passes **75/75** including ASan/UBSan; differential hazards report zero mismatches. The remaining gap to the inlined-body ablation is the call frame itself (argument rooting/registration, return-value registration); closing it would need general function inlining or a discard-result direct-call entry, neither of which is a mechanical trim.
+
+## Round 3: hash maps, structural equality, const folding
+
+Maps moved from linear linked-list lookup to an insertion-ordered hash
+table (power-of-two buckets, entries still chained in insertion order);
+`==` on lists/maps is now structural (iterative, cycle-safe); `const`
+bindings and provably-never-mutated literals fold integer fields,
+elements, and lengths to compile-time constants.
+
+Many-key workload (200k string-key inserts + lookups is now bounded by a
+pre-existing codegen limitation — `alloc8` slots inside loop bodies grow
+the stack per iteration and overflow near ~180k iterations of that shape;
+confirmed present in the pre-change compiler too, unrelated to this round):
+
+- 100k inserts + 100k lookups: ~0.15s (was quadratic; 20k alone took
+  ~6.6s in the previous compiler, implying minutes at 100k).
+
+Existing benchmarks unchanged in output; medians vs the pre-change
+compiler were within noise (map/list/string/calls/scalar parity).

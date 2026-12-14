@@ -20,8 +20,9 @@ private:
     const std::vector<Token>& tokens_;
     std::string file_;
     size_t pos_ = 0;
-    // when true, identifiers followed by '{' are not parsed as struct literals
-    // (used for loop/if/while brace blocks, whose header is an expression)
+    // when true, an identifier followed by '{' does not start a block/map in
+    // expression position (used for loop/if/while headers, whose '{' opens
+    // the body block). Struct literals were removed from the language.
     bool noStructLit_ = false;
 
     // ---------- token utilities ----------
@@ -48,14 +49,17 @@ private:
     }
 
     // ---------- program ----------
-    StructDef parseStructDef();
     FuncDef parseFuncDef();
     Param parseParam();
-    std::string parseTypeAnn();
+    TypeSpec parseTypeSpec();
+    TypeSpec parseTypePrimary();
+    TypeSpec parseTypePostfix();
     std::vector<StmtPtr> parseBlockContents();
     std::vector<StmtPtr> parseBlock();
     StmtPtr parseStmt();
-    StmtPtr parseDestructureStmt(Pos pos);
+    StmtPtr parseConstStmt(Pos pos);
+    StmtPtr parseDestructureStmt(Pos pos, bool isConst = false);
+    bool looksLikeDestructure(size_t at, bool allowSingle, size_t& after) const;
     StmtPtr parseIfStmt(Pos pos);
     StmtPtr parseWhileStmt(Pos pos);
     StmtPtr parseForStmt(Pos pos);
@@ -87,7 +91,6 @@ private:
     ExprPtr parseFunctionExpr();
     ExprPtr parseArrowFunction();
     bool startsArrowFunction() const;
-    ExprPtr parseStructLit(const Token& nameToken);
     ExprPtr makeExpr(ExprKind k, Pos p);
     ExprPtr makeBinary(const std::string& op, ExprPtr a, ExprPtr b, Pos p);
     ExprPtr makeUnary(const std::string& op, ExprPtr a, Pos p);

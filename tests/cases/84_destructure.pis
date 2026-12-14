@@ -1,0 +1,12 @@
+pair = [11, 22]
+print(pair[1])
+[a, b] = pair
+print(a, b)
+[c, d] = [33, 44]
+print(c + d)
+const [e, f] = [55, 66]
+print(e * f)
+for i in range(0, 3) {
+    [g, h] = [i, i * 10]
+    print(g, h)
+}

@@ -1,0 +1,2 @@
+xs: List<String> = []
+xs[1] = 2

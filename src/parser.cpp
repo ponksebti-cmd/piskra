@@ -6,13 +6,16 @@
 namespace piskra {
 
 bool Parser::isKeyword(const std::string& text) {
-    return text == "struct" || text == "def" || text == "function" ||
+    return text == "struct" || text == "const" || text == "def" || text == "function" ||
            text == "if" || text == "then" || text == "else" || text == "elseif" || text == "end" ||
            text == "while" || text == "for" || text == "do" || text == "in" ||
            text == "return" || text == "break" || text == "continue" ||
            text == "and" || text == "or" || text == "not" ||
            text == "spawn" || text == "parallel" || text == "await";
 }
+
+static const char* structRemovedMsg =
+    "'struct' has been removed; use a map literal instead, e.g. p = {x: 1, y: 2} (declare it `const` for an immutable value)";
 
 void Parser::failAt(const std::string& msg) const {
     failAt(peek(), msg);
@@ -45,7 +48,7 @@ Program Parser::parseProgram() {
     Pos scriptPos;
     while (peek().kind != TokKind::Eof) {
         const std::string& text = peek().text;
-        if (text == "struct") prog.structs.push_back(parseStructDef());
+        if (text == "struct") failAt(peek(), structRemovedMsg);
         else if (text == "def" || text == "function") {
             prog.funcs.push_back(parseFuncDef());
         } else {
@@ -65,34 +68,6 @@ Program Parser::parseProgram() {
         FuncDef entry; entry.name = "main"; entry.pos = peek().pos; prog.funcs.push_back(std::move(entry));
     }
     return prog;
-}
-
-// ---------- struct ----------
-StructDef Parser::parseStructDef() {
-    Token kw = next(); // 'struct'
-    if (peek().kind != TokKind::Ident) failAt("expected struct name");
-    std::string name = next().text;
-    if (isKeyword(name)) failAt("'" + name + "' is a keyword and cannot be used as a struct name");
-    StructDef sd;
-    sd.name = name;
-    sd.pos = kw.pos;
-    expect("{");
-    if (!at("}")) {
-        for (;;) {
-            if (peek().kind != TokKind::Ident || isKeyword(peek().text))
-                failAt("expected field name");
-            StructField f;
-            f.pos = peek().pos;
-            f.name = next().text;
-            expect(":");
-            f.typeAnn = parseTypeAnn();
-            sd.fields.push_back(f);
-            if (at(",")) { next(); if (at("}")) break; continue; }
-            break;
-        }
-    }
-    expect("}");
-    return sd;
 }
 
 // ---------- functions ----------
@@ -123,7 +98,8 @@ FuncDef Parser::parseFuncDef() {
     }
     if (at(":")) {
         next();
-        fd.returnTypeAnn = parseTypeAnn();
+        fd.returnTypeAnn = parseTypeSpec();
+        fd.hasReturnTypeAnn = true;
     }
     fd.body = parseBlock();
     return fd;
@@ -132,47 +108,162 @@ FuncDef Parser::parseFuncDef() {
 Param Parser::parseParam() {
     Param p;
     p.pos = peek().pos;
+    if (at("const")) { next(); p.isConst = true; p.pos = peek().pos; }
     if (peek().kind != TokKind::Ident || isKeyword(peek().text)) failAt("expected parameter name");
     p.name = next().text;
     if (at(":")) {
         next();
-        p.typeAnn = parseTypeAnn();
+        p.typeAnn = parseTypeSpec();
+        p.hasTypeAnn = true;
     }
+    if (eat("=")) failAt("default parameter values are not supported");
     return p;
 }
 
-std::string Parser::parseTypeAnn() {
-    // IDENT  |  IDENT< TYPE, ... >  |  any of those followed by '?' (optional)
-    if (peek().kind != TokKind::Ident || (isKeyword(peek().text) && peek().text != "function"))
+// ---------- type annotations ----------
+// Grammar:
+//   Type    := Postfix ('|' Postfix)*
+//   Postfix := Primary ('?' | '[]')*
+//   Primary := '(' Type ')' | 'function' '(' [Type (',' Type)* [', ...']] ')' [':' Type]
+//            | ('List'|'Array') '<' Type '>' | 'Map' '<' Type ',' Type '>'
+//            | Name ['<' Type (',' Type)* '>']
+// `Type?` normalizes to `Type|Nil`; `T[]` to `List<T>`. Names are
+// canonicalized case-insensitively (int->Int, boolean->Bool, number->Number,
+// string->String, ...); unknown names are rejected by the semantic checker.
+static std::string lowerAscii(std::string text) {
+    for (char& c : text) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return text;
+}
+
+TypeSpec Parser::parseTypeSpec() {
+    Pos start = peek().pos;
+    std::vector<TypeSpec> parts;
+    parts.push_back(parseTypePostfix());
+    while (at("|")) {
+        next();
+        parts.push_back(parseTypePostfix());
+    }
+    if (parts.size() == 1) return std::move(parts.front());
+    TypeSpec uni;
+    uni.kind = TypeSpec::Kind::Union;
+    uni.pos = start;
+    for (auto& part : parts) {
+        if (part.kind == TypeSpec::Kind::Union) {
+            for (auto& sub : part.args) uni.args.push_back(std::move(sub));
+        } else uni.args.push_back(std::move(part));
+    }
+    return uni;
+}
+
+TypeSpec Parser::parseTypePostfix() {
+    TypeSpec type = parseTypePrimary();
+    for (;;) {
+        if (at("?")) {
+            next();
+            TypeSpec uni;
+            uni.kind = TypeSpec::Kind::Union;
+            uni.pos = type.pos;
+            if (type.kind == TypeSpec::Kind::Union) uni.args = std::move(type.args);
+            else uni.args.push_back(std::move(type));
+            uni.args.push_back(TypeSpec::named("Nil", uni.pos));
+            type = std::move(uni);
+            continue;
+        }
+        if (at("[") && peekN(1).text == "]") {
+            next(); next();
+            TypeSpec list;
+            list.kind = TypeSpec::Kind::List;
+            list.pos = type.pos;
+            list.args.push_back(std::move(type));
+            type = std::move(list);
+            continue;
+        }
+        break;
+    }
+    return type;
+}
+
+TypeSpec Parser::parseTypePrimary() {
+    if (at("(")) {
+        next();
+        TypeSpec inner = parseTypeSpec();
+        expect(")");
+        return inner;
+    }
+    if (peek().kind != TokKind::Ident || peek().text == "in")
         failAt("expected a type name");
-    std::string name = next().text;
-    if (name == "function" && eat("(")) {
-        name += "(";
+    Token nameTok = next();
+    std::string lower = lowerAscii(nameTok.text);
+    auto genericArgs = [&]() {
+        std::vector<TypeSpec> args;
+        expect("<");
+        for (;;) {
+            args.push_back(parseTypeSpec());
+            if (!eat(",")) break;
+        }
+        expect(">");
+        return args;
+    };
+    if (lower == "function" && at("(")) {
+        next();
+        TypeSpec fn;
+        fn.kind = TypeSpec::Kind::Function;
+        fn.pos = nameTok.pos;
         if (!at(")")) {
             for (;;) {
-                if (peek().kind == TokKind::Ident || at("[")) name += parseTypeAnn();
-                else failAt("expected function parameter type");
+                if (eat("...")) { fn.variadic = true; break; }
+                fn.args.push_back(parseTypeSpec());
                 if (!eat(",")) break;
-                name += ",";
             }
         }
-        expect(")"); name += ")";
-        if (eat(":")) name += ":" + parseTypeAnn();
+        expect(")");
+        if (eat(":")) fn.returnType = std::make_shared<TypeSpec>(parseTypeSpec());
+        return fn;
     }
-    if (at("<")) {
-        next();
-        std::string inner;
-        int depth = 1;
-        while (depth > 0) {
-            if (peek().kind == TokKind::Eof) failAt("unterminated generic type annotation");
-            if (at("<")) depth++;
-            else if (at(">")) { depth--; if (depth == 0) { next(); break; } }
-            if (depth > 0) inner += next().text;
-        }
-        name = name + "<" + inner + ">";
+    if ((lower == "list" || lower == "array") && at("<")) {
+        TypeSpec t;
+        t.kind = TypeSpec::Kind::List;
+        t.pos = nameTok.pos;
+        t.args = genericArgs();
+        return t;
     }
-    if (at("?")) { next(); name += "?"; }
-    return name;
+    if (lower == "map" && at("<")) {
+        TypeSpec t;
+        t.kind = TypeSpec::Kind::Map;
+        t.pos = nameTok.pos;
+        t.args = genericArgs();
+        return t;
+    }
+    TypeSpec t;
+    t.pos = nameTok.pos;
+    if (lower == "any") {
+        t.kind = TypeSpec::Kind::Any;
+    } else if (lower == "int" || lower == "integer") {
+        t = TypeSpec::named("Int", nameTok.pos);
+    } else if (lower == "float") {
+        t = TypeSpec::named("Float", nameTok.pos);
+    } else if (lower == "number") {
+        t = TypeSpec::named("Number", nameTok.pos);
+    } else if (lower == "string") {
+        t = TypeSpec::named("String", nameTok.pos);
+    } else if (lower == "bool" || lower == "boolean") {
+        t = TypeSpec::named("Bool", nameTok.pos);
+    } else if (lower == "nil" || lower == "void") {
+        t = TypeSpec::named("Nil", nameTok.pos);
+    } else if (lower == "task") {
+        t = TypeSpec::named("Task", nameTok.pos);
+    } else if (lower == "list" || lower == "array") {
+        t.kind = TypeSpec::Kind::List;
+    } else if (lower == "map") {
+        t.kind = TypeSpec::Kind::Map;
+    } else if (lower == "function") {
+        t.kind = TypeSpec::Kind::Function;
+        t.bareFunction = true;
+    } else {
+        t = TypeSpec::named(nameTok.text, nameTok.pos);
+    }
+    if (at("<")) t.args = genericArgs();
+    return t;
 }
 
 // ---------- blocks & statements ----------
@@ -200,6 +291,8 @@ StmtPtr Parser::parseStmt() {
         if (kw == "let" || kw == "var") failAt(t, "declaration keywords 'let' and 'var' are not used; assign directly with 'name = value'");
         if (kw == "end" || kw == "then" || kw == "do" || kw == "elseif")
             failAt(t, "Lua-style block syntax is not supported; use brace-delimited blocks");
+        if (kw == "struct") failAt(t, structRemovedMsg);
+        if (kw == "const") { next(); return parseConstStmt(t.pos); }
         if (kw == "try") { next(); return parseTryStmt(t.pos); }
         if (kw == "if") { next(); return parseIfStmt(t.pos); }
         if (kw == "while") { next(); return parseWhileStmt(t.pos); }
@@ -224,14 +317,16 @@ StmtPtr Parser::parseStmt() {
         size_t save = pos_;
         std::string name = next().text;
         next(); // ':'
-        std::string ann;
-        try { ann = parseTypeAnn(); } catch (CompileError&) { ann.clear(); pos_ = save; }
-        if (!ann.empty() && at("=")) {
+        TypeSpec ann;
+        bool ok = true;
+        try { ann = parseTypeSpec(); } catch (CompileError&) { ok = false; pos_ = save; }
+        if (ok && at("=")) {
             next();
             auto target = makeExpr(ExprKind::Ident, t.pos);
             target->name = name;
             auto stmt = parseAssign(std::move(target), "=", t.pos);
-            stmt->typeAnn = ann;
+            stmt->typeAnn = std::move(ann);
+            stmt->hasTypeAnn = true;
             return stmt;
         }
         pos_ = save;
@@ -248,6 +343,33 @@ StmtPtr Parser::parseStmt() {
     return stmt;
 }
 
+/* const binding: `const name [: Type] = value` or `const [a, b] = expr`.
+   A const binding may not be reassigned (checked semantically) and its
+   value is deep-frozen at runtime, which lets the compiler fold reads of
+   constant scalars and immutable container fields. */
+StmtPtr Parser::parseConstStmt(Pos pos) {
+    if (at("[")) return parseDestructureStmt(pos, true);
+    if (peek().kind != TokKind::Ident || isKeyword(peek().text))
+        failAt("expected a name after 'const' (or a destructuring pattern like 'const [a, b] = pair')");
+    std::string name = next().text;
+    TypeSpec ann;
+    bool hasAnn = false;
+    if (at(":")) {
+        next();
+        ann = parseTypeSpec();
+        hasAnn = true;
+    }
+    if (!at("=")) failAt("const binding '" + name + "' requires an initializer ('const " + name + " = value')");
+    next();
+    auto target = makeExpr(ExprKind::Ident, pos);
+    target->name = name;
+    auto stmt = parseAssign(std::move(target), "=", pos);
+    stmt->isConst = true;
+    stmt->typeAnn = std::move(ann);
+    stmt->hasTypeAnn = hasAnn;
+    return stmt;
+}
+
 StmtPtr Parser::parseAssign(ExprPtr target, const std::string& op, Pos start) {
     bool isVarLike = target->kind == ExprKind::Ident ||
                      target->kind == ExprKind::Field ||
@@ -261,8 +383,9 @@ StmtPtr Parser::parseAssign(ExprPtr target, const std::string& op, Pos start) {
     return stmt;
 }
 
-StmtPtr Parser::parseDestructureStmt(Pos pos) {
+StmtPtr Parser::parseDestructureStmt(Pos pos, bool isConst) {
     auto stmt = std::make_unique<Stmt>(StmtKind::Destructure, pos);
+    stmt->isConst = isConst;
     expect("[");
     if (!at("]")) for (;;) {
         if (peek().kind != TokKind::Ident || isKeyword(peek().text)) failAt("expected name in destructuring pattern");
@@ -274,6 +397,37 @@ StmtPtr Parser::parseDestructureStmt(Pos pos) {
     expect("=");
     stmt->expr = parseExpr();
     return stmt;
+}
+
+/* True when the tokens at `at` form `[name, name, ...] =`. A multi-name
+   pattern can never be a valid index expression (indexes have no top-level
+   commas), so it always ends the current postfix chain; a single-name
+   pattern is ambiguous with `arr[name] = value` and only ends the chain
+   when the '[' starts a new line (a fresh statement). This is what makes
+   destructuring statements work after any preceding expression statement:
+   `pair = [1, 2]` newline `[a, b] = pair` no longer parses the second '['
+   as indexing into the array literal. */
+bool Parser::looksLikeDestructure(size_t at, bool allowSingle, size_t& after) const {
+    after = at;
+    auto tok = [&](size_t i) -> const Token& {
+        return tokens_[i < tokens_.size() ? i : tokens_.size() - 1];
+    };
+    if (tok(at).text != "[") return false;
+    size_t i = at + 1;
+    int names = 0;
+    for (;;) {
+        if (tok(i).kind != TokKind::Ident || isKeyword(tok(i).text)) return false;
+        names++;
+        i++;
+        if (tok(i).text == ",") { i++; continue; }
+        break;
+    }
+    if (names == 0 || tok(i).text != "]") return false;
+    i++;
+    if (tok(i).text != "=") return false;
+    if (names < 2 && !allowSingle) return false;
+    after = i;
+    return true;
 }
 
 StmtPtr Parser::parseIfStmt(Pos pos) {
@@ -527,6 +681,10 @@ ExprPtr Parser::parsePostfix() {
             continue;
         }
         if (at("[")) {
+            size_t after = pos_;
+            if (looksLikeDestructure(pos_, false, after)) break;
+            if (pos_ > 0 && tokens_[pos_].pos.line != tokens_[pos_ - 1].pos.line &&
+                looksLikeDestructure(pos_, true, after)) break;
             next();
             auto idx = makeExpr(ExprKind::Index, expr->pos);
             idx->a = std::move(expr);
@@ -588,10 +746,11 @@ ExprPtr Parser::parseAtom() {
         }
         if(t.text=="nil"||t.text=="null"){next();return makeExpr(ExprKind::NilLit,t.pos);}
         if (isKeyword(t.text)) failAt("expected expression, found keyword '" + t.text + "'");
-        // struct literal: Name { ... }
+        // Struct literals were removed: `Name { ... }` is a migration error
+        // with a pointer to map literals (in control-flow headers the '{'
+        // opens the body block, so it is not an error there).
         if (!noStructLit_ && peekN(1).text == "{") {
-            next();
-            return parseStructLit(t);
+            failAt(t, "struct literals have been removed; use a map literal instead, e.g. {x: 1, y: 2} (declare it `const` for an immutable value)");
         }
         next();
         auto e = makeExpr(ExprKind::Ident, t.pos);
@@ -675,12 +834,14 @@ ExprPtr Parser::parseMapLit() {
 ExprPtr Parser::parseFunctionExpr() {
     Token token=expect("function");auto fn=std::make_shared<FuncDef>();fn->name="__anonymous";fn->pos=token.pos;
     if(eat("(")){if(!at(")"))for(;;){if(eat("...")){fn->variadic=true;break;}fn->params.push_back(parseParam());if(eat(","))continue;break;}expect(")");}
+    if(at(":")){next();fn->returnTypeAnn=parseTypeSpec();fn->hasReturnTypeAnn=true;}
     fn->body = parseBlock();
     auto e=makeExpr(ExprKind::FunctionLit,token.pos);e->function=std::move(fn);return e;
 }
 
 bool Parser::startsArrowFunction() const {
     if (peek().kind == TokKind::Ident && peekN(1).text == "=>") return true;
+    if (at("const") && peekN(1).kind == TokKind::Ident && peekN(2).text == "=>") return true;
     if (!at("(")) return false;
     size_t i = pos_ + 1;
     int depth = 1;
@@ -694,40 +855,18 @@ bool Parser::startsArrowFunction() const {
 
 ExprPtr Parser::parseArrowFunction() {
     Pos start=peek().pos;auto fn=std::make_shared<FuncDef>();fn->name="__arrow";fn->pos=start;
-    if (peek().kind==TokKind::Ident) { Param p;p.pos=peek().pos;p.name=next().text;fn->params.push_back(p); }
+    if (at("const")) { auto cp=parseParam(); fn->params.push_back(cp); }
+    else if (peek().kind==TokKind::Ident) { Param p;p.pos=peek().pos;p.name=next().text;fn->params.push_back(p); }
     else {
         expect("(");
         if(!at(")"))for(;;){fn->params.push_back(parseParam());if(!eat(","))break;}
         expect(")");
     }
+    if(at(":")){next();fn->returnTypeAnn=parseTypeSpec();fn->hasReturnTypeAnn=true;}
     expect("=>");
     if(at("{"))fn->body=parseBlock();
     else {auto ret=std::make_unique<Stmt>(StmtKind::Return,peek().pos);ret->expr=parseExpr();fn->body.push_back(std::move(ret));}
     auto e=makeExpr(ExprKind::FunctionLit,start);e->function=std::move(fn);return e;
-}
-
-ExprPtr Parser::parseStructLit(const Token& nameToken) {
-    auto lit = makeExpr(ExprKind::StructLit, nameToken.pos);
-    lit->name = nameToken.text;
-    expect("{");
-    if (!at("}")) {
-        for (;;) {
-            if (peek().kind != TokKind::Ident || isKeyword(peek().text)) failAt("expected field name");
-            std::string fieldName = next().text;
-            expect(":");
-            auto value = parseExpr();
-            lit->fieldNames.push_back(fieldName);
-            lit->args.push_back(std::move(value));
-            if (at(",")) {
-                next();
-                if (at("}")) break;  // trailing comma
-                continue;
-            }
-            break;
-        }
-    }
-    expect("}");
-    return lit;
 }
 
 std::string Parser::decodeStringPart(const std::string& raw) {

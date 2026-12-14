@@ -61,7 +61,17 @@ private:
     int stringCounter_ = 0;
     std::string fnMark_;
     bool armFlow_ = false;       /* resource-stack mark at the current function entry */
-    std::string fnReturnType_; /* type annotation on the current function ("" = none) */
+    std::string fnReturnType_; /* return annotation descriptor of the current function ("" = none) */
+    /* Compile-time literal facts for the function being emitted: value of a
+       `const` (or provably never-mutated) integer binding, integer fields of
+       an immutable map literal, elements of an immutable integer list
+       literal, and lengths of immutable list/map/string literals. Reads of
+       these facts fold to constants, the same treatment struct fields used
+       to get. */
+    std::map<std::string, long long> constIntValues_;
+    std::map<std::string, std::map<std::string, long long>> literalMapIntFields_;
+    std::map<std::string, std::vector<long long>> literalListIntValues_;
+    std::map<std::string, long long> literalLengths_;
 
     void collectFunctions();
     void prepareInlineIntFunctions();
@@ -69,6 +79,8 @@ private:
     void collectExpr(const Expr& expr);
     void collectStmts(const std::vector<StmtPtr>& stmts);
     std::string emitFunction(const FuncDef& fn);
+    void discoverLiteralFacts(const FuncDef& fn);
+    bool constIntExprValue(const Expr& e, long long& out) const;
     void discoverNativeIntLocals(const FuncDef& fn);
     void discoverNativeValueLocals(const FuncDef& fn);
     void discoverStringBuilders(const FuncDef& fn);
@@ -104,6 +116,7 @@ private:
     bool needsChildEnvironment(const std::vector<StmtPtr>& stmts) const;
     bool canReuseIterationEnvironment(const std::vector<StmtPtr>& stmts, const std::string& first, const std::string& second) const;
     void emitTypeCheck(const std::string& value, const std::string& descriptor);
+    void emitStmtTypeCheck(const Stmt& stmt, const std::string& value);
     void releaseStringBuilders();
     std::string expr(const Expr& expr, const std::string& env);
     std::string comprehension(const Expr& expr, const std::string& env);

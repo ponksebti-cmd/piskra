@@ -189,6 +189,7 @@ static PValue *cell_get_borrowed(PCell *cell);
 static void map_set_value(PValue *m, PValue *key, PValue *value);
 static void raise_value_owned(PValue *error);
 static void raise_error(long type, const char *message);
+static void check_not_frozen(PValue *v);
 static void string_append_raw(PValue *s, const char *data, long len);
 static long string_size(PValue *v);
 static const char *string_data(PValue *v);
@@ -538,6 +539,9 @@ static void free_value_payload(PValue *v, DestroyWork *w) {
                 free(e);
                 e = next;
             }
+            free(v->mapBuckets);
+            v->mapBuckets = NULL;
+            v->mapBucketCount = 0;
             if (v->as.map.viewEnv) release_env_into(v->as.map.viewEnv, w);
             break;
         }
@@ -971,6 +975,7 @@ static void string_append_raw(PValue *s, const char *data, long len) {
    the shared string object, so every alias observes the same content. */
 void p_string_append_inplace(PValue *s, PValue *text) {
     if (!s || s->tag != V_STRING) return;
+    check_not_frozen(s);
     PValue *t = text && text->tag == V_REF ? cell_get_borrowed(text->as.reference.cell) : text;
     if (t == s) return;
     PValue *piece = to_string_fresh(t);
@@ -1166,11 +1171,143 @@ PValue *p_shift_right(PValue *a, PValue *b) {
     return own(raw_int(integer(a) >> n));
 }
 
+/* Structural equality for lists/maps, computed iteratively with an
+   explicit worklist. Pairs already being compared are remembered, so
+   cyclic structures terminate (coinductive semantics: a pair assumed equal
+   while its children are checked) and shared substructures are compared
+   only once. Scalars keep their fast paths in equal() below and never
+   reach this function. */
+typedef struct { PValue *a, *b; } EqPair;
+typedef struct {
+    EqPair *todo; size_t todoLen, todoCap;
+    EqPair *seen; size_t seenLen, seenCap;
+} EqWork;
+static void eq_push(EqWork *w, PValue *a, PValue *b) {
+    for (size_t i = 0; i < w->seenLen; i++)
+        if (w->seen[i].a == a && w->seen[i].b == b) return;
+    if (w->seenLen == w->seenCap) {
+        w->seenCap = w->seenCap ? w->seenCap * 2 : 16;
+        w->seen = (EqPair *)xrealloc(w->seen, w->seenCap * sizeof(EqPair));
+    }
+    w->seen[w->seenLen].a = a; w->seen[w->seenLen].b = b; w->seenLen++;
+    if (w->todoLen == w->todoCap) {
+        w->todoCap = w->todoCap ? w->todoCap * 2 : 16;
+        w->todo = (EqPair *)xrealloc(w->todo, w->todoCap * sizeof(EqPair));
+    }
+    w->todo[w->todoLen].a = a; w->todo[w->todoLen].b = b; w->todoLen++;
+}
+static PValue *eq_deref(PValue *v) {
+    if (v && v->tag == V_REF) v = cell_get_borrowed(v->as.reference.cell);
+    return v ? v : p_nil();
+}
+/* Compare a raw integer (from a packed integer-only list) with a boxed
+   value under the usual numeric equality rules. */
+static int eq_int_vs_value(long long raw, PValue *v) {
+    v = eq_deref(v);
+    if (v->tag == V_INT) return v->as.integer == raw;
+    if (v->tag == V_FLOAT) return (double)raw == v->as.real;
+    return 0;
+}
+static int structural_equal(PValue *a, PValue *b) {
+    EqWork w;
+    memset(&w, 0, sizeof(w));
+    int result = 1;
+    eq_push(&w, a, b);
+    while (w.todoLen && result) {
+        EqPair cur = w.todo[--w.todoLen];
+        PValue *x = eq_deref(cur.a), *y = eq_deref(cur.b);
+        if (x == y) continue;
+        if ((x->tag == V_INT || x->tag == V_FLOAT) && (y->tag == V_INT || y->tag == V_FLOAT)) {
+            if (number(x) != number(y)) result = 0;
+            continue;
+        }
+        if (x->tag != y->tag) { result = 0; break; }
+        switch (x->tag) {
+            case V_STRING:
+                if (x->as.string.len != y->as.string.len ||
+                    memcmp(x->as.string.data, y->as.string.data, (size_t)x->as.string.len) != 0) result = 0;
+                break;
+            case V_BOOL:
+                if (x->as.boolean != y->as.boolean) result = 0;
+                break;
+            case V_NIL:
+                break;
+            case V_LIST: {
+                if (x->as.list.len != y->as.list.len) { result = 0; break; }
+                if (x->as.list.integerOnly && y->as.list.integerOnly) {
+                    for (size_t i = 0; i < x->as.list.len; i++)
+                        if (list_load_int(x, i) != list_load_int(y, i)) { result = 0; break; }
+                    break;
+                }
+                for (size_t i = 0; i < x->as.list.len && result; i++) {
+                    int xRaw = x->as.list.integerOnly, yRaw = y->as.list.integerOnly;
+                    if (xRaw && yRaw) {
+                        if (list_load_int(x, i) != list_load_int(y, i)) result = 0;
+                    } else if (xRaw) {
+                        if (!eq_int_vs_value(list_load_int(x, i), y->as.list.items[i])) result = 0;
+                    } else if (yRaw) {
+                        if (!eq_int_vs_value(list_load_int(y, i), x->as.list.items[i])) result = 0;
+                    } else {
+                        eq_push(&w, x->as.list.items[i], y->as.list.items[i]);
+                    }
+                }
+                break;
+            }
+            case V_MAP: {
+                long long nx = x->as.map.viewEnv ? env_visible_count(x->as.map.viewEnv)
+                                                  : (long long)x->as.map.len;
+                long long ny = y->as.map.viewEnv ? env_visible_count(y->as.map.viewEnv)
+                                                  : (long long)y->as.map.len;
+                if (nx != ny) { result = 0; break; }
+                if (!x->as.map.viewEnv && !y->as.map.viewEnv) {
+                    for (Entry *e = x->as.map.first; e && result; e = e->next) {
+                        Entry *f = map_find_key(y, e->keyValue);
+                        if (!f) result = 0;
+                        else eq_push(&w, e->value, f->value);
+                    }
+                } else if (!x->as.map.viewEnv) {
+                    /* Plain x against a globals view y: env keys are strings. */
+                    for (Entry *e = x->as.map.first; e && result; e = e->next) {
+                        PValue *kv = eq_deref(e->keyValue);
+                        if (kv->tag != V_STRING) { result = 0; break; }
+                        PValue *yv = env_get_borrowed(y->as.map.viewEnv, string_data(kv));
+                        if (!yv) result = 0;
+                        else eq_push(&w, e->value, yv);
+                    }
+                } else {
+                    for (long long i = 0; i < nx && result; i++) {
+                        EnvEntry *ee = env_visible_entry(x->as.map.viewEnv, i);
+                        if (!ee) continue;
+                        PValue *xv = env_get_borrowed(x->as.map.viewEnv, ee->key);
+                        PValue *yv;
+                        if (y->as.map.viewEnv) {
+                            yv = env_get_borrowed(y->as.map.viewEnv, ee->key);
+                        } else {
+                            Entry *f = map_find_string(y, ee->key);
+                            yv = f ? f->value : NULL;
+                        }
+                        if (!yv) result = 0;
+                        else eq_push(&w, xv, yv);
+                    }
+                }
+                break;
+            }
+            default:
+                result = 0; /* functions/tasks: identity only (handled above) */
+                break;
+        }
+    }
+    free(w.todo);
+    free(w.seen);
+    return result;
+}
 static int equal(PValue *a, PValue *b) {
     if (!a) a = p_nil();
     if (!b) b = p_nil();
     if (a->tag == V_REF) a = cell_get_borrowed(a->as.reference.cell);
     if (b->tag == V_REF) b = cell_get_borrowed(b->as.reference.cell);
+    if (!a) a = p_nil();
+    if (!b) b = p_nil();
     if (a == b) return 1;
     if ((a->tag == V_INT || a->tag == V_FLOAT) && (b->tag == V_INT || b->tag == V_FLOAT))
         return number(a) == number(b);
@@ -1180,6 +1317,8 @@ static int equal(PValue *a, PValue *b) {
         return memcmp(a->as.string.data, b->as.string.data, (size_t)a->as.string.len) == 0;
     }
     if (a->tag == V_BOOL) return a->as.boolean == b->as.boolean;
+    if (a->tag == V_LIST || a->tag == V_MAP) return structural_equal(a, b);
+    if (a->tag == V_NIL) return 1;
     return 0;
 }
 PValue *p_cmp(PValue *a, PValue *b, long op) {
@@ -1495,16 +1634,140 @@ PValue *p_error_types(void) {
 /* ============================ maps ============================ */
 /* Internal helpers here always return OWNED, UNREGISTERED references (or
    immortal singletons). Exported p_* entry points wrap them with own(). */
+/* ============================ map hashing ============================ */
+/* Insertion-ordered hash map: entries are chained through Entry.next in
+   insertion order (the iteration order, unchanged) and simultaneously
+   through Entry.hashNext in a power-of-two bucket table. Lookups hash the
+   key and scan a single bucket. The one hard invariant: equal keys hash
+   equal. Numerics hash through their double value (matching equal()'s
+   number() comparison, with -0.0 normalized); containers hash
+   structurally with a depth cap, which terminates on cyclic keys and is
+   still a pure function of the (possibly infinite) unfolding, so
+   coinductively equal keys hash equal. */
+static unsigned long long hash_mix(unsigned long long x) {
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27; x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return x;
+}
+static unsigned long long hash_number_value(double d) {
+    if (d == 0) d = 0; /* normalize -0.0 */
+    unsigned long long bits;
+    memcpy(&bits, &d, sizeof(bits));
+    return hash_mix(bits ^ 0x4E554DULL);
+}
+static unsigned long long hash_bytes(const char *data, long len) {
+    unsigned long long h = 1469598103934665603ULL; /* FNV-1a offset basis */
+    for (long i = 0; i < len; i++) { h ^= (unsigned char)data[i]; h *= 1099511628211ULL; }
+    return h ^ hash_mix((unsigned long long)len + 0x9E3779B97F4A7C15ULL);
+}
+#define VALUE_HASH_MAX_DEPTH 64
+static unsigned long long value_hash(PValue *v, int depth) {
+    if (!v) v = p_nil();
+    if (v->tag == V_REF) v = cell_get_borrowed(v->as.reference.cell);
+    if (!v) v = p_nil();
+    switch (v->tag) {
+        case V_INT: case V_FLOAT:
+            return hash_number_value(number(v));
+        case V_STRING:
+            return hash_bytes(string_data(v), string_size(v)) ^ 0x535452ULL;
+        case V_BOOL:
+            return hash_mix(v->as.boolean ? 0xB001ULL : 0xB002ULL);
+        case V_NIL:
+            return 0x1111ULL;
+        case V_LIST: {
+            unsigned long long h = hash_mix((unsigned long long)v->as.list.len ^ 0x1215ULL);
+            if (depth <= 0) return h;
+            if (v->as.list.integerOnly) {
+                for (size_t i = 0; i < v->as.list.len; i++)
+                    h = hash_mix(h ^ hash_number_value((double)list_load_int(v, i)));
+            } else {
+                for (size_t i = 0; i < v->as.list.len; i++)
+                    h = hash_mix(h ^ value_hash(v->as.list.items[i], depth - 1));
+            }
+            return h;
+        }
+        case V_MAP: {
+            unsigned long long h;
+            if (v->as.map.viewEnv) {
+                long long n = env_visible_count(v->as.map.viewEnv);
+                h = hash_mix((unsigned long long)n ^ 0x4D4150ULL);
+                if (depth <= 0) return h;
+                for (long long i = 0; i < n; i++) {
+                    EnvEntry *e = env_visible_entry(v->as.map.viewEnv, i);
+                    if (!e) continue;
+                    unsigned long long eh = hash_bytes(e->key, (long)strlen(e->key)) ^
+                        hash_mix(value_hash(env_get_borrowed(v->as.map.viewEnv, e->key), depth - 1));
+                    h += eh; /* commutative: map equality ignores order */
+                }
+                return h;
+            }
+            h = hash_mix((unsigned long long)v->as.map.len ^ 0x4D4150ULL);
+            if (depth <= 0) return h;
+            for (Entry *e = v->as.map.first; e; e = e->next) {
+                unsigned long long eh = value_hash(e->keyValue, depth - 1) ^
+                    hash_mix(value_hash(e->value, depth - 1) + 0x9E3779B97F4A7C15ULL);
+                h += eh; /* commutative: map equality ignores order */
+            }
+            return h;
+        }
+        default: /* functions, tasks: identity hash, matching identity equality */
+            return hash_mix((unsigned long long)(uintptr_t)v ^ 0xF0C7ULL);
+    }
+}
+static void map_bucket_insert(PValue *m, Entry *e) {
+    size_t idx = (size_t)e->hash & (m->mapBucketCount - 1);
+    e->hashNext = m->mapBuckets[idx];
+    m->mapBuckets[idx] = e;
+}
+static void map_bucket_remove(PValue *m, Entry *e) {
+    if (!m->mapBuckets) return;
+    size_t idx = (size_t)e->hash & (m->mapBucketCount - 1);
+    Entry **link = &m->mapBuckets[idx];
+    while (*link) {
+        if (*link == e) { *link = e->hashNext; return; }
+        link = &(*link)->hashNext;
+    }
+}
+static void map_buckets_grow(PValue *m) {
+    size_t nc = m->mapBucketCount ? m->mapBucketCount * 2 : 16;
+    Entry **nb = (Entry **)xcalloc(nc, sizeof(Entry *));
+    for (Entry *e = m->as.map.first; e; e = e->next) {
+        size_t idx = (size_t)e->hash & (nc - 1);
+        e->hashNext = nb[idx];
+        nb[idx] = e;
+    }
+    free(m->mapBuckets);
+    m->mapBuckets = nb;
+    m->mapBucketCount = nc;
+}
 static Entry *map_find_key(PValue *m, PValue *key) {
+    if (m->mapBuckets) {
+        unsigned long long h = value_hash(key, VALUE_HASH_MAX_DEPTH);
+        for (Entry *e = m->mapBuckets[h & (m->mapBucketCount - 1)]; e; e = e->hashNext)
+            if (e->hash == h && (e->keyValue == key || equal(e->keyValue, key))) return e;
+        return NULL;
+    }
     for (Entry *e = m->as.map.first; e; e = e->next)
         if (e->keyValue == key || equal(e->keyValue, key)) return e;
     return NULL;
 }
 static Entry *map_find_string(PValue *m, const char *key) {
+    long klen = (long)strlen(key);
+    if (m->mapBuckets) {
+        unsigned long long h = hash_bytes(key, klen) ^ 0x535452ULL;
+        for (Entry *e = m->mapBuckets[h & (m->mapBucketCount - 1)]; e; e = e->hashNext) {
+            PValue *kv = e->keyValue;
+            if (e->hash == h && kv && kv->tag == V_STRING && kv->as.string.len == klen &&
+                memcmp(kv->as.string.data, key, (size_t)klen) == 0)
+                return e;
+        }
+        return NULL;
+    }
     for (Entry *e = m->as.map.first; e; e = e->next) {
         PValue *kv = e->keyValue;
-        if (kv && kv->tag == V_STRING && kv->as.string.len == (long)strlen(key) &&
-            memcmp(kv->as.string.data, key, (size_t)kv->as.string.len) == 0)
+        if (kv && kv->tag == V_STRING && kv->as.string.len == klen &&
+            memcmp(kv->as.string.data, key, (size_t)klen) == 0)
             return e;
     }
     return NULL;
@@ -1516,6 +1779,7 @@ static void map_set_value(PValue *m, PValue *key, PValue *value) {
     if (key->tag == V_NIL) { raise_error(P_ERR_TYPE, "nil cannot be a map key"); return; }
     value = value ? value : p_nil();
     if (value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
+    check_not_frozen(m); /* before P_LOCK: raising must not strand the lock */
     P_LOCK(valueMutex);
     if (m->as.map.viewEnv) {
         if (key->tag != V_STRING) {
@@ -1542,17 +1806,32 @@ static void map_set_value(PValue *m, PValue *key, PValue *value) {
     e->keyValue = p_retain(key);
     e->value = p_retain(value);
     e->next = NULL;
+    e->hash = value_hash(key, VALUE_HASH_MAX_DEPTH);
+    /* Allocate the initial bucket table BEFORE linking e into the
+       insertion list: grow() rebuilds chains from that list, so linking
+       first would chain e twice (e->hashNext = e). */
+    if (!m->mapBuckets) map_buckets_grow(m);
     if (m->as.map.last) m->as.map.last->next = e;
     else m->as.map.first = e;
     m->as.map.last = e;
     m->as.map.len++;
     m->as.map.gen++;
+    map_bucket_insert(m, e);
+    if (m->as.map.len > m->mapBucketCount * 2) map_buckets_grow(m);
     P_UNLOCK(valueMutex);
 }
 static void map_set_string(PValue *m, const char *key, PValue *value) {
     PValue *k = raw_string(key);
     map_set_value(m, k, value);
     p_release(k);
+}
+
+/* Mutation guard for deep-frozen const values. Raises (never returns) so
+   callers can check before taking locks or touching storage. Fresh
+   internal containers are never frozen, so internal construction paths
+   (error maps, copies, merges, sort output) are unaffected. */
+static void check_not_frozen(PValue *v) {
+    if (v && v->frozen) raise_error(P_ERR_TYPE, "cannot mutate a const value");
 }
 
 /* ============================ lists ============================ */
@@ -1634,6 +1913,7 @@ static void list_promote(PValue *list) {
 }
 static void list_add_impl(PValue *list, PValue *value) {
     if (!list || list->tag != V_LIST) { raise_error(P_ERR_TYPE, "add expects a list"); return; }
+    check_not_frozen(list);
     if (value && value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
     value = value ? value : p_nil();
     P_LOCK(valueMutex);
@@ -1652,6 +1932,7 @@ static void list_add_impl(PValue *list, PValue *value) {
 /* Append a raw integer element without boxing it. */
 static void list_add_long(PValue *list, long long v) {
     if (!list || list->tag != V_LIST) return;
+    check_not_frozen(list);
     P_LOCK(valueMutex);
     if (list->as.list.integerOnly) {
         list_ensure_width(list, v);
@@ -1667,6 +1948,7 @@ static void list_add_long(PValue *list, long long v) {
 void p_list_add(PValue *list, PValue *value) { list_add_impl(list, value); }
 PValue *p_list_push_int(PValue *list, long long value) {
     if (!list || list->tag != V_LIST) { raise_error(P_ERR_TYPE, "add expects a list"); return p_nil(); }
+    check_not_frozen(list);
     P_LOCK(valueMutex);
     if (list->as.list.integerOnly) {
         list_ensure_width(list, value);
@@ -1698,6 +1980,7 @@ static PValue *list_get_fresh(PValue *l, long long i) {
 }
 PValue *p_list_pop(PValue *list) {
     if (!list || list->tag != V_LIST) return p_nil();
+    check_not_frozen(list);
     P_LOCK(valueMutex);
     if (!list->as.list.len) { P_UNLOCK(valueMutex); return p_nil(); }
     size_t last = list->as.list.len;
@@ -1716,6 +1999,7 @@ PValue *p_list_pop(PValue *list) {
 }
 static void list_remove_at(PValue *l, long long index) {
     if (!l || l->tag != V_LIST) return;
+    check_not_frozen(l);
     P_LOCK(valueMutex);
     if (index < 1 || (size_t)index > l->as.list.len) { P_UNLOCK(valueMutex); return; }
     size_t at = (size_t)index - 1, n = l->as.list.len - 1;
@@ -1841,6 +2125,7 @@ void p_index_set(PValue *c, PValue *key, PValue *value) {
     if (c->tag == V_REF) c = cell_get_borrowed(c->as.reference.cell);
     if (key && key->tag == V_REF) key = cell_get_borrowed(key->as.reference.cell);
     if (value && value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
+    if (c->tag == V_LIST || c->tag == V_MAP || c->tag == V_STRING) check_not_frozen(c);
     if (c->tag == V_MAP) { map_set_value(c, key, value); return; }
     if (c->tag == V_STRING) {
         long long i = integer(key);
@@ -1889,6 +2174,7 @@ void p_index_set_int(PValue *c, long long key, long long value) {
     if (!c) return;
     PValue *container = p_deref(c);
     if (container && container->tag == V_LIST) {
+        check_not_frozen(container);
         P_LOCK(valueMutex);
         if (key == (long long)container->as.list.len + 1) {
             P_UNLOCK(valueMutex);
@@ -1924,6 +2210,7 @@ void p_index_set_string(PValue *c, const char *key, PValue *value) {
     if (c->tag == V_REF) c = cell_get_borrowed(c->as.reference.cell);
     if (value && value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
     if (c && c->tag == V_MAP && key) {
+        check_not_frozen(c);
         if (c->as.map.viewEnv) { env_store(c->as.map.viewEnv, key, value, 0, 1); return; }
         P_LOCK(valueMutex);
         Entry *entry = map_find_string(c, key);
@@ -1947,7 +2234,7 @@ void p_index_add_string(PValue *container, const char *key, PValue *delta, long 
     if (!p_locks_active && container && key) {
         PValue *c = p_deref(container);
         PValue *d = p_deref(delta);
-        if (c && c->tag == V_MAP && !c->as.map.viewEnv && d && d->tag == V_INT) {
+        if (c && c->tag == V_MAP && !c->as.map.viewEnv && !c->frozen && d && d->tag == V_INT) {
             P_LOCK(valueMutex);
             Entry *entry = map_find_string(c, key);
             /* rc == 1: the map entry is the sole owner of this integer
@@ -1957,7 +2244,7 @@ void p_index_add_string(PValue *container, const char *key, PValue *delta, long 
                make rc > 1. The entry pointer and value pointer stay the
                same, so inline caches keyed on (map, entry, gen) remain
                valid and read the updated integer field. */
-            if (entry && entry->value && entry->value->tag == V_INT && entry->value->rc == 1) {
+            if (entry && entry->value && entry->value->tag == V_INT && entry->value->rc == 1 && !entry->value->frozen) {
                 unsigned long long result = (unsigned long long)entry->value->as.integer +
                     (subtract ? 0ULL - (unsigned long long)d->as.integer
                               : (unsigned long long)d->as.integer);
@@ -1979,10 +2266,10 @@ void p_index_add_string_len(PValue *container, const char *key, PValue *value, l
     long long len = p_count(value);
     if (!p_locks_active && container && key) {
         PValue *c = p_deref(container);
-        if (c && c->tag == V_MAP && !c->as.map.viewEnv) {
+        if (c && c->tag == V_MAP && !c->as.map.viewEnv && !c->frozen) {
             P_LOCK(valueMutex);
             Entry *entry = map_find_string(c, key);
-            if (entry && entry->value && entry->value->tag == V_INT && entry->value->rc == 1) {
+            if (entry && entry->value && entry->value->tag == V_INT && entry->value->rc == 1 && !entry->value->frozen) {
                 unsigned long long result = (unsigned long long)entry->value->as.integer +
                     (subtract ? 0ULL - (unsigned long long)len : (unsigned long long)len);
                 entry->value->as.integer = (long long)result;
@@ -2003,6 +2290,7 @@ void p_index_add_string_len(PValue *container, const char *key, PValue *value, l
 void p_field_set(PValue *c, const char *key, PValue *value) {
     if (value && value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
     if (!c || c->tag != V_MAP) { raise_error(P_ERR_TYPE, "field assignment expects a map"); return; }
+    check_not_frozen(c);
     if (c->as.map.viewEnv) {
         env_store(c->as.map.viewEnv, key, value, 0, 0);
         return;
@@ -2038,6 +2326,7 @@ PValue *p_method(PValue *r, const char *name, long argc, PValue **argv) {
             return own(p_retain(recv));
         }
         if (!strcmp(name, "insert")) {
+            check_not_frozen(recv);
             if (argc >= 2) {
                 long long i = integer(argv[0]);
                 if (i < 1) i = 1;
@@ -2091,6 +2380,7 @@ PValue *p_method(PValue *r, const char *name, long argc, PValue **argv) {
         }
     }
     if (recv->tag == V_MAP && !strcmp(name, "remove")) {
+        check_not_frozen(recv);
         if (argc > 0) {
             PValue *key = p_deref(argv[0]);
             P_LOCK(valueMutex);
@@ -2103,6 +2393,7 @@ PValue *p_method(PValue *r, const char *name, long argc, PValue **argv) {
                     if (recv->as.map.last == e) recv->as.map.last = prev;
                     recv->as.map.len--;
                     recv->as.map.gen++;
+                    map_bucket_remove(recv, e);
                     P_UNLOCK(valueMutex);
                     p_release(e->keyValue);
                     p_release(e->value);
@@ -2746,6 +3037,42 @@ static void check_descriptor(PValue *value, const char *desc) {
 }
 void p_check_type(PValue *value, const char *descriptor) { check_descriptor(p_deref(value), descriptor); }
 
+/* Deep-freeze: mark `value` and every list/map/string reachable from it as
+   immutable. Iterative (explicit worklist) so deeply nested const values
+   cannot overflow the C stack; the frozen flag doubles as the visited
+   marker, so cyclic structures terminate. References are never followed:
+   freezing through a by-ref parameter would freeze the caller's variable.
+   Globals-view maps are flagged but not descended into (their entries are
+   live environment cells, not owned contents). */
+void p_freeze(PValue *value) {
+    if (!value || value->rc < 0) return; /* immortal singletons need no flag */
+    PValue **stack = NULL;
+    size_t len = 0, cap = 0;
+    if (len == cap) { cap = cap ? cap * 2 : 64; stack = (PValue **)xrealloc(stack, cap * sizeof(PValue *)); }
+    stack[len++] = value;
+    while (len) {
+        PValue *v = stack[--len];
+        if (!v || v->rc < 0 || v->frozen) continue;
+        if (v->tag == V_REF) continue;
+        v->frozen = 1;
+        if (v->tag == V_LIST) {
+            if (!v->as.list.integerOnly) {
+                for (size_t i = 0; i < v->as.list.len; i++) {
+                    if (len == cap) { cap = cap ? cap * 2 : 64; stack = (PValue **)xrealloc(stack, cap * sizeof(PValue *)); }
+                    stack[len++] = v->as.list.items[i];
+                }
+            }
+        } else if (v->tag == V_MAP && !v->as.map.viewEnv) {
+            for (Entry *e = v->as.map.first; e; e = e->next) {
+                if (len + 2 > cap) { cap = cap ? cap * 2 : 64; while (len + 2 > cap) cap *= 2; stack = (PValue **)xrealloc(stack, cap * sizeof(PValue *)); }
+                stack[len++] = e->keyValue;
+                stack[len++] = e->value;
+            }
+        }
+    }
+    free(stack);
+}
+
 /* ---------- stdlib implementations ---------- */
 static PValue *bi_range(PEnv *e, long n, PValue **a) {
     (void)e;
@@ -3185,6 +3512,7 @@ static PValue *bi_delete(PEnv *e, long n, PValue **a) {
     PValue *m = p_deref(a[0]);
     if (!m || m->tag != V_MAP) { raise_error(P_ERR_TYPE, "delete expects a map"); return p_nil(); }
     if (m->as.map.viewEnv) { raise_error(P_ERR_TYPE, "cannot delete from the globals view"); return p_nil(); }
+    check_not_frozen(m);
     PValue *key = p_deref(a[1]);
     P_LOCK(valueMutex);
     Entry **link = &m->as.map.first;
@@ -3196,6 +3524,7 @@ static PValue *bi_delete(PEnv *e, long n, PValue **a) {
             if (m->as.map.last == cur) m->as.map.last = prev;
             m->as.map.len--;
             m->as.map.gen++;
+            map_bucket_remove(m, cur);
             PValue *removed = p_retain(cur->value);
             P_UNLOCK(valueMutex);
             p_release(cur->keyValue);

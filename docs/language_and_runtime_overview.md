@@ -23,7 +23,7 @@ greet("Piskra")
 
 - **Dynamic values:** numbers, booleans, strings, nil, lists, maps, functions, tasks, and references.
 - **Functions and closures:** named and anonymous functions, parameters, return values, and captured environments.
-- **Optional annotations:** variable, parameter, return, and struct-field annotations. Examples include `count: Int = 0`, `function add(a: Int, b: Int): Int { ... }`, and `function add(a: Int): Int { ... }`. Annotations are runtime-checked; the exact `Int` annotation is also used as an optimization fact when the compiler can prove the optimized path safe.
+- **Optional annotations:** variable, parameter, and return annotations, including `List<T>`, `Map<K, V>`, unions (`Int|String?`), and `function(...)` signatures. A semantic checker validates annotation syntax and rejects provable mismatches at compile time (annotated bindings, arguments and returns of known functions, writes into annotated containers); runtime checks remain for unprovable flows. The exact `Int` annotation is also used as an optimization fact when the compiler can prove the optimized path safe.
 - **Lists and maps:** `[]` list literals, `{}` map literals, indexing, iteration, and built-in collection operations. Lists and maps are shared references; use `copy()` when a deep copy is required.
 - **Control flow:** `if`/`else`, `while`, `for`, `break`, and `continue`.
 - **Errors:** `try`/`catch`/`finally`, `throw`, and structured runtime errors.
@@ -87,10 +87,10 @@ These are microbenchmarks from the Arena sandbox, not universal performance guar
 
 ## Tests
 
-The regression suite currently passes **67/67**. Targeted ASan/UBSan runs were also performed for the memory stress case, map optimization fallbacks, string-builder success and alias fallback, and the allocation-free inlined-call loop. Leak detection was disabled for those sanitizer commands, so they test address/undefined behavior rather than process-exit leak totals.
+The regression suite currently passes **94/94**. Targeted ASan/UBSan runs were also performed for the memory stress case, map optimization fallbacks, string-builder success and alias fallback, and the allocation-free inlined-call loop. Leak detection was disabled for those sanitizer commands, so they test address/undefined behavior rather than process-exit leak totals.
 
 ## Current limitations
 
-- Default parameter values, `const` bindings, union element constraints, non-nil list constraints, and list-capacity hints are not currently implemented.
-- Generic collection annotations do not yet enforce every key/value or element type at each mutation.
+- Default parameter values, non-nil list constraints, and list-capacity hints are not currently implemented.
+- Generic collection annotations enforce element/key/value types for provably annotated containers; flows through unannotated functions or aliases are checked only by the shallow runtime descriptor check.
 - The collector and dynamic runtime still use boxed/tagged `PValue` objects; static optimization only bypasses that representation in carefully proven paths.

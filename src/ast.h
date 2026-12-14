@@ -13,6 +13,78 @@ struct Pos {
     std::string str() const { return file + ":" + std::to_string(line) + ":" + std::to_string(col); }
 };
 
+// ---------- type annotations ----------
+// A parsed annotation. `Named` carries a canonical name (Int, Float, Number,
+// String, Bool, Nil, Task, ...); List/Map/Function carry sub-types in `args`
+// (Function: parameter types, with `returnType` separate). `Type?` is
+// normalized to a union with Nil by the parser. `Any` is the unknown/
+// unconstrained type used for unannotated positions.
+struct TypeSpec {
+    enum class Kind { Any, Named, List, Map, Function, Union } kind = Kind::Any;
+    std::string name;                 // Named
+    std::vector<TypeSpec> args;       // List: [elem]; Map: [key, value]; Function: params; Named: generic args (rejected by checker)
+    std::shared_ptr<TypeSpec> returnType; // Function only
+    bool variadic = false;            // Function only: `function(T, ...): R`
+    bool bareFunction = false;        // Function only: plain `Function` with no signature
+    Pos pos;
+
+    static TypeSpec any() { return TypeSpec(); }
+    static TypeSpec named(const std::string& n, Pos p = Pos()) {
+        TypeSpec t; t.kind = Kind::Named; t.name = n; t.pos = p; return t;
+    }
+    static TypeSpec listOf(TypeSpec elem) {
+        TypeSpec t; t.kind = Kind::List; t.args.push_back(std::move(elem)); return t;
+    }
+    static TypeSpec mapOf(TypeSpec key, TypeSpec value) {
+        TypeSpec t; t.kind = Kind::Map;
+        t.args.push_back(std::move(key)); t.args.push_back(std::move(value)); return t;
+    }
+    bool isAny() const { return kind == Kind::Any; }
+    bool isNamed(const char* n) const { return kind == Kind::Named && name == n; }
+    std::string str() const {
+        switch (kind) {
+            case Kind::Any: return "Any";
+            case Kind::Named: {
+                std::string out = name;
+                if (!args.empty()) {
+                    out += "<";
+                    for (size_t i = 0; i < args.size(); ++i) {
+                        if (i) out += ", ";
+                        out += args[i].str();
+                    }
+                    out += ">";
+                }
+                return out;
+            }
+            case Kind::List:
+                return args.empty() ? "List" : "List<" + args[0].str() + ">";
+            case Kind::Map:
+                return args.empty() ? "Map" : "Map<" + args[0].str() + ", " + args[1].str() + ">";
+            case Kind::Function: {
+                if (bareFunction) return "Function";
+                std::string out = "function(";
+                for (size_t i = 0; i < args.size(); ++i) {
+                    if (i) out += ", ";
+                    out += args[i].str();
+                }
+                if (variadic) { if (!args.empty()) out += ", "; out += "..."; }
+                out += ")";
+                if (returnType) out += ": " + returnType->str();
+                return out;
+            }
+            case Kind::Union: {
+                std::string out;
+                for (size_t i = 0; i < args.size(); ++i) {
+                    if (i) out += "|";
+                    out += args[i].str();
+                }
+                return out;
+            }
+        }
+        return "Any";
+    }
+};
+
 // ---------- expressions ----------
 struct Expr;
 struct FuncDef;
@@ -24,7 +96,7 @@ enum class ExprKind {
     IntLit, FloatLit, StringLit, BoolLit, NilLit,
     Ident, Binary, Unary,
     Call, Field, Index,
-    ArrayLit, ListComp, DictComp, StructLit, MapLit, FunctionLit, Paren, Range
+    ArrayLit, ListComp, DictComp, MapLit, FunctionLit, Paren, Range
 };
 
 struct ComprehensionClause {
@@ -50,9 +122,9 @@ struct Expr {
     std::string op;        // Binary / Unary operator
 
     ExprPtr a, b;          // Binary: lhs/rhs; Unary: operand (a); Field: obj (a); Index: obj (a) & idx (b)
-    std::vector<ExprPtr> args;          // Call args / ArrayLit elements / StructLit values
+    std::vector<ExprPtr> args;          // Call args / ArrayLit elements / MapLit values
     std::vector<ComprehensionClause> comprehension; // ListComp / DictComp clauses, in source order
-    std::vector<std::string> fieldNames; // StructLit field names (parallel to args)
+    std::vector<std::string> fieldNames; // MapLit keys (parallel to args)
     Pos pos_str;
     std::shared_ptr<FuncDef> function; // anonymous function literal
 
@@ -74,7 +146,9 @@ struct Stmt {
     std::string name2;     // optional second for-in variable (map key/value)
     std::vector<std::string> names; // destructuring declaration names
     std::string op;        // CompoundAssign operator
-    std::string typeAnn;   // optional annotation on a binding/return/field
+    TypeSpec typeAnn;      // optional annotation on a binding
+    bool hasTypeAnn = false;
+    bool isConst = false;  // `const name = ...` / `const [a, b] = ...`: binding may not be reassigned, value is deep-frozen
     std::string catchName; // try/catch optional error binding name
     bool hasCatch = false;
     bool hasFinally = false;
@@ -92,21 +166,11 @@ struct Stmt {
 // ---------- language ----------
 struct Param {
     std::string name;
-    std::string typeAnn;   // optional legacy annotation, ignored
+    TypeSpec typeAnn;
+    bool hasTypeAnn = false;
+    bool isConst = false;   // `const` parameter: cannot be reassigned in the body; value is frozen at entry
     Pos pos;
     bool byReference = false; // used internally for extension-method receivers
-};
-
-struct StructField {
-    std::string name;
-    std::string typeAnn;   // optional legacy annotation, ignored
-    Pos pos;
-};
-
-struct StructDef {
-    std::string name;
-    std::vector<StructField> fields;
-    Pos pos;
 };
 
 struct FuncDef {
@@ -114,7 +178,8 @@ struct FuncDef {
     std::vector<Param> params;
     bool extension = false;
     bool variadic = false;
-    std::string returnTypeAnn; // optional legacy annotation, ignored
+    TypeSpec returnTypeAnn;
+    bool hasReturnTypeAnn = false;
     // Try-statement arm bodies compile as separate functions: return/break/
     // continue inside them propagate to the enclosing statement through the
     // runtime flow slot (so `finally` still runs) instead of returning here.
@@ -124,7 +189,6 @@ struct FuncDef {
 };
 
 struct Program {
-    std::vector<StructDef> structs;
     std::vector<FuncDef> funcs;
     std::string file;
     bool scriptMode = false;

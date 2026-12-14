@@ -45,11 +45,15 @@ struct PCell {
 };
 
 /* Map entry. `value` is at offset 8, which the compiler's inline cache reads
-   directly. Both the key and the value are owned references. */
+   directly. Both the key and the value are owned references. Entries are
+   linked through `next` in insertion order (the iteration order) and
+   simultaneously chained through `hashNext` in the map's bucket table. */
 struct Entry {
     PValue *keyValue;
     PValue *value;
     Entry *next;
+    Entry *hashNext;
+    unsigned long long hash; /* cached value_hash(keyValue) */
 };
 
 struct PEnv {
@@ -101,6 +105,13 @@ struct PValue {
         struct { PCell *cell; } reference;
         PTask *task;
     } as;
+    /* Tail fields (after the union, so no existing offset changes):
+       `frozen` marks deep-frozen const values (any mutation attempt raises
+       a Type error); `mapBuckets`/`mapBucketCount` are the V_MAP hash
+       table (power-of-two bucket count, NULL when never inserted into). */
+    int frozen;
+    Entry **mapBuckets;
+    size_t mapBucketCount;
 };
 
 /* Set to 1 immediately before the first native task is created and never
@@ -244,6 +255,12 @@ void p_mod_zero(void);
 
 /* ---------- annotations ---------- */
 void p_check_type(PValue *value, const char *descriptor);
+
+/* Deep-freeze a value: the value and every list/map/string reachable from
+   it are marked immutable, and any later mutation attempt raises a Type
+   error. Emitted for `const` bindings as a runtime safety net beneath the
+   checker's static guarantees (globals() escapes, unanalyzable aliases). */
+void p_freeze(PValue *value);
 
 /* ---------- structured errors ---------- */
 enum { P_TRY_NORMAL = 0, P_TRY_RETURN = 1, P_TRY_BREAK = 2, P_TRY_CONTINUE = 3, P_TRY_EXCEPTION = 4 };

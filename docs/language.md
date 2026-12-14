@@ -11,9 +11,29 @@ value = 5
 value = "five"
 ```
 
-There are no `let` or `var` declaration keywords. Top-level statements execute in order and are wrapped in a generated entry point. You may instead define `def main() { ... }` or `function main() { ... }`; do not combine an explicit `main` with top-level executable statements.
+There are no `let` or `var` declaration keywords. A `const` binding is
+immutable: it cannot be reassigned or mutated (including through
+containers, `push`, or a function that mutates its parameter), and the
+compiler rejects violations at compile time. `const` applies to variables,
+parameters, and destructuring patterns:
 
-Optional type annotations are checked at runtime when the annotated binding is assigned. Variables, parameters, and function return types may carry them. Function return types use the `: Type` spelling. A `local` prefix is also accepted for annotated bindings. Function-valued annotations can use `function(ParamType, ...): ReturnType`; `List<T>` and `Map<K, V>` are recognized container types, while annotations remain dynamic runtime checks:
+```pis
+const limit = 100
+const point = {x: 3, y: 4}
+function area(const w, const h) { return w * h }
+```
+
+Const values are deep-frozen at runtime as a safety net, and the compiler
+uses constness (including provably never-mutated literals) as an
+optimization fact: integer bindings, map fields, list elements, and
+lengths fold to compile-time constants, giving record-like access speed
+without a separate struct type. Records are plain maps: `{x: 1, y: 2}`. Top-level statements execute in order and are wrapped in a generated entry point. You may instead define `def main() { ... }` or `function main() { ... }`; do not combine an explicit `main` with top-level executable statements.
+
+Optional type annotations are checked when the annotated binding is
+assigned: violations the compiler can prove (literal mismatches, wrong
+argument or return types passed to known functions, writes into annotated
+containers) are compile-time errors, and a runtime check remains as a
+safety net for values whose type cannot be proven statically. Variables, parameters, and function return types may carry them. Function return types use the `: Type` spelling. A `local` prefix is also accepted for annotated bindings. Function-valued annotations can use `function(ParamType, ...): ReturnType`; `List<T>` and `Map<K, V>` are recognized container types, while annotations remain dynamic runtime checks:
 
 ```pis
 count: Int = 0
@@ -104,7 +124,7 @@ print(await task)
 - Python-style comprehensions support nested clauses, filters, and pair unpacking: `[n * n for n in range(10) if n % 2 == 0]`.
 - Dictionary comprehensions use `{key_expr: value_expr for ...}`.
 - `range(stop)`, `range(start, stop)`, and `range(start, stop, step)` produce lists; stop is exclusive and step can be negative.
-- Maps accept string, numeric, and boolean keys (not `nil`), preserve insertion order, and support both `item["name"]` and `item.name` access.
+- Maps accept string, numeric, and boolean keys (not `nil`), preserve insertion order, and support both `item["name"]` and `item.name` access. Lookups are hash-backed (insertion order is still the iteration order), and any hashable value — including lists and maps — can be a key, matched structurally.
 - `for value in items` iterates list values; `for key, value in map` iterates map entries.
 - Lists and maps expose mutation helpers including `insert`, `remove`, `removeAt`, and `pop`; `.count` returns size.
 
@@ -112,7 +132,7 @@ print(await task)
 
 Strings support interpolation (`"Hello, {name}!"`), concatenation via `..` or `+`, and `str(value)`. `len`, `int`, `float`, `type`, `globals`, `print`, and `puts` are ordinary runtime functions and can be rebound. `type(value)` returns a runtime type name; `globals()` is a live map view. Calling a non-function is a runtime error.
 
-Arithmetic and comparison operators include `+ - * / %`, `== != < <= > >=`, bitwise `& | ^ ~`, and shifts `<< >>`. Compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`) are supported.
+Arithmetic and comparison operators include `+ - * / %`, `== != < <= > >=`, bitwise `& | ^ ~`, and shifts `<< >>`. Compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`) are supported. Equality is structural for lists and maps: `[1, 2] == [1, 2]` and `{a: 1, b: 2} == {b: 2, a: 1}` are both `true` (map order does not matter, numeric `1` equals `1.0`), and cyclic structures compare coinductively.
 
 ## Compilation and optimization
 

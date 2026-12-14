@@ -1,0 +1,2 @@
+m: Map<String, Int> = {}
+m[1] = 2
