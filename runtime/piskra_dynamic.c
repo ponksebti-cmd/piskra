@@ -2463,11 +2463,11 @@ static void check_descriptor(PValue *value, const char *desc) {
         ok = value && value->tag == V_STRING;
     } else if (!strcmp(desc, "Boolean") || !strcmp(desc, "Bool") || !strcmp(desc, "bool") || !strcmp(desc, "boolean")) {
         ok = value && value->tag == V_BOOL;
-    } else if (!strncmp(desc, "Array<", 6) || !strcmp(desc, "List") || !strcmp(desc, "list")) {
+    } else if (!strncmp(desc, "Array<", 6) || !strncmp(desc, "List<", 5) || !strcmp(desc, "List") || !strcmp(desc, "list")) {
         ok = value && value->tag == V_LIST;
     } else if (!strcmp(desc, "Map") || !strcmp(desc, "map") || !strncmp(desc, "Map<", 4)) {
         ok = value && value->tag == V_MAP;
-    } else if (!strcmp(desc, "Function") || !strcmp(desc, "function")) {
+    } else if (!strcmp(desc, "Function") || !strcmp(desc, "function") || !strncmp(desc, "function(", 9) || !strncmp(desc, "Function(", 9)) {
         ok = value && value->tag == V_FUNCTION;
     } else {
         /* unknown/struct/named/nullable descriptors are accepted dynamically */

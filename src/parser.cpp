@@ -121,7 +121,7 @@ FuncDef Parser::parseFuncDef() {
         if (fd.params.empty()) failAt(kw, "extension methods require a receiver parameter");
         fd.params.front().byReference = true;
     }
-    if (at("->")) {
+    if (at("->") || at(":")) {
         next();
         fd.returnTypeAnn = parseTypeAnn();
     }
@@ -143,9 +143,22 @@ Param Parser::parseParam() {
 
 std::string Parser::parseTypeAnn() {
     // IDENT  |  IDENT< TYPE, ... >  |  any of those followed by '?' (optional)
-    if (peek().kind != TokKind::Ident || isKeyword(peek().text))
+    if (peek().kind != TokKind::Ident || (isKeyword(peek().text) && peek().text != "function"))
         failAt("expected a type name");
     std::string name = next().text;
+    if (name == "function" && eat("(")) {
+        name += "(";
+        if (!at(")")) {
+            for (;;) {
+                if (peek().kind == TokKind::Ident || at("[")) name += parseTypeAnn();
+                else failAt("expected function parameter type");
+                if (!eat(",")) break;
+                name += ",";
+            }
+        }
+        expect(")"); name += ")";
+        if (eat(":")) name += ":" + parseTypeAnn();
+    }
     if (at("<")) {
         next();
         std::string inner;
@@ -181,6 +194,7 @@ std::vector<StmtPtr> Parser::parseBlock() {
 
 StmtPtr Parser::parseStmt() {
     const Token& t = peek();
+    if (t.kind == TokKind::Ident && t.text == "local") { next(); return parseStmt(); }
     if (t.kind == TokKind::Ident) {
         const std::string& kw = t.text;
         if (kw == "let" || kw == "var") failAt(t, "declaration keywords 'let' and 'var' are not used; assign directly with 'name = value'");
@@ -206,7 +220,7 @@ StmtPtr Parser::parseStmt() {
     }
     if (at("[")) return parseDestructureStmt(t.pos);
     // optional binding annotation before assignment: `name: Type = value`
-    if (t.kind == TokKind::Ident && peekN(1).text == ":" && peekN(2).kind == TokKind::Ident) {
+    if (t.kind == TokKind::Ident && peekN(1).text == ":") {
         size_t save = pos_;
         std::string name = next().text;
         next(); // ':'
