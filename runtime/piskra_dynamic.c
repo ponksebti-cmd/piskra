@@ -81,7 +81,27 @@ typedef struct ThreadState {
 } ThreadState;
 
 typedef struct DestroyItem { int kind; void *ptr; } DestroyItem; /* 0 value, 1 env, 2 cell */
-typedef struct DestroyWork { DestroyItem *items; size_t len, cap; } DestroyWork;
+/* The destruction cascade almost always holds only a handful of pending
+   objects (a single value, an environment plus its cells). Keep a small
+   inline buffer so the common release-to-zero path performs no heap
+   allocation at all; the buffer grows to the heap only for large cascades
+   (freeing a big list/map). `items` points at `inlineItems` until growth. */
+#define DESTROY_INLINE_ITEMS 32
+typedef struct DestroyWork {
+    DestroyItem *items;
+    size_t len, cap;
+    DestroyItem inlineItems[DESTROY_INLINE_ITEMS];
+} DestroyWork;
+static void work_init(DestroyWork *w) {
+    w->items = w->inlineItems;
+    w->len = 0;
+    w->cap = DESTROY_INLINE_ITEMS;
+}
+static void work_dispose(DestroyWork *w) {
+    if (w->items && w->items != w->inlineItems) free(w->items);
+    w->items = NULL;
+    w->len = w->cap = 0;
+}
 
 volatile int p_locks_active = 0;
 
@@ -237,7 +257,9 @@ static void thread_state_register_worker(ThreadState *st) {
     threadStates = st;
     pthread_mutex_unlock(&threadMutex);
 }
+static void pools_drain(void); /* defined with the object pools below */
 static void thread_state_unregister(ThreadState *st) {
+    pools_drain(); /* worker-local pooled objects die with the thread */
     pthread_mutex_lock(&threadMutex);
     ThreadState **link = &threadStates;
     while (*link && *link != st) link = &(*link)->next;
@@ -347,8 +369,86 @@ static void gc_unlink_cell(PCell *c) {
     c->gcTracked = 0;
 }
 
+/* ---------- fixed-size object pools ----------
+   Frame churn (a PEnv plus binding cells/entries per call, a boxed PValue
+   per arithmetic result) otherwise pays a malloc/free pair for every short
+   lived object. Freed objects are GC-unlinked by the destruction cascade
+   before they reach these thread-local freelists, zeroed on return, and
+   re-linked/populated exactly like fresh calloc memory on reuse. The lists
+   are capped; surplus objects go back to libc. Pool links reuse the gcNext
+   (values/envs/cells) or next (entries) field, which is dead once unlinked. */
+#define POOL_MAX 512
+static _Thread_local PValue *poolValues;
+static _Thread_local PEnv *poolEnvs;
+static _Thread_local PCell *poolCells;
+static _Thread_local EnvEntry *poolEntries;
+static _Thread_local long poolValuesN, poolEnvsN, poolCellsN, poolEntriesN;
+static PValue *pool_get_value(void) {
+    PValue *v = poolValues;
+    if (!v) return (PValue *)xcalloc(1, sizeof(PValue));
+    poolValues = v->gcNext;
+    poolValuesN--;
+    return v; /* zeroed when pooled */
+}
+static void pool_put_value(PValue *v) {
+    if (poolValuesN >= POOL_MAX) { free(v); return; }
+    memset(v, 0, sizeof(PValue));
+    v->gcNext = poolValues;
+    poolValues = v;
+    poolValuesN++;
+}
+static PEnv *pool_get_env(void) {
+    PEnv *e = poolEnvs;
+    if (!e) return (PEnv *)xcalloc(1, sizeof(PEnv));
+    poolEnvs = e->gcNext;
+    poolEnvsN--;
+    return e;
+}
+static void pool_put_env(PEnv *e) {
+    if (poolEnvsN >= POOL_MAX) { free(e); return; }
+    memset(e, 0, sizeof(PEnv));
+    e->gcNext = poolEnvs;
+    poolEnvs = e;
+    poolEnvsN++;
+}
+static PCell *pool_get_cell(void) {
+    PCell *c = poolCells;
+    if (!c) return (PCell *)xcalloc(1, sizeof(PCell));
+    poolCells = c->gcNext;
+    poolCellsN--;
+    return c;
+}
+static void pool_put_cell(PCell *c) {
+    if (poolCellsN >= POOL_MAX) { free(c); return; }
+    memset(c, 0, sizeof(PCell));
+    c->gcNext = poolCells;
+    poolCells = c;
+    poolCellsN++;
+}
+static EnvEntry *pool_get_entry(void) {
+    EnvEntry *e = poolEntries;
+    if (!e) return (EnvEntry *)xcalloc(1, sizeof(EnvEntry));
+    poolEntries = e->next;
+    poolEntriesN--;
+    return e; /* zeroed when pooled */
+}
+static void pool_put_entry(EnvEntry *e) {
+    if (poolEntriesN >= POOL_MAX) { free(e); return; }
+    memset(e, 0, sizeof(EnvEntry));
+    e->next = poolEntries;
+    poolEntries = e;
+    poolEntriesN++;
+}
+static void pools_drain(void) {
+    while (poolValues) { PValue *v = poolValues; poolValues = v->gcNext; free(v); }
+    while (poolEnvs) { PEnv *e = poolEnvs; poolEnvs = e->gcNext; free(e); }
+    while (poolCells) { PCell *c = poolCells; poolCells = c->gcNext; free(c); }
+    while (poolEntries) { EnvEntry *e = poolEntries; poolEntries = e->next; free(e); }
+    poolValuesN = poolEnvsN = poolCellsN = poolEntriesN = 0;
+}
+
 static PValue *new_value(VTag tag) {
-    PValue *v = (PValue *)xcalloc(1, sizeof(PValue));
+    PValue *v = pool_get_value();
     v->tag = tag;
     v->rc = 1;
     gc_link_value(v);
@@ -376,8 +476,15 @@ static PCell *retain_cell(PCell *cell) {
 
 static void work_push(DestroyWork *w, int kind, void *ptr) {
     if (w->len == w->cap) {
-        w->cap = w->cap ? w->cap * 2 : 32;
-        w->items = (DestroyItem *)xrealloc(w->items, w->cap * sizeof(DestroyItem));
+        size_t newCap = w->cap ? w->cap * 2 : DESTROY_INLINE_ITEMS;
+        if (w->items == w->inlineItems) {
+            DestroyItem *grown = (DestroyItem *)xmalloc(newCap * sizeof(DestroyItem));
+            if (w->len) memcpy(grown, w->items, w->len * sizeof(DestroyItem));
+            w->items = grown;
+        } else {
+            w->items = (DestroyItem *)xrealloc(w->items, newCap * sizeof(DestroyItem));
+        }
+        w->cap = newCap;
     }
     w->items[w->len].kind = kind;
     w->items[w->len].ptr = ptr;
@@ -449,7 +556,7 @@ static void free_env_payload(PEnv *env, DestroyWork *w) {
         EnvEntry *next = e->next;
         if (e->ownsKey) free(e->key);
         release_cell_into(e->cell, w);
-        free(e);
+        pool_put_entry(e);
         e = next;
     }
     release_env_into(env->parent, w);
@@ -464,17 +571,17 @@ static void process_destroy_work(DestroyWork *w) {
             PValue *v = (PValue *)item.ptr;
             gc_unlink_value(v);
             free_value_payload(v, w);
-            free(v);
+            pool_put_value(v);
         } else if (item.kind == 1) {
             PEnv *env = (PEnv *)item.ptr;
             gc_unlink_env(env);
             free_env_payload(env, w);
-            free(env);
+            pool_put_env(env);
         } else {
             PCell *cell = (PCell *)item.ptr;
             gc_unlink_cell(cell);
             free_cell_payload(cell, w);
-            free(cell);
+            pool_put_cell(cell);
         }
     }
 }
@@ -488,10 +595,10 @@ void p_release(PValue *value) {
         if (old < 0) { fprintf(stderr, "piskra: Memory: reference count underflow\n"); abort(); }
         return;
     }
-    DestroyWork w = {0};
+    DestroyWork w; work_init(&w);
     work_push(&w, 0, value);
     process_destroy_work(&w);
-    free(w.items);
+    work_dispose(&w);
 }
 static void release_env_impl(PEnv *env) {
     if (!env || env->gcGone) return;
@@ -502,10 +609,10 @@ static void release_env_impl(PEnv *env) {
         if (old < 0) { fprintf(stderr, "piskra: Memory: environment reference underflow\n"); abort(); }
         return;
     }
-    DestroyWork w = {0};
+    DestroyWork w; work_init(&w);
     work_push(&w, 1, env);
     process_destroy_work(&w);
-    free(w.items);
+    work_dispose(&w);
 }
 static void release_cell_impl(PCell *cell) {
     if (!cell || cell->gcGone) return;
@@ -516,15 +623,15 @@ static void release_cell_impl(PCell *cell) {
         if (old < 0) { fprintf(stderr, "piskra: Memory: cell reference underflow\n"); abort(); }
         return;
     }
-    DestroyWork w = {0};
+    DestroyWork w; work_init(&w);
     work_push(&w, 2, cell);
     process_destroy_work(&w);
-    free(w.items);
+    work_dispose(&w);
 }
 
 /* ============================ cells ============================ */
 static PCell *make_cell_untracked(void) {
-    PCell *c = (PCell *)xcalloc(1, sizeof(PCell));
+    PCell *c = pool_get_cell();
     c->rc = 1;
     c->value = p_nil();
     gc_link_cell(c);
@@ -565,7 +672,7 @@ static EnvEntry *env_find_local(PEnv *env, const char *name) {
     return NULL;
 }
 static EnvEntry *env_add(PEnv *env, const char *name, int ownsKey, PCell *cell) {
-    EnvEntry *e = (EnvEntry *)xcalloc(1, sizeof(EnvEntry));
+    EnvEntry *e = pool_get_entry();
     e->key = ownsKey ? copy_cstr(name) : (char *)name;
     e->ownsKey = ownsKey;
     e->cell = cell;
@@ -578,7 +685,7 @@ PEnv *p_env_root(PEnv *env) {
     return env;
 }
 PEnv *p_env_new(PEnv *parent) {
-    PEnv *env = (PEnv *)xcalloc(1, sizeof(PEnv));
+    PEnv *env = pool_get_env();
     env->rc = 1;
     env->parent = retain_env(parent);
     gc_link_env(env);
@@ -597,7 +704,7 @@ void p_env_reset_iteration(PEnv *env, const char *keepFirst, const char *keepSec
         *link = item->next;
         if (item->ownsKey) free(item->key);
         release_cell_impl(item->cell);
-        free(item);
+        pool_put_entry(item);
     }
     P_UNLOCK(envMutex);
 }
@@ -620,7 +727,7 @@ void p_env_bind_iter(PEnv *env, PValue *sequence, long long index, const char *f
         *link = item->next;
         if (item->ownsKey) free(item->key);
         release_cell_impl(item->cell);
-        free(item);
+        pool_put_entry(item);
     }
     const char *names[2] = { first, second };
     PValue *values[2] = { firstValue, secondValue };
@@ -1663,6 +1770,17 @@ static PValue *index_fresh(PValue *c, PValue *key) {
     }
 }
 PValue *p_index(PValue *c, PValue *key) { return own(index_fresh(c, key)); }
+/* Same result as p_index(c, p_int(key)) without boxing the key on the list
+   path (the overwhelmingly common case for a proven-integer index). All
+   other containers keep the generic boxed-key semantics. */
+PValue *p_index_int(PValue *c, long long key) {
+    PValue *container = p_deref(c);
+    if (container && container->tag == V_LIST) return own(list_get_fresh(container, key));
+    PValue *boxed = raw_int(key);
+    PValue *result = index_fresh(c, boxed);
+    if (boxed->rc >= 0) p_release(boxed);
+    return own(result);
+}
 PValue *p_index_string(PValue *c, const char *key) {
     if (!c) return p_nil();
     if (c->tag == V_MAP) {
@@ -1787,6 +1905,38 @@ void p_index_set_string(PValue *c, const char *key, PValue *value) {
     PValue *boxedKey = raw_string(key ? key : "");
     p_index_set(c, boxedKey, value);
     p_release(boxedKey);
+}
+void p_index_add_string(PValue *container, const char *key, PValue *delta, long subtract) {
+    if (!p_locks_active && container && key) {
+        PValue *c = p_deref(container);
+        PValue *d = p_deref(delta);
+        if (c && c->tag == V_MAP && !c->as.map.viewEnv && d && d->tag == V_INT) {
+            P_LOCK(valueMutex);
+            Entry *entry = map_find_string(c, key);
+            /* rc == 1: the map entry is the sole owner of this integer
+               object, so updating it in place is unobservable — every
+               other alias (variable cell, container element, registered
+               temporary, task argument) holds its own retain and would
+               make rc > 1. The entry pointer and value pointer stay the
+               same, so inline caches keyed on (map, entry, gen) remain
+               valid and read the updated integer field. */
+            if (entry && entry->value && entry->value->tag == V_INT && entry->value->rc == 1) {
+                unsigned long long result = (unsigned long long)entry->value->as.integer +
+                    (subtract ? 0ULL - (unsigned long long)d->as.integer
+                              : (unsigned long long)d->as.integer);
+                entry->value->as.integer = (long long)result;
+                P_UNLOCK(valueMutex);
+                return;
+            }
+            P_UNLOCK(valueMutex);
+        }
+    }
+    /* Generic fallback: exactly the sequence the compiler used to emit
+       (read, add/subtract, store), with temporaries registered on the
+       resource stack for the enclosing scope to release. */
+    PValue *old = p_index_string(container, key);
+    PValue *result = subtract ? p_sub(old, delta) : p_add(old, delta);
+    p_index_set_string(container, key, result);
 }
 void p_field_set(PValue *c, const char *key, PValue *value) {
     if (value && value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
@@ -2436,22 +2586,22 @@ static void gc_collect(int all) {
     for (size_t i = 0; i < nDeadCells; i++) gc_sever_cell(deadCells[i]);
     /* Phase 2: destroy each queued object once. */
     for (size_t i = 0; i < nDeadValues; i++) {
-        DestroyWork w = {0};
+        DestroyWork w; work_init(&w);
         work_push(&w, 0, deadValues[i]);
         process_destroy_work(&w);
-        free(w.items);
+        work_dispose(&w);
     }
     for (size_t i = 0; i < nDeadEnvs; i++) {
-        DestroyWork w = {0};
+        DestroyWork w; work_init(&w);
         work_push(&w, 1, deadEnvs[i]);
         process_destroy_work(&w);
-        free(w.items);
+        work_dispose(&w);
     }
     for (size_t i = 0; i < nDeadCells; i++) {
-        DestroyWork w = {0};
+        DestroyWork w; work_init(&w);
         work_push(&w, 2, deadCells[i]);
         process_destroy_work(&w);
-        free(w.items);
+        work_dispose(&w);
     }
     free(deadValues); free(deadEnvs); free(deadCells);
     free(ms.values); free(ms.envs); free(ms.cells);

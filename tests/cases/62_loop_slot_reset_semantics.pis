@@ -1,0 +1,29 @@
+i = 0
+while i < 3 {
+    if i > 0 {
+        print(tmp)
+    }
+    tmp = i * 10
+    i += 1
+}
+
+vals = [1, 2, 3, 4, 5, 6]
+s = 0
+j = 0
+while j < 6 {
+    a = vals[j + 1]
+    b = vals[(j + 2) % 6 + 1]
+    c = a + b
+    s += c
+    j += 1
+}
+print(s)
+
+k = 0
+while k < 2 {
+    pair = [k, k * 100]
+    lo = pair[1]
+    hi = pair[2]
+    print(lo, hi)
+    k += 1
+}

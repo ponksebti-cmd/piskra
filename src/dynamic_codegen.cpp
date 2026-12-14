@@ -1030,6 +1030,320 @@ void DynamicCodegen::discoverGuardedIntLocals(const FuncDef& fn) {
     }
 }
 
+/* ---------- slotted params / loop locals ----------
+   A name whose value is mirrored in a QBE slot reads as a plain load instead
+   of an environment lookup (linear search + retain + resource push/pop).
+   The environment cell is still written on every assignment, so lifetime,
+   GC rooting, and any environment-mediated observation keep working exactly
+   as before; the slot is only a cached pointer to the cell's current value.
+   Eligibility is deliberately narrow:
+   - parameters of ordinary functions (not extensions/variadics, not
+     Int-annotated or integer-specialized, never captured by a closure,
+     never a for/destructure/comprehension binding, never an extension
+     receiver, and the function never observes globals());
+   - a while-body local assigned exactly once, as a direct top-level
+     statement of the loop body, read nowhere except in that body after
+     that assignment (so the slot is always rewritten before it is read in
+     an iteration, even though the iteration environment is reset). */
+void DynamicCodegen::discoverSlotLocals(const FuncDef& fn) {
+    paramSlotVars_.clear();
+    paramNoEnvVars_.clear();
+    loopSlotVars_.clear();
+    rootSlotVars_.clear();
+    frameless_ = false;
+    if (emitIntegerSpecialization_ || fn.extension || fn.variadic || fn.tryArm) return;
+    if (containsDynamicGlobalsInStmts(fn.body)) return;
+
+    std::set<std::string> forbiddenNames = {"print", "puts", "range", "len", "str", "int",
+                                            "float", "push", "pop", "type", "globals", "..."};
+    for (const auto& f : program_.funcs) forbiddenNames.insert(f.name);
+    std::set<std::string> paramNames;
+    for (const auto& param : fn.params) paramNames.insert(param.name);
+
+    std::set<std::string> boundNames;   /* for/destructure/comprehension/catch bindings anywhere */
+    std::set<std::string> closureNames; /* identifiers mentioned inside any function literal */
+    std::set<std::string> refNames;     /* extension-method receivers */
+    std::function<void(const Expr&, bool)> scanExpr;
+    std::function<void(const Stmt&, bool)> scanStmt;
+    std::function<void(const std::vector<StmtPtr>&, bool)> scanStmts;
+    scanExpr = [&](const Expr& e, bool inClosure) {
+        if (e.kind == ExprKind::Ident && inClosure) closureNames.insert(e.name);
+        if (e.kind == ExprKind::Call) {
+            if (inClosure && !e.a && !e.name.empty()) closureNames.insert(e.name);
+            if (e.a && e.a->kind == ExprKind::Field && e.a->a && e.a->a->kind == ExprKind::Ident)
+                for (const auto& ext : program_.funcs)
+                    if (ext.extension && ext.name == e.a->name) refNames.insert(e.a->a->name);
+        }
+        for (const auto& clause : e.comprehension)
+            for (const auto& target : clause.targets) boundNames.insert(target);
+        if (e.a) scanExpr(*e.a, inClosure);
+        if (e.b) scanExpr(*e.b, inClosure);
+        for (const auto& arg : e.args) if (arg) scanExpr(*arg, inClosure);
+        for (const auto& part : e.strParts) if (part.expr) scanExpr(*part.expr, inClosure);
+        for (const auto& clause : e.comprehension) {
+            if (clause.iterable) scanExpr(*clause.iterable, inClosure);
+            for (const auto& filter : clause.filters) if (filter) scanExpr(*filter, inClosure);
+        }
+        if (e.function) scanStmts(e.function->body, true);
+    };
+    scanStmt = [&](const Stmt& s, bool inClosure) {
+        if (s.kind == StmtKind::For) {
+            boundNames.insert(s.name);
+            if (!s.name2.empty()) boundNames.insert(s.name2);
+        }
+        if (s.kind == StmtKind::Destructure)
+            for (const auto& name : s.names) boundNames.insert(name);
+        if (s.kind == StmtKind::Try && !s.catchName.empty()) boundNames.insert(s.catchName);
+        if (s.expr) scanExpr(*s.expr, inClosure);
+        if (s.expr2) scanExpr(*s.expr2, inClosure);
+        if (s.target) scanExpr(*s.target, inClosure);
+        scanStmts(s.body, inClosure);
+        scanStmts(s.elseBody, inClosure);
+        scanStmts(s.finallyBody, inClosure);
+    };
+    scanStmts = [&](const std::vector<StmtPtr>& stmts, bool inClosure) {
+        for (const auto& s : stmts) scanStmt(*s, inClosure);
+    };
+    /* Conservative program-wide collection: a binding, closure mention, or
+       extension receiver anywhere in the program disqualifies the name here,
+       which also keeps slotted globals from going stale. */
+    for (const auto& f : program_.funcs) scanStmts(f.body, false);
+    bool programHasGlobals = false;
+    for (const auto& f : program_.funcs)
+        if (containsDynamicGlobalsInStmts(f.body)) programHasGlobals = true;
+
+    auto slottableName = [&](const std::string& name) {
+        return !forbiddenNames.count(name) && !boundNames.count(name) &&
+               !closureNames.count(name) && !refNames.count(name) &&
+               !nativeIntVars_.count(name) && !guardedIntVars_.count(name) &&
+               !stringBuilderVars_.count(name) && !nativeValueVars_.count(name);
+    };
+
+    /* Parameters. */
+    {
+        std::set<std::string> seen;
+        bool duplicate = false;
+        for (const auto& param : fn.params)
+            if (!seen.insert(param.name).second) duplicate = true;
+        if (!duplicate) {
+            for (const auto& param : fn.params) {
+                if (param.byReference || param.typeAnn == "Int" || param.typeAnn == "int") continue;
+                if (slottableName(param.name)) paramSlotVars_.insert(param.name);
+            }
+            /* A slotted parameter that is never assigned in this body needs
+               no environment cell at all: every read goes through the slot,
+               closures/globals/spawn-callees were excluded above (spawn
+               callees now load the slot too), and the argument value is
+               rooted for the frame by an explicit borrowed-own registration
+               at entry. Assigned parameters keep their cell exactly as
+               before, so writes from nested blocks keep finding it. */
+            std::set<std::string> assignedNames;
+            std::function<void(const Expr&)> findAssignExpr;
+            std::function<void(const Stmt&)> findAssignStmt;
+            findAssignExpr = [&](const Expr& e) {
+                if (e.a) findAssignExpr(*e.a);
+                if (e.b) findAssignExpr(*e.b);
+                for (const auto& arg : e.args) if (arg) findAssignExpr(*arg);
+                for (const auto& part : e.strParts) if (part.expr) findAssignExpr(*part.expr);
+                for (const auto& clause : e.comprehension) {
+                    if (clause.iterable) findAssignExpr(*clause.iterable);
+                    for (const auto& filter : clause.filters) if (filter) findAssignExpr(*filter);
+                }
+                if (e.function) for (const auto& s : e.function->body) findAssignStmt(*s);
+            };
+            findAssignStmt = [&](const Stmt& s) {
+                if ((s.kind == StmtKind::Assign || s.kind == StmtKind::CompoundAssign) &&
+                    s.target && s.target->kind == ExprKind::Ident)
+                    assignedNames.insert(s.target->name);
+                if (s.kind == StmtKind::For) {
+                    assignedNames.insert(s.name);
+                    if (!s.name2.empty()) assignedNames.insert(s.name2);
+                }
+                if (s.kind == StmtKind::Destructure)
+                    for (const auto& name : s.names) assignedNames.insert(name);
+                if (s.expr) findAssignExpr(*s.expr);
+                if (s.expr2) findAssignExpr(*s.expr2);
+                if (s.target) findAssignExpr(*s.target);
+                for (const auto& sub : s.body) findAssignStmt(*sub);
+                for (const auto& sub : s.elseBody) findAssignStmt(*sub);
+                for (const auto& sub : s.finallyBody) findAssignStmt(*sub);
+            };
+            for (const auto& s : fn.body) findAssignStmt(*s);
+            for (const auto& name : paramSlotVars_)
+                if (!assignedNames.count(name)) paramNoEnvVars_.insert(name);
+        }
+    }
+
+    /* Reads/writes of one name, for loop-local eligibility. A direct Ident
+       assignment target is a write; a compound target is a read as well. */
+    std::function<bool(const Expr&, const std::string&)> exprReads;
+    std::function<bool(const Stmt&, const std::string&, const Stmt*)> stmtReads;
+    exprReads = [&](const Expr& e, const std::string& name) -> bool {
+        if (e.kind == ExprKind::Ident) return e.name == name;
+        if (e.kind == ExprKind::Call && !e.a && e.name == name) return true;
+        if (e.a && exprReads(*e.a, name)) return true;
+        if (e.b && exprReads(*e.b, name)) return true;
+        for (const auto& arg : e.args) if (arg && exprReads(*arg, name)) return true;
+        for (const auto& part : e.strParts) if (part.expr && exprReads(*part.expr, name)) return true;
+        for (const auto& clause : e.comprehension) {
+            if (clause.iterable && exprReads(*clause.iterable, name)) return true;
+            for (const auto& filter : clause.filters) if (filter && exprReads(*filter, name)) return true;
+        }
+        if (e.function)
+            for (const auto& s : e.function->body) if (stmtReads(*s, name, nullptr)) return true;
+        return false;
+    };
+    stmtReads = [&](const Stmt& s, const std::string& name, const Stmt* skip) -> bool {
+        if (&s == skip) return false;
+        if (s.expr && exprReads(*s.expr, name)) return true;
+        if (s.expr2 && exprReads(*s.expr2, name)) return true;
+        if (s.target) {
+            if (s.target->kind == ExprKind::Ident) {
+                if (s.kind == StmtKind::CompoundAssign && s.target->name == name) return true;
+            } else if (exprReads(*s.target, name)) return true;
+        }
+        for (const auto& sub : s.body) if (stmtReads(*sub, name, skip)) return true;
+        for (const auto& sub : s.elseBody) if (stmtReads(*sub, name, skip)) return true;
+        for (const auto& sub : s.finallyBody) if (stmtReads(*sub, name, skip)) return true;
+        return false;
+    };
+    auto countWrites = [&](const std::string& name) {
+        int writes = 0;
+        std::function<void(const Expr&)> inExpr;
+        std::function<void(const Stmt&)> inStmt;
+        inExpr = [&](const Expr& e) {
+            if (e.a) inExpr(*e.a);
+            if (e.b) inExpr(*e.b);
+            for (const auto& arg : e.args) if (arg) inExpr(*arg);
+            for (const auto& part : e.strParts) if (part.expr) inExpr(*part.expr);
+            for (const auto& clause : e.comprehension) {
+                if (clause.iterable) inExpr(*clause.iterable);
+                for (const auto& filter : clause.filters) if (filter) inExpr(*filter);
+            }
+            if (e.function) for (const auto& s : e.function->body) inStmt(*s);
+        };
+        inStmt = [&](const Stmt& s) {
+            if ((s.kind == StmtKind::Assign || s.kind == StmtKind::CompoundAssign) &&
+                s.target && s.target->kind == ExprKind::Ident && s.target->name == name) writes++;
+            if (s.expr) inExpr(*s.expr);
+            if (s.expr2) inExpr(*s.expr2);
+            if (s.target) inExpr(*s.target);
+            for (const auto& sub : s.body) inStmt(*sub);
+            for (const auto& sub : s.elseBody) inStmt(*sub);
+            for (const auto& sub : s.finallyBody) inStmt(*sub);
+        };
+        for (const auto& f : program_.funcs)
+            for (const auto& s : f.body) inStmt(*s);
+        return writes;
+    };
+
+    /* While-body locals. */
+    std::vector<const Stmt*> whiles;
+    {
+        std::function<void(const std::vector<StmtPtr>&)> walk = [&](const std::vector<StmtPtr>& stmts) {
+            for (const auto& s : stmts) {
+                if (s->kind == StmtKind::While) whiles.push_back(s.get());
+                walk(s->body); walk(s->elseBody); walk(s->finallyBody);
+            }
+        };
+        walk(fn.body);
+    }
+    for (const Stmt* w : whiles) {
+        if (programHasGlobals) break;
+        for (size_t idx = 0; idx < w->body.size(); ++idx) {
+            const Stmt& assign = *w->body[idx];
+            if (assign.kind != StmtKind::Assign || !assign.target ||
+                assign.target->kind != ExprKind::Ident) continue;
+            const std::string& name = assign.target->name;
+            if (paramNames.count(name) || !slottableName(name)) continue;
+            if (countWrites(name) != 1) continue;
+            if (w->expr && exprReads(*w->expr, name)) continue;
+            bool bad = false;
+            for (size_t i = 0; i <= idx && !bad; ++i)
+                if (stmtReads(*w->body[i], name, nullptr)) bad = true;
+            for (const auto& s : w->elseBody)
+                if (stmtReads(*s, name, nullptr)) bad = true;
+            for (const auto& s : fn.body)
+                if (stmtReads(*s, name, w)) bad = true;
+            if (bad) continue;
+            loopSlotVars_.insert(name);
+        }
+    }
+
+    /* Root-assigned locals: assigned exactly once program-wide by a direct
+       top-level statement of this function, and never read before that
+       statement executes. The slot then mirrors the (single) environment
+       cell for the rest of the frame — program-wide write uniqueness and
+       the absence of dynamic globals keep it from going stale. */
+    if (!programHasGlobals) {
+        for (size_t idx = 0; idx < fn.body.size(); ++idx) {
+            const Stmt& assign = *fn.body[idx];
+            if (assign.kind != StmtKind::Assign || !assign.target ||
+                assign.target->kind != ExprKind::Ident) continue;
+            const std::string& name = assign.target->name;
+            if (paramNames.count(name) || !slottableName(name)) continue;
+            if (countWrites(name) != 1) continue;
+            bool bad = false;
+            for (size_t i = 0; i <= idx && !bad; ++i)
+                if (stmtReads(*fn.body[i], name, nullptr)) bad = true;
+            if (!bad) rootSlotVars_.insert(name);
+        }
+    }
+
+    /* Frameless functions: no frame environment is allocated when every
+       binding in the body is already slotted or native-integer, every
+       parameter is cell-free or native-integer, and nothing can observe
+       the frame environment (no function literals, no try arms, no
+       dynamic globals, no root-slot writes that would land in the wrong
+       environment). Reads then resolve through the captured environment
+       exactly as they would through an empty frame. */
+    if (!(program_.scriptMode && fn.name == "main") && rootSlotVars_.empty()) {
+        bool hasLit = false, hasTry = false;
+        std::set<std::string> bindings;
+        std::function<void(const Expr&)> walkExpr;
+        std::function<void(const Stmt&)> walkStmt;
+        walkExpr = [&](const Expr& e) {
+            if (e.function) { hasLit = true; return; }
+            if (e.a) walkExpr(*e.a);
+            if (e.b) walkExpr(*e.b);
+            for (const auto& arg : e.args) if (arg) walkExpr(*arg);
+            for (const auto& part : e.strParts) if (part.expr) walkExpr(*part.expr);
+            for (const auto& clause : e.comprehension) {
+                if (clause.iterable) walkExpr(*clause.iterable);
+                for (const auto& filter : clause.filters) if (filter) walkExpr(*filter);
+            }
+        };
+        walkStmt = [&](const Stmt& s) {
+            if (s.kind == StmtKind::Try) hasTry = true;
+            if ((s.kind == StmtKind::Assign || s.kind == StmtKind::CompoundAssign) &&
+                s.target && s.target->kind == ExprKind::Ident)
+                bindings.insert(s.target->name);
+            if (s.kind == StmtKind::For) {
+                bindings.insert(s.name);
+                if (!s.name2.empty()) bindings.insert(s.name2);
+            }
+            if (s.kind == StmtKind::Destructure)
+                for (const auto& name : s.names) bindings.insert(name);
+            if (s.kind == StmtKind::Try && !s.catchName.empty()) bindings.insert(s.catchName);
+            if (s.expr) walkExpr(*s.expr);
+            if (s.expr2) walkExpr(*s.expr2);
+            if (s.target) walkExpr(*s.target);
+            for (const auto& sub : s.body) walkStmt(*sub);
+            for (const auto& sub : s.elseBody) walkStmt(*sub);
+            for (const auto& sub : s.finallyBody) walkStmt(*sub);
+        };
+        for (const auto& s : fn.body) walkStmt(*s);
+        bool paramsOk = true;
+        for (const auto& param : fn.params)
+            if (!paramNoEnvVars_.count(param.name) && !nativeIntVars_.count(param.name)) paramsOk = false;
+        bool bindingsOk = true;
+        for (const auto& name : bindings)
+            if (!nativeIntVars_.count(name) && !loopSlotVars_.count(name) &&
+                !paramNoEnvVars_.count(name)) bindingsOk = false;
+        frameless_ = !hasLit && !hasTry && paramsOk && bindingsOk;
+    }
+}
+
 /* ---------- fast for-loops ----------
    A single-target for-loop whose variable is never observed outside the body
    can keep its value in a guarded native slot: integer lists are read
@@ -1428,7 +1742,8 @@ bool DynamicCodegen::needsChildEnvironment(const std::vector<StmtPtr>& stmts) co
             if (!stmt->target) return true;
             if (stmt->target->kind == ExprKind::Ident &&
                 (nativeIntVars_.count(stmt->target->name) || guardedIntVars_.count(stmt->target->name) ||
-                 nativeValueVars_.count(stmt->target->name) || stringBuilderVars_.count(stmt->target->name) ||
+                 nativeValueVars_.count(stmt->target->name) || paramSlotVars_.count(stmt->target->name) ||
+                 stringBuilderVars_.count(stmt->target->name) ||
                  knownEnvironmentNames_.count(stmt->target->name))) continue;
             if (stmt->target->kind == ExprKind::Field || stmt->target->kind == ExprKind::Index) continue;
             return true;
@@ -1599,6 +1914,11 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
                     return out;
                 }
             }
+            if (e.b && isNativeIntExpr(*e.b)) {
+                std::string obj = expr(*e.a, env);
+                std::string raw = nativeIntExpr(*e.b);
+                emit(out + " =l call $p_index_int(l " + obj + ", l " + raw + ")"); return out;
+            }
             std::string obj = expr(*e.a, env), key = expr(*e.b, env);
             emit(out + " =l call $p_index(l " + obj + ", l " + key + ")"); return out;
         }
@@ -1611,7 +1931,10 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
                 const Expr& call = *e.a;
                 std::string callee;
                 if (call.a) callee = expr(*call.a, env);
-                else {
+                else if (auto value = nativeValueSlots_.find(call.name); value != nativeValueSlots_.end()) {
+                    callee = temp();
+                    emit(callee + " =l loadl " + value->second);
+                } else {
                     callee = temp();
                     emit(callee + " =l call $p_env_get(l " + env + ", l " + dataString(call.name) + ")");
                 }
@@ -1976,6 +2299,47 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                 emit("storel " + value + ", " + nativeIntSlots_.at(s.target->name));
                 break;
             }
+            /* Slotted variable compound assignment: the old value comes from
+               the slot (the environment cell still receives the result, so
+               ownership/rooting are unchanged). Mirrors the generic path's
+               evaluation order (RHS first) and operator mapping. */
+            if (s.kind == StmtKind::CompoundAssign && s.target && s.target->kind == ExprKind::Ident &&
+                nativeValueSlots_.count(s.target->name) && !nativeIntSlots_.count(s.target->name)) {
+                std::string value = expr(*s.expr, env);
+                std::string old = temp();
+                emit(old + " =l loadl " + nativeValueSlots_.at(s.target->name));
+                std::string op = s.op.substr(0, s.op.size() - 1);
+                std::string fn = op == "+" ? "p_add" : op == "-" ? "p_sub" : op == "*" ? "p_mul" : "p_div";
+                std::string combined = temp();
+                emit(combined + " =l call $" + fn + "(l " + old + ", l " + value + ")");
+                emit("storel " + combined + ", " + nativeValueSlots_.at(s.target->name));
+                emit("call $p_env_set_static(l " + env + ", l " + dataString(s.target->name) + ", l " + combined + ")");
+                if (!s.typeAnn.empty()) emit("call $p_check_type(l " + combined + ", l " + dataString(s.typeAnn) + ")");
+                break;
+            }
+            /* Fused constant-key indexed compound assignment on an identifier
+               container (`state["sum"] += delta`): the RHS is evaluated
+               first (as in the generic path), the container identifier is
+               evaluated once (a pure load/lookup with no side effects), and
+               the runtime performs the read-add-store, updating a
+               solely-owned integer map entry in place when possible. */
+            if (s.kind == StmtKind::CompoundAssign && (s.op == "+=" || s.op == "-=") &&
+                s.target && s.target->kind == ExprKind::Index && s.target->a &&
+                s.target->a->kind == ExprKind::Ident && s.target->b &&
+                s.target->b->kind == ExprKind::StringLit) {
+                std::string constantKey; bool isConstantKey = true;
+                for (const auto& part : s.target->b->strParts) {
+                    if (part.expr) { isConstantKey = false; break; }
+                    constantKey += part.text;
+                }
+                if (isConstantKey) {
+                    std::string value = expr(*s.expr, env);
+                    std::string obj = expr(*s.target->a, env);
+                    emit("call $p_index_add_string(l " + obj + ", l " + dataString(constantKey) +
+                         ", l " + value + ", l " + (s.op == "-=" ? "1" : "0") + ")");
+                    break;
+                }
+            }
             std::string value = expr(*s.expr, env);
             if (s.kind == StmtKind::CompoundAssign) {
                 std::string old;
@@ -2044,6 +2408,45 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
             const bool markBody = loopBodyMayAllocate(s.body);
             const bool reuseEnvironment = needsChildEnvironment(s.body) &&
                                           canReuseIterationEnvironment(s.body, "", "");
+            /* Slotted loop locals keep their environment entry across
+               iterations: eligibility guarantees the slot (and cell) are
+               rewritten before any read in each iteration, so keeping the
+               cell loses no reset semantics that are observable. */
+            std::string keepFirst = "0", keepSecond = "0";
+            bool skipReset = false;
+            if (reuseEnvironment) {
+                int kept = 0;
+                for (const auto& sub : s.body) {
+                    if (sub->kind != StmtKind::Assign || !sub->target ||
+                        sub->target->kind != ExprKind::Ident ||
+                        !loopSlotVars_.count(sub->target->name)) continue;
+                    if (kept == 0) keepFirst = dataString(sub->target->name);
+                    else if (kept == 1) keepSecond = dataString(sub->target->name);
+                    kept++;
+                }
+                /* When every identifier assignment in the body targets a
+                   name whose cell already lives outside the iteration
+                   environment (or is a kept slotted local), the reset call
+                   would only walk kept entries: skip it entirely. Any
+                   destructure/for or other new binding keeps the reset. */
+                skipReset = true;
+                std::function<void(const Stmt&)> checkBody = [&](const Stmt& sub) {
+                    if (!skipReset) return;
+                    if (sub.kind == StmtKind::Destructure || sub.kind == StmtKind::For) { skipReset = false; return; }
+                    if ((sub.kind == StmtKind::Assign || sub.kind == StmtKind::CompoundAssign) &&
+                        sub.target && sub.target->kind == ExprKind::Ident) {
+                        const std::string& name = sub.target->name;
+                        if (!loopSlotVars_.count(name) && !nativeIntVars_.count(name) &&
+                            !nativeValueVars_.count(name) && !paramSlotVars_.count(name) &&
+                            !guardedIntVars_.count(name) && !stringBuilderVars_.count(name) &&
+                            !knownEnvironmentNames_.count(name)) skipReset = false;
+                    }
+                    for (const auto& nested : sub.body) checkBody(*nested);
+                    for (const auto& nested : sub.elseBody) checkBody(*nested);
+                    for (const auto& nested : sub.finallyBody) checkBody(*nested);
+                };
+                for (const auto& sub : s.body) checkBody(*sub);
+            }
             std::string child = env;
             if (reuseEnvironment) {
                 child = temp();
@@ -2057,8 +2460,8 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
             else { std::string value=expr(*s.expr,env);truth=temp();emit(truth+" =l call $p_truthy(l "+value+")"); }
             emit("jnz "+truth+", @"+body+", @"+exit);emitLabel(body);
             if (markBody) emit(iterMark+" =l call $p_mark()");
-            if (reuseEnvironment) emit("call $p_env_reset_iteration(l " + child + ", l 0, l 0)");
-            else if (needsChildEnvironment(s.body)) { child=temp();emit(child+" =l call $p_env_new(l "+env+")"); }
+            if (reuseEnvironment && !skipReset) emit("call $p_env_reset_iteration(l " + child + ", l " + keepFirst + ", l " + keepSecond + ")");
+            else if (!reuseEnvironment && needsChildEnvironment(s.body)) { child=temp();emit(child+" =l call $p_env_new(l "+env+")"); }
             loops_.push_back({cond,end,iterMark});block(s.body,child);loops_.pop_back();
             if (markBody) emit("call $p_pop(l "+iterMark+")");
             emit("jmp @"+cond);emitLabel(exit);
@@ -2379,10 +2782,12 @@ std::string DynamicCodegen::emitFunction(const FuncDef& fn) {
     guardedIntFlags_.clear();
     nativeIntBindings_.clear();
     nativeIntVars_.clear(); nativeIntSlots_.clear();
+    paramSlotVars_.clear(); paramNoEnvVars_.clear(); loopSlotVars_.clear(); rootSlotVars_.clear();
     discoverNativeValueLocals(fn);
     discoverNativeIntLocals(fn);
     discoverGuardedIntLocals(fn);
     discoverStringBuilders(fn);
+    discoverSlotLocals(fn);
     knownEnvironmentNames_.insert(stringBuilderVars_.begin(), stringBuilderVars_.end());
     discoverFastForLoops(fn);
     {
@@ -2401,6 +2806,8 @@ std::string DynamicCodegen::emitFunction(const FuncDef& fn) {
         if (hasTry) {
             nativeIntVars_.clear(); nativeIntSlots_.clear();
             nativeValueVars_.clear(); nativeValueSlots_.clear();
+            paramSlotVars_.clear(); paramNoEnvVars_.clear(); loopSlotVars_.clear(); rootSlotVars_.clear();
+            frameless_ = false;
             guardedIntVars_.clear(); guardedIntFlags_.clear();
             stringBuilderVars_.clear(); stringBuilderSlots_.clear();
             fastForStmts_.clear();
@@ -2416,12 +2823,58 @@ std::string DynamicCodegen::emitFunction(const FuncDef& fn) {
     fnReturnType_ = fn.returnTypeAnn;
     armFlow_ = fn.tryArm;
     std::string env=temp();
-    if (program_.scriptMode && fn.name == "main") emit(env + " =l copy %captured");
+    if ((program_.scriptMode && fn.name == "main") || frameless_) emit(env + " =l copy %captured");
     else emit(env+" =l call $p_env_new(l %captured)");
     directCallGlobalEnv_ = temp();
-    emit(directCallGlobalEnv_ + " =l call $p_env_root(l %captured)");
+    {
+        /* The root environment is only needed as the captured environment
+           for direct calls to stable top-level functions. Skip the walk
+           when the body contains no such call (over-approximated scan). */
+        bool usesDirectCall = false;
+        std::function<void(const Expr&)> scanDirectExpr;
+        std::function<void(const Stmt&)> scanDirectStmt;
+        scanDirectExpr = [&](const Expr& e) {
+            if (usesDirectCall) return;
+            if (e.kind == ExprKind::Call && !e.a && stableDirectFunctions_.count(e.name)) { usesDirectCall = true; return; }
+            if (e.function) return; /* nested closures compute their own */
+            if (e.a) scanDirectExpr(*e.a);
+            if (e.b) scanDirectExpr(*e.b);
+            for (const auto& arg : e.args) if (arg) scanDirectExpr(*arg);
+            for (const auto& part : e.strParts) if (part.expr) scanDirectExpr(*part.expr);
+            for (const auto& clause : e.comprehension) {
+                if (clause.iterable) scanDirectExpr(*clause.iterable);
+                for (const auto& filter : clause.filters) if (filter) scanDirectExpr(*filter);
+            }
+        };
+        scanDirectStmt = [&](const Stmt& s) {
+            if (usesDirectCall) return;
+            if (s.expr) scanDirectExpr(*s.expr);
+            if (s.expr2) scanDirectExpr(*s.expr2);
+            if (s.target) scanDirectExpr(*s.target);
+            for (const auto& sub : s.body) scanDirectStmt(*sub);
+            for (const auto& sub : s.elseBody) scanDirectStmt(*sub);
+            for (const auto& sub : s.finallyBody) scanDirectStmt(*sub);
+        };
+        for (const auto& s : fn.body) scanDirectStmt(*s);
+        if (usesDirectCall) emit(directCallGlobalEnv_ + " =l call $p_env_root(l %captured)");
+        else emit(directCallGlobalEnv_ + " =l copy %captured");
+    }
     std::map<std::string, std::string> paramValues;
-    for(size_t i=0;i<fn.params.size();++i){std::string value=temp();emit(value+" =l call $p_arg_raw(l %argv, l "+std::to_string(i)+", l %argc)");paramValues[fn.params[i].name]=value;emit("call $p_env_define_param_static(l "+env+", l "+dataString(fn.params[i].name)+", l "+value+", l "+(fn.params[i].byReference?"1":"0")+")");if(!fn.params[i].typeAnn.empty())emit("call $p_check_type(l "+value+", l "+dataString(fn.params[i].typeAnn)+")");}
+    for(size_t i=0;i<fn.params.size();++i){
+        std::string value=temp();
+        emit(value+" =l call $p_arg_raw(l %argv, l "+std::to_string(i)+", l %argc)");
+        paramValues[fn.params[i].name]=value;
+        if (paramNoEnvVars_.count(fn.params[i].name)) {
+            /* Never-assigned slotted parameter: root the argument value on
+               the resource stack for this frame instead of allocating a
+               binding cell + entry (released by p_exit / exception unwind). */
+            std::string owned=temp();
+            emit(owned+" =l call $p_own_borrowed(l "+value+")");
+        } else {
+            emit("call $p_env_define_param_static(l "+env+", l "+dataString(fn.params[i].name)+", l "+value+", l "+(fn.params[i].byReference?"1":"0")+")");
+        }
+        if(!fn.params[i].typeAnn.empty())emit("call $p_check_type(l "+value+", l "+dataString(fn.params[i].typeAnn)+")");
+    }
     for (const auto& name : nativeIntVars_) { std::string slot=temp();emit(slot+" =l alloc8 8");nativeIntSlots_[name]=slot; }
     for (const auto& param : fn.params) {
         if (!emitIntegerSpecialization_ && param.typeAnn != "Int" && param.typeAnn != "int") continue;
@@ -2436,10 +2889,29 @@ std::string DynamicCodegen::emitFunction(const FuncDef& fn) {
         emit(flag+" =l alloc8 8"); emit(zero+" =l copy 0"); emit("storel "+zero+", "+flag);
         guardedIntFlags_[name]=flag;
     }
-    for (const auto& name : nativeValueVars_) {
-        std::string slot=temp(), nil=temp();
-        emit(slot+" =l alloc8 8"); emit(nil+" =l call $p_nil()"); emit("storel "+nil+", "+slot);
-        nativeValueSlots_[name]=slot;
+    {
+        std::set<std::string> allSlotVars = nativeValueVars_;
+        allSlotVars.insert(paramSlotVars_.begin(), paramSlotVars_.end());
+        allSlotVars.insert(loopSlotVars_.begin(), loopSlotVars_.end());
+        allSlotVars.insert(rootSlotVars_.begin(), rootSlotVars_.end());
+        for (const auto& name : allSlotVars) {
+            std::string slot=temp();
+            emit(slot+" =l alloc8 8");
+            if (!paramSlotVars_.count(name)) {
+                /* Parameter slots are overwritten with the argument value
+                   immediately below, before any read. */
+                std::string nil=temp();
+                emit(nil+" =l call $p_nil()"); emit("storel "+nil+", "+slot);
+            }
+            nativeValueSlots_[name]=slot;
+        }
+        /* Slotted parameters start from the argument value; the environment
+           cell defined above still owns/retains it for the frame's lifetime. */
+        for (const auto& param : fn.params) {
+            auto slot = nativeValueSlots_.find(param.name);
+            if (slot == nativeValueSlots_.end()) continue;
+            emit("storel " + paramValues.at(param.name) + ", " + slot->second);
+        }
     }
     for (const auto& name : stringBuilderVars_) {
         std::string slot=temp(); emit(slot+" =l alloc8 8"); stringBuilderSlots_[name]=slot;

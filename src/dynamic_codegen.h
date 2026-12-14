@@ -25,6 +25,11 @@ private:
     std::set<std::string> nativeIntVars_;
     std::map<std::string, std::string> nativeIntSlots_;
     std::set<std::string> nativeValueVars_;
+    std::set<std::string> paramSlotVars_; /* params mirrored into QBE slots (env cell still owns the value) */
+    std::set<std::string> paramNoEnvVars_; /* slotted params never assigned in the body: no env cell is created (rooted via p_own_borrowed) */
+    bool frameless_ = false; /* current function needs no frame environment at all */
+    std::set<std::string> loopSlotVars_;  /* while-body locals mirrored into QBE slots (env cell still owns the value) */
+    std::set<std::string> rootSlotVars_;  /* root-assigned locals mirrored into QBE slots (env cell still owns the value) */
     std::set<std::string> nativeMapVars_;
     std::map<std::string, std::map<std::string, long long>> staticMapIntFields_;
     std::map<std::string, std::string> nativeValueSlots_;
@@ -67,6 +72,7 @@ private:
     void discoverNativeValueLocals(const FuncDef& fn);
     void discoverStringBuilders(const FuncDef& fn);
     void discoverGuardedIntLocals(const FuncDef& fn);
+    void discoverSlotLocals(const FuncDef& fn);
     void discoverFastForLoops(const FuncDef& fn);
     bool fastForEligible(const FuncDef& fn, const Stmt& loop);
     bool stmtMayAllocate(const Stmt& s);

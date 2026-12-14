@@ -204,12 +204,20 @@ PValue *p_int_unchecked(long long n); /* same as p_int; no range check needed */
 
 /* ---------- containers, strings, misc ---------- */
 PValue *p_index(PValue *container, PValue *key);
+PValue *p_index_int(PValue *container, long long key); /* p_index with a proven-native integer key */
 PValue *p_index_string(PValue *container, const char *key);
 PValue *p_map_get_string_unlocked(PValue *map, const char *key);
 PValue *p_list_push_int(PValue *list, long long value);
 PValue *p_list_pop(PValue *list);
 void p_index_set(PValue *container, PValue *key, PValue *value);
 void p_index_set_string(PValue *container, const char *key, PValue *value);
+/* Fused `container[key] += delta` (or -= when subtract != 0) for constant
+   string keys. When the container is a plain map whose existing entry is an
+   integer held only by the map (rc == 1, single-threaded), the entry is
+   updated in place; every other case falls back to the ordinary
+   read-add-store sequence. Temps created by the fallback are registered on
+   the resource stack like the generic code path. */
+void p_index_add_string(PValue *container, const char *key, PValue *delta, long subtract);
 PValue *p_field(PValue *container, const char *key);
 void p_field_set(PValue *container, const char *key, PValue *value);
 void p_list_add(PValue *list, PValue *value);
