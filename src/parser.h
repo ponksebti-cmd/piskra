@@ -9,16 +9,24 @@
 
 namespace piskra {
 
+// Platform names usable as declaration tags (`windows function f() { ... }`)
+// and as --platform values. The target defaults to the host OS.
+std::string hostPlatformName();
+bool isKnownPlatformName(const std::string& name);
+
 class Parser {
 public:
     Parser(const std::vector<Token>& tokens, const std::string& filename)
-        : tokens_(tokens), file_(filename) {}
+        : tokens_(tokens), file_(filename), targetPlatform_(hostPlatformName()) {}
+
+    void setTargetPlatform(const std::string& target) { targetPlatform_ = target; }
 
     Program parseProgram();
 
 private:
     const std::vector<Token>& tokens_;
     std::string file_;
+    std::string targetPlatform_; // platform this compilation targets (compile-time selection)
     size_t pos_ = 0;
     // when true, an identifier followed by '{' does not start a block/map in
     // expression position (used for loop/if/while headers, whose '{' opens
@@ -49,6 +57,8 @@ private:
     }
 
     // ---------- program ----------
+    bool scanPlatformTags(std::vector<std::string>& tags, Pos& firstPos);
+    void applyPlatformSelection(Program& prog, std::vector<StmtPtr>& scriptBody);
     FuncDef parseFuncDef();
     Param parseParam();
     TypeSpec parseTypeSpec();

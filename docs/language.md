@@ -121,6 +121,18 @@ async function fetch(seed) {
 print(await fetch(21))
 ```
 
+## Platform-specific declarations
+
+A top-level declaration can be tagged with one or more platform names (`windows`, `linux`, `macos`) to make it specific to those platforms:
+
+```pis
+windows function cwd() { ... }
+linux macos function cwd() { ... }
+function sep() { return "/" }    // untagged = default
+```
+
+The platform is chosen once, at compile time (the host OS by default; override with `--platform <name>` on `compile`, `run`, and `check`). Declarations for other platforms are dropped before semantic analysis and code generation, so they never reach the compiler backend or the linker — a Windows-only declaration does not need to type-check or link when building for Linux, and there is no runtime platform check. Tags work on any top-level declaration: functions (`function`, `async function`, `thread function`, extension methods, exported functions) and `const` bindings are grouped by name — a single tagged match for the target platform wins and drops the untagged default and other variants; with no tagged match, a lone untagged declaration is used as the default. Plain tagged assignments and destructures (`windows pathsep = "\\"`) are kept only when the target platform matches. Compiling with no matching declaration and no default is an error, as are two declarations matching the same target platform and unknown platform names. The valid names are `windows`, `linux`, and `macos`.
+
 ## Modules
 
 A program can span several files. `export` marks a top-level declaration as visible to other files; everything else stays private to its file.

@@ -4,6 +4,8 @@
 # Each tests/cases/<name>.pis is a test case:
 #   <name>.stdout  present  -> run the program; stdout must match exactly (exit 0)
 #   <name>.error   present  -> `piskra check` must fail and stderr must contain this line
+#   <name>.flags   present  -> extra word-split command-line args for the
+#                              run/check invocation (e.g. --platform linux)
 #
 # Usage: tests/run_tests.sh
 set -u
@@ -47,9 +49,13 @@ for f in "$ROOT"/tests/cases/*.pis; do
     fi
     stdout_file="$dir/$name.stdout"
     error_file="$dir/$name.error"
+    flags=""
+    if [ -f "$dir/$name.flags" ]; then
+        flags="$(cat "$dir/$name.flags")"
+    fi
 
     if [ -f "$stdout_file" ]; then
-        actual="$("$PIKRA" run "$f" 2>&1)"
+        actual="$("$PIKRA" run $flags "$f" 2>&1)"
         code=$?
         expected="$(cat "$stdout_file")"
         if [ "$code" -eq 0 ] && [ "$actual" = "$expected" ]; then
@@ -65,7 +71,7 @@ for f in "$ROOT"/tests/cases/*.pis; do
             printf '%s\n' "$actual" | sed 's/^/    | /'
         fi
     elif [ -f "$error_file" ]; then
-        err="$("$PIKRA" check "$f" 2>&1)"
+        err="$("$PIKRA" check $flags "$f" 2>&1)"
         code=$?
         expected="$(cat "$error_file")"
         if [ "$code" -ne 0 ] && printf '%s\n' "$err" | grep -qF "$expected"; then

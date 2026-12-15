@@ -1,9 +1,26 @@
 #include "parser.h"
 #include "util.h"
 
+#include <algorithm>
 #include <cstdlib>
+#include <map>
+#include <set>
 
 namespace piskra {
+
+std::string hostPlatformName() {
+#if defined(_WIN32)
+    return "windows";
+#elif defined(__APPLE__)
+    return "macos";
+#else
+    return "linux";
+#endif
+}
+
+bool isKnownPlatformName(const std::string& name) {
+    return name == "windows" || name == "linux" || name == "macos";
+}
 
 bool Parser::looksLikeImport() const {
     if (peek().text != "import") return false;
@@ -104,16 +121,201 @@ ExprPtr Parser::makeUnary(const std::string& op, ExprPtr a, Pos p) {
 }
 
 // ---------- program ----------
+
+// At the start of a top-level declaration, a run of plain identifiers
+// immediately followed by a declaration keyword is a platform tag list
+// (`windows function f() { ... }`, `linux macos const X = ...`). Anything
+// else is left alone so ordinary statements (including calls of functions
+// named like platforms) parse exactly as before.
+bool Parser::scanPlatformTags(std::vector<std::string>& tags, Pos& firstPos) {
+    // Collect plain identifiers up to the first token that can start (or
+    // modify) a declaration. `async`/`thread`/`export` are contextual
+    // starters, never tag candidates, so untagged declarations such as
+    // `async function f()` are not mistaken for tagged ones.
+    size_t i = pos_;
+    std::vector<const Token*> idents;
+    while (i < tokens_.size() && tokens_[i].kind == TokKind::Ident) {
+        const std::string& t = tokens_[i].text;
+        if (t == "async" || t == "thread" || t == "export" || t == "local" || isKeyword(t)) break;
+        idents.push_back(&tokens_[i]);
+        i++;
+    }
+    if (idents.empty()) return false;
+    const std::string after = i < tokens_.size() ? tokens_[i].text : "";
+    bool starter = after == "function" || after == "def" || after == "const" || after == "export" || after == "local" ||
+                   ((after == "async" || after == "thread") && i + 1 < tokens_.size() &&
+                    (tokens_[i + 1].text == "def" || tokens_[i + 1].text == "function" ||
+                     tokens_[i + 1].text == "async" || tokens_[i + 1].text == "thread"));
+    size_t tagCount = 0;
+    if (starter) {
+        tagCount = idents.size();
+    } else if (idents.size() >= 2 && (after == "=" || after == ":")) {
+        // Tagged plain assignment: `windows name = value` — every identifier
+        // but the last is a tag; the last is the declared name.
+        tagCount = idents.size() - 1;
+    } else if (after == "[") {
+        // Tagged destructure: `windows [a, b] = pair`. Require a comma inside
+        // the brackets so an indexed assignment like `x[a] = 5` is untouched.
+        size_t j = i + 1;
+        bool comma = false;
+        while (j < tokens_.size() && tokens_[j].kind != TokKind::Eof && tokens_[j].text != "]") {
+            if (tokens_[j].text == ",") comma = true;
+            j++;
+        }
+        if (comma && j + 1 < tokens_.size() && tokens_[j].text == "]" && tokens_[j + 1].text == "=")
+            tagCount = idents.size();
+    }
+    if (tagCount == 0) return false;
+    tags.clear();
+    for (size_t k = 0; k < tagCount; k++) {
+        const Token* t = idents[k];
+        if (!isKnownPlatformName(t->text))
+            throw CompileError(t->pos.str() + ": unknown platform '" + t->text +
+                               "' (expected one of: linux, macos, windows)", t->pos);
+        tags.push_back(t->text);
+    }
+    firstPos = idents.front()->pos;
+    pos_ += tagCount;
+    return true;
+}
+
+// Compile-time platform selection over top-level declarations, run before
+// semantic analysis and code generation so dropped declarations never reach
+// the checker, QBE, or the linker. Functions and `const` declarations are
+// grouped by name: a single tagged match wins over the untagged default
+// (and drops it); no match falls back to a lone untagged default. Plain
+// tagged assignments/destructures are platform-guarded statements: kept
+// iff the target platform is among their tags. Groups with no tagged
+// members are left untouched (the checker reports duplicates as before).
+void Parser::applyPlatformSelection(Program& prog, std::vector<StmtPtr>& scriptBody) {
+    auto matches = [&](const std::vector<std::string>& tags) {
+        return std::find(tags.begin(), tags.end(), targetPlatform_) != tags.end();
+    };
+    auto resolveGroup = [&](const std::string& name, const char* kind,
+                            const std::vector<std::vector<std::string>>& plats,
+                            const std::vector<Pos>& poss) {
+        std::set<size_t> drop;
+        bool anyTagged = false;
+        std::vector<size_t> matchIdx, untaggedIdx;
+        std::vector<std::string> allTags;
+        for (size_t i = 0; i < plats.size(); i++) {
+            if (plats[i].empty()) { untaggedIdx.push_back(i); continue; }
+            anyTagged = true;
+            for (const auto& t : plats[i])
+                if (std::find(allTags.begin(), allTags.end(), t) == allTags.end()) allTags.push_back(t);
+            if (matches(plats[i])) matchIdx.push_back(i);
+        }
+        if (!anyTagged) return drop;
+        if (matchIdx.size() > 1) {
+            const Pos& pp = poss[matchIdx[1]];
+            throw CompileError(pp.str() + ": ambiguous declaration of '" + name + "' for platform '" +
+                               targetPlatform_ + "': " + std::to_string(matchIdx.size()) + " " + kind +
+                               " declarations match", pp);
+        }
+        if (matchIdx.size() == 1) {
+            for (size_t i = 0; i < plats.size(); i++)
+                if (i != matchIdx[0]) drop.insert(i);
+            return drop;
+        }
+        if (untaggedIdx.size() == 1) {
+            for (size_t i = 0; i < plats.size(); i++)
+                if (i != untaggedIdx[0]) drop.insert(i);
+            return drop;
+        }
+        if (untaggedIdx.size() > 1) {
+            const Pos& pp = poss[untaggedIdx[1]];
+            throw CompileError(pp.str() + ": ambiguous declaration of '" + name + "' for platform '" +
+                               targetPlatform_ + "': multiple untagged " + kind + " declarations", pp);
+        }
+        std::string declaredFor;
+        for (size_t i = 0; i < allTags.size(); i++) {
+            if (i) declaredFor += ", ";
+            declaredFor += allTags[i];
+        }
+        const Pos& pp = poss.front();
+        throw CompileError(pp.str() + ": no declaration of '" + name + "' for platform '" + targetPlatform_ +
+                           "' (declared only for: " + declaredFor + ")", pp);
+    };
+
+    {   // functions (function/def, async/thread, export, extension methods)
+        std::map<std::string, std::vector<size_t>> groups;
+        for (size_t i = 0; i < prog.funcs.size(); i++) {
+            const FuncDef& fn = prog.funcs[i];
+            groups[(fn.extension ? "." : "") + fn.name].push_back(i);
+        }
+        std::set<size_t> drop;
+        for (auto& kv : groups) {
+            std::vector<std::vector<std::string>> plats;
+            std::vector<Pos> poss;
+            for (size_t i : kv.second) {
+                plats.push_back(prog.funcs[i].platforms);
+                poss.push_back(prog.funcs[i].pos);
+            }
+            for (size_t local : resolveGroup(prog.funcs[kv.second[0]].name, "function", plats, poss))
+                drop.insert(kv.second[local]);
+        }
+        if (!drop.empty()) {
+            std::vector<FuncDef> kept;
+            for (size_t i = 0; i < prog.funcs.size(); i++)
+                if (!drop.count(i)) kept.push_back(std::move(prog.funcs[i]));
+            prog.funcs = std::move(kept);
+        }
+    }
+    {   // top-level const declarations + platform-guarded plain declarations
+        auto constKey = [](const Stmt& s) {
+            if (s.kind == StmtKind::Destructure) {
+                std::string k;
+                for (size_t i = 0; i < s.names.size(); i++) {
+                    if (i) k += ",";
+                    k += s.names[i];
+                }
+                return k;
+            }
+            return (s.target && s.target->kind == ExprKind::Ident) ? s.target->name : std::string();
+        };
+        std::map<std::string, std::vector<size_t>> groups;
+        for (size_t i = 0; i < scriptBody.size(); i++)
+            if (scriptBody[i]->isConst) groups[constKey(*scriptBody[i])].push_back(i);
+        std::set<size_t> drop;
+        for (auto& kv : groups) {
+            std::vector<std::vector<std::string>> plats;
+            std::vector<Pos> poss;
+            for (size_t i : kv.second) {
+                plats.push_back(scriptBody[i]->platforms);
+                poss.push_back(scriptBody[i]->pos);
+            }
+            for (size_t local : resolveGroup(kv.first, "const", plats, poss))
+                drop.insert(kv.second[local]);
+        }
+        for (size_t i = 0; i < scriptBody.size(); i++) {
+            Stmt& s = *scriptBody[i];
+            if (s.isConst || s.platforms.empty()) continue;
+            if (!matches(s.platforms)) drop.insert(i);
+        }
+        if (!drop.empty()) {
+            std::vector<StmtPtr> kept;
+            for (size_t i = 0; i < scriptBody.size(); i++)
+                if (!drop.count(i)) kept.push_back(std::move(scriptBody[i]));
+            scriptBody = std::move(kept);
+        }
+    }
+}
+
 Program Parser::parseProgram() {
     Program prog;
     prog.file = file_;
     std::vector<StmtPtr> scriptBody;
     Pos scriptPos;
     while (peek().kind != TokKind::Eof) {
+        std::vector<std::string> tags;
+        Pos tagPos;
+        bool hadTags = scanPlatformTags(tags, tagPos);
         const std::string& text = peek().text;
         if (text == "struct") failAt(peek(), structRemovedMsg);
         else if (text == "def" || text == "function") {
-            prog.funcs.push_back(parseFuncDef());
+            FuncDef fn = parseFuncDef();
+            fn.platforms = tags;
+            prog.funcs.push_back(std::move(fn));
         } else if ((text == "async" || text == "thread") &&
                    (peekN(1).text == "def" || peekN(1).text == "function" ||
                     peekN(1).text == "async" || peekN(1).text == "thread")) {
@@ -123,6 +325,7 @@ Program Parser::parseProgram() {
                 failAt(mod, "a function cannot be both 'async' and 'thread'");
             FuncDef fn = parseFuncDef();
             if (isAsyncMod) fn.isAsync = true; else fn.isThread = true;
+            fn.platforms = tags;
             prog.funcs.push_back(std::move(fn));
         } else if (text == "import" && looksLikeImport()) {
             auto stmt = parseImportStmt(peek().pos);
@@ -135,6 +338,7 @@ Program Parser::parseProgram() {
                 FuncDef fn = parseFuncDef();
                 if (fn.extension) failAt(expTok, "extension methods cannot be exported");
                 fn.isExport = true;
+                fn.platforms = tags;
                 prog.funcs.push_back(std::move(fn));
             } else if ((head == "async" || head == "thread") &&
                        (peekN(1).text == "def" || peekN(1).text == "function" ||
@@ -147,6 +351,7 @@ Program Parser::parseProgram() {
                 if (fn.extension) failAt(expTok, "extension methods cannot be exported");
                 if (isAsyncMod) fn.isAsync = true; else fn.isThread = true;
                 fn.isExport = true;
+                fn.platforms = tags;
                 prog.funcs.push_back(std::move(fn));
             } else {
                 auto stmt = parseStmt();
@@ -155,15 +360,26 @@ Program Parser::parseProgram() {
                           stmt->kind == StmtKind::Destructure;
                 if (!ok) failAt(expTok, "'export' must precede a declaration (function, const, or assignment)");
                 stmt->isExport = true;
+                stmt->platforms = tags;
                 if (scriptBody.empty()) scriptPos = stmt->pos;
                 scriptBody.push_back(std::move(stmt));
             }
         } else {
             auto stmt = parseStmt();
+            if (hadTags) {
+                bool decl = stmt->kind == StmtKind::Destructure ||
+                            (stmt->kind == StmtKind::Assign && stmt->target &&
+                             stmt->target->kind == ExprKind::Ident);
+                if (!decl)
+                    throw CompileError(tagPos.str() +
+                        ": platform tags must precede a declaration (function, const, or assignment)", tagPos);
+                stmt->platforms = tags;
+            }
             if (scriptBody.empty()) scriptPos = stmt->pos;
             scriptBody.push_back(std::move(stmt));
         }
     }
+    applyPlatformSelection(prog, scriptBody);
     bool hasMain = false;
     for (const auto& fn : prog.funcs) hasMain |= fn.name == "main";
     if (!scriptBody.empty()) {

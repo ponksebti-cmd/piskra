@@ -150,6 +150,7 @@ struct Stmt {
     bool hasTypeAnn = false;
     bool isConst = false;  // `const name = ...` / `const [a, b] = ...`: binding may not be reassigned, value is deep-frozen
     bool isExport = false; // top-level `export` declaration: visible to importers of this module
+    std::vector<std::string> platforms; // compile-time platform tags (`windows const X = ...`); empty = all platforms
     // Import statement payload (StmtKind::Import, top level only):
     std::string modPath;   // path exactly as written ("math", "./geo.pis", "./fast.cpp")
     std::string modLocal;  // namespace form (`import name from ...`): local binding name
@@ -192,6 +193,7 @@ struct FuncDef {
     bool isExport = false; // top-level `export function ...`: visible to importers of this module
     bool isAsync = false;  // `async function`: call returns a task; body suspends at `await`
     bool isThread = false; // `thread function`: call runs the body on an OS thread
+    std::vector<std::string> platforms; // compile-time platform tags (`windows function f() {...}`); empty = all platforms
     std::vector<StmtPtr> body;
     Pos pos;
 };

@@ -1,8 +1,10 @@
 // Piskra compiler driver.
 // Usage:
-//   piskra compile <file.pis> [-o <bin>] [--ssa <file>] [--keep-ssa]
+//   piskra compile <file.pis> [-o <bin>] [--ssa <file>] [--keep-ssa] [--platform <name>]
 //   piskra run <file.pis>        (compile + run)
 //   piskra check <file.pis>      (syntax check)
+// --platform <windows|linux|macos> selects the target platform for
+// compile-time platform-specific declarations (default: host OS).
 //   piskra help
 #include "dynamic_codegen.h"
 #include "lexer.h"
@@ -33,6 +35,8 @@
 #endif
 
 namespace {
+
+std::string g_targetPlatform; // --platform override; empty means host OS
 
 struct Args {
     std::string mode;     // compile | run | check | help
@@ -559,6 +563,7 @@ std::vector<ModuleInfo> buildModuleGraph(const std::string& entryFile) {
             std::string source = slurp(mi.path);
             auto tokens = piskra::lex(source, mi.path);
             piskra::Parser parser(tokens, mi.path);
+            if (!g_targetPlatform.empty()) parser.setTargetPlatform(g_targetPlatform);
             mi.program = parser.parseProgram();
             collectModuleExports(mi);
         }
@@ -819,9 +824,11 @@ int runAndCheck(const Args& args) {
 
 void printUsage(const char* argv0) {
     std::cerr << "usage: " << argv0 << " <command> ...\n\n"
-              << "  piskra compile <file.pis> [-o <bin>] [--ssa <ssa-out>] [--keep-ssa]\n"
+              << "  piskra compile <file.pis> [-o <bin>] [--ssa <ssa-out>] [--keep-ssa] [--platform <name>]\n"
               << "  piskra run <file.pis>      compile and run\n"
               << "  piskra check <file.pis>    parse + semantic check (no codegen)\n"
+              << "  --platform <windows|linux|macos>  target platform for platform-specific\n"
+              << "                             declarations (default: host OS)\n"
               << "  piskra help\n"
               << "\n"
               << "QBE backend: built by `make qbe` or found via QBE_BIN.\n";
@@ -834,13 +841,34 @@ int main(int argc, char** argv) {
     Args args;
     args.mode = argv[1];
     if (args.mode == "help" || args.mode == "--help" || args.mode == "-h") { printUsage(argv[0]); return 0; }
+    // Pull --platform out of the remaining arguments (any position), so the
+    // mode blocks below see a clean tail whose first element is the file.
+    std::vector<std::string> tail;
+    for (int i = 2; i < argc; i++) {
+        std::string a = argv[i];
+        std::string value;
+        if (a == "--platform") {
+            if (i + 1 >= argc) { std::cerr << "error: --platform requires a platform name (windows, linux, macos)\n"; return 1; }
+            value = argv[++i];
+        } else if (a.rfind("--platform=", 0) == 0) {
+            value = a.substr(11);
+        } else {
+            tail.push_back(a);
+            continue;
+        }
+        if (!piskra::isKnownPlatformName(value)) {
+            std::cerr << "error: unknown platform '" << value << "' (expected one of: linux, macos, windows)\n";
+            return 1;
+        }
+        g_targetPlatform = value;
+    }
     if (args.mode == "compile") {
-        if (argc < 3) { std::cerr << "error: missing file\n"; printUsage(argv[0]); return 1; }
-        args.file = argv[2];
-        for (int i = 3; i < argc; i++) {
-            if (std::string(argv[i]) == "-o" && i + 1 < argc) args.out = argv[++i];
-            else if (std::string(argv[i]) == "--ssa" && i + 1 < argc) args.ssaFile = argv[++i];
-            else if (std::string(argv[i]) == "--keep-ssa") args.keepPhes = true;
+        if (tail.empty()) { std::cerr << "error: missing file\n"; printUsage(argv[0]); return 1; }
+        args.file = tail[0];
+        for (size_t i = 1; i < tail.size(); i++) {
+            if (tail[i] == "-o" && i + 1 < tail.size()) args.out = tail[++i];
+            else if (tail[i] == "--ssa" && i + 1 < tail.size()) args.ssaFile = tail[++i];
+            else if (tail[i] == "--keep-ssa") args.keepPhes = true;
         }
         std::string out = args.out;
         if (out.empty()) {
@@ -853,16 +881,17 @@ int main(int argc, char** argv) {
         return compile(args.file, out, args.ssaFile, args.keepPhes);
     }
     if (args.mode == "run") {
-        if (argc < 3) { std::cerr << "error: missing file\n"; return 1; }
-        args.file = argv[2];
+        if (tail.empty()) { std::cerr << "error: missing file\n"; return 1; }
+        args.file = tail[0];
         return runAndCheck(args);
     }
     if (args.mode == "check") {
-        if (argc < 3) { std::cerr << "error: missing file\n"; return 1; }
+        if (tail.empty()) { std::cerr << "error: missing file\n"; return 1; }
+        args.file = tail[0];
         // Parse + semantic check of the entry file and its whole module
         // graph (missing modules / missing exports are errors here too).
         try {
-            auto modules = buildModuleGraph(argv[2]);
+            auto modules = buildModuleGraph(args.file);
             for (auto& mi : modules) {
                 if (mi.native) continue;
                 piskra::checkProgram(mi.program);
