@@ -8,6 +8,10 @@ Piskra is a brace-block scripting language that compiles to QBE IL and links aga
 
 The parser accepts both top-level script statements and named functions. Top-level statements are wrapped in a generated `main`. Blocks use `{}`. Comments begin with `--` or `#`.
 
+## Platforms
+
+Piskra targets the three mainstream desktop operating systems. On Linux it uses the SysV ABI (x86-64 or arm64); on macOS, the System V (x86-64) or arm64 Darwin ABIs; on Windows, the Microsoft x64 or arm64 Windows ABIs. The compiler driver and the runtime contain the corresponding `_WIN32`/`__APPLE__` branches (executable location, QBE target selection, shell quoting, recursive-mutex and aligned-slab setup, and the fiber context switch, which saves the extra callee-saved registers of the Microsoft ABI). Windows builds use MinGW-w64 (the runtime needs pthreads via winpthreads) and produce `.exe` binaries. Fibers on Windows require x86-64 or arm64.
+
 ```pis
 x = 10
 x = "now a string"

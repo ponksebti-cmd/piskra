@@ -10,7 +10,14 @@
 #include "semantic.h"
 #include "util.h"
 
+#if !defined(_WIN32)
 #include <unistd.h>
+#include <sys/wait.h>
+#else
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -47,6 +54,7 @@ std::string slurp(const std::string& path) {
 std::string executableDir() {
     // Locate the piskra binary itself so repo-relative lookups work from
     // anywhere (e.g. tests run from another working directory).
+    char buf[4096] = {0};
 #ifdef __APPLE__
     uint32_t pathSize = 0;
     _NSGetExecutablePath(nullptr, &pathSize);
@@ -56,8 +64,15 @@ std::string executableDir() {
         size_t slash = path.rfind('/');
         if (slash != std::string::npos) return path.substr(0, slash);
     }
-#endif
-    char buf[4096] = {0};
+#elif defined(_WIN32)
+    DWORD len = GetModuleFileNameA(nullptr, buf, (DWORD)sizeof(buf) - 1);
+    if (len > 0) {
+        buf[len] = '\0';
+        std::string path(buf);
+        size_t slash = path.find_last_of("/\\");
+        if (slash != std::string::npos) return path.substr(0, slash);
+    }
+#else
     ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
     if (n > 0) {
         buf[n] = '\0';
@@ -65,6 +80,7 @@ std::string executableDir() {
         size_t slash = p.rfind('/');
         if (slash != std::string::npos) return p.substr(0, slash);
     }
+#endif
     return ".";
 }
 
@@ -72,15 +88,21 @@ std::string findQbe() {
     // explicit env var
     const char* env = std::getenv("QBE_BIN");
     if (env && *env) return env;
+#if defined(_WIN32)
+    const char* exeName = "qbe.exe";
+#else
+    const char* exeName = "qbe";
+#endif
     // built in repo (relative to the piskra binary)
-    std::string repoQbe = executableDir() + "/.qbe-build/qbe/qbe";
+    std::string repoQbe = executableDir() + "/.qbe-build/qbe/" + exeName;
     std::ifstream check(repoQbe);
     if (check.good()) return repoQbe;
     // built in repo (relative to cwd)
-    std::ifstream check2(".qbe-build/qbe/qbe");
-    if (check2.good()) return ".qbe-build/qbe/qbe";
+    std::string cwdQbe = std::string(".qbe-build/qbe/") + exeName;
+    std::ifstream check2(cwdQbe);
+    if (check2.good()) return cwdQbe;
     // system path
-    return "qbe";
+    return exeName;
 }
 
 std::string cCompiler() {
@@ -89,7 +111,13 @@ std::string cCompiler() {
 }
 
 std::string qbeTargetArgs() {
-#ifdef __APPLE__
+#if defined(_WIN32)
+#if defined(__aarch64__) || defined(__arm64__)
+    return " -t arm64_windows";
+#else
+    return " -t amd64_windows";
+#endif
+#elif defined(__APPLE__)
 #if defined(__arm64__) || defined(__aarch64__)
     return " -t arm64 -G m";
 #else
@@ -113,6 +141,17 @@ std::string qbeLinkArgs() {
 }
 
 std::string shellQuote(const std::string& value) {
+#if defined(_WIN32)
+    // cmd.exe / MinGW CRT argv rules: double-quote the value and
+    // backslash-escape embedded double quotes.
+    std::string out = "\"";
+    for (char c : value) {
+        if (c == '"') out += "\\\"";
+        else out += c;
+    }
+    out += "\"";
+    return out;
+#else
     std::string out = "'";
     for (char c : value) {
         if (c == '\'') out += "'\\''";
@@ -120,6 +159,7 @@ std::string shellQuote(const std::string& value) {
     }
     out += "'";
     return out;
+#endif
 }
 
 std::string trim(const std::string& text) {
@@ -263,8 +303,12 @@ int runCommand(const std::string& cmd, std::ostream& log) {
     status = pclose(pipe);
     log << body;
     if (status == -1) return -2;
+#if defined(_WIN32)
+    return status == 0 ? 0 : 1;
+#else
     if (WEXITSTATUS(status) != 0) return WEXITSTATUS(status);
     return 0;
+#endif
 }
 
 int compile(const std::string& file, const std::string& outBin, const std::string& ssaFile, bool keepSsa) {
@@ -338,9 +382,14 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
 }
 
 int runAndCheck(const Args& args) {
-    if (compile(args.file, "piskra_out", args.ssaFile, false) != 0) return 1;
+#if defined(_WIN32)
+    const char* outName = "piskra_out.exe";
+#else
+    const char* outName = "piskra_out";
+#endif
+    if (compile(args.file, outName, args.ssaFile, false) != 0) return 1;
     // run
-    int status = std::system("./piskra_out");
+    int status = std::system((std::string("./") + outName).c_str());
     return (status == 0) ? 0 : 1;
 }
 

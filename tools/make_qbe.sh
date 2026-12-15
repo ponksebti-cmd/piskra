@@ -12,17 +12,18 @@ COMMIT=cd778b44ba11925d65ee10ff29fe22d4a45809dd
 BUILD_DIR=.qbe-build
 QBE_DIR=$BUILD_DIR/qbe
 PATCH=$(cd "$(dirname "$0")" && pwd)/qbe-const-div.patch
+case "${OS:-}" in Windows_NT) EXE=.exe ;; *) EXE= ;; esac
 
-if [ -x "$QBE_DIR/qbe" ]; then
+if [ -x "$QBE_DIR/qbe$EXE" ]; then
     if grep -q seldivmagic "$QBE_DIR/amd64/isel.c" 2>/dev/null; then
-        echo "qbe already built: $QBE_DIR/qbe"
+        echo "qbe already built: $QBE_DIR/qbe$EXE"
         exit 0
     fi
     # Existing build predates the patch: apply it and rebuild.
     echo "qbe: applying strength-reduction patch to existing build..."
     git -C "$QBE_DIR" apply "$PATCH"
     make -C "$QBE_DIR" -j$(nproc 2>/dev/null || echo 4)
-    echo "qbe built: $QBE_DIR/qbe"
+    echo "qbe built: $QBE_DIR/qbe$EXE"
     exit 0
 fi
 
@@ -36,4 +37,4 @@ git fetch --depth 1 origin $COMMIT 2>/dev/null || true
 git checkout $COMMIT
 git apply "$PATCH"
 make -j$(nproc 2>/dev/null || echo 4)
-echo "qbe built: $QBE_DIR/qbe"
+echo "qbe built: $QBE_DIR/qbe$EXE"

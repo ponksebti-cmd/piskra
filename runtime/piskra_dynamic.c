@@ -17,7 +17,13 @@
 #include <windows.h>
 #endif
 #if !defined(__x86_64__) && !defined(__aarch64__)
+#if defined(_WIN32)
+#error "piskra fibers require x86_64 or arm64 on Windows (no ucontext there)"
+#endif
 #include <ucontext.h>
+#endif
+#if defined(_WIN32)
+#include <malloc.h> /* _aligned_malloc / _aligned_free */
 #endif
 
 /* ===========================================================================
@@ -98,7 +104,10 @@ typedef struct ThreadState {
    (temporaries, exception frames, flow slot), so suspending a fiber never
    disturbs another fiber's bookkeeping on the shared loop thread. */
 typedef struct FiberCtx {
-#if defined(__x86_64__)
+#if defined(_WIN32) && defined(__x86_64__)
+    /* Microsoft x64 ABI: rdi/rsi are callee-saved (caller-saved on SysV). */
+    void *sp, *rbx, *rbp, *rdi, *rsi, *r12, *r13, *r14, *r15, *arg;
+#elif defined(__x86_64__)
     void *sp, *rbx, *rbp, *r12, *r13, *r14, *r15, *arg;
 #elif defined(__aarch64__)
     void *x19, *x20, *x21, *x22, *x23, *x24, *x25, *x26, *x27, *x28, *fp, *lr, *sp, *arg;
@@ -142,12 +151,17 @@ static void work_dispose(DestroyWork *w) {
 
 volatile int p_locks_active = 0;
 
-static pthread_mutex_t valueMutex = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-static pthread_mutex_t envMutex = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+/* Recursive mutexes are (re)created with a recursive attr in p_init,
+   before first use (P_LOCK is a no-op until the first spawn sets
+   p_locks_active). PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP is glibc-only,
+   and winpthreads has no static recursive initializer, so plain static
+   initializers + p_init init keeps Linux, macOS and Windows working. */
+static pthread_mutex_t valueMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t envMutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t printMutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t taskMutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t extensionMutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t gcMutex = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+static pthread_mutex_t gcMutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t threadMutex = PTHREAD_MUTEX_INITIALIZER;
 #define P_LOCK(m) do { if (p_locks_active) pthread_mutex_lock(&(m)); } while (0)
 #define P_UNLOCK(m) do { if (p_locks_active) pthread_mutex_unlock(&(m)); } while (0)
@@ -425,6 +439,24 @@ static void gc_unlink_cell(PCell *c) {
    and are drained by the owner. Slabs still live at thread exit move to
    a global orphan list freed at shutdown. Pool links reuse the gcNext
    (values/envs/cells) or next (entries) field, dead once unlinked. */
+/* Slab allocations need 32 KiB alignment; posix_memalign is unavailable
+   in the Windows CRT, where _aligned_malloc/_aligned_free are used. */
+static void *piskra_aligned_alloc(size_t alignment, size_t size) {
+#if defined(_WIN32)
+    return _aligned_malloc(size, alignment);
+#else
+    void *p = NULL;
+    if (posix_memalign(&p, alignment, size) != 0) return NULL;
+    return p;
+#endif
+}
+static void piskra_aligned_free(void *p) {
+#if defined(_WIN32)
+    _aligned_free(p);
+#else
+    free(p);
+#endif
+}
 typedef struct SlabHdr {
     long onFree;               /* slots currently on the owner's freelist */
     void *owner;               /* owning ThreadState*, NULL once orphaned */
@@ -450,7 +482,7 @@ static pthread_mutex_t slabOrphanMutex = PTHREAD_MUTEX_INITIALIZER;
         SlabHdr **reg = &slab##PLUR; \
         while (*reg && *reg != h) reg = &(*reg)->next; \
         if (*reg) *reg = h->next; \
-        free(h); \
+        piskra_aligned_free(h); \
     } \
     static int slab_drain_##PLUR(SlabHdr *h) { \
         TYPE *chain = (TYPE *)__atomic_exchange_n((TYPE **)&h->retHead, NULL, __ATOMIC_ACQ_REL); \
@@ -473,7 +505,8 @@ static pthread_mutex_t slabOrphanMutex = PTHREAD_MUTEX_INITIALIZER;
         } \
         if (!v) { \
             void *base = NULL; \
-            if (posix_memalign(&base, SLAB_BYTES, SLAB_BYTES) != 0 || !base) { \
+            base = piskra_aligned_alloc(SLAB_BYTES, SLAB_BYTES); \
+            if (!base) { \
                 fprintf(stderr, "piskra: Memory: out of memory\n"); fflush(stderr); _exit(1); \
             } \
             memset(base, 0, SLAB_BYTES); \
@@ -527,7 +560,7 @@ static pthread_mutex_t slabOrphanMutex = PTHREAD_MUTEX_INITIALIZER;
     static void slab_free_orphans_##PLUR(void) { \
         SlabHdr *h = orphan##PLUR; \
         orphan##PLUR = NULL; \
-        while (h) { SlabHdr *next = h->next; free(h); h = next; } \
+        while (h) { SlabHdr *next = h->next; piskra_aligned_free(h); h = next; } \
     }
 DEFINE_SLAB_POOL(PValue, gcNext, value, Values)
 DEFINE_SLAB_POOL(PEnv, gcNext, env, Envs)
@@ -2816,7 +2849,32 @@ static ucontext_t loopUc;
 static _Thread_local Fiber *fiberStartArg;
 #endif
 
-#if defined(__x86_64__)
+#if defined(_WIN32) && defined(__x86_64__)
+__attribute__((naked)) static void fiber_ctx_switch(FiberCtx *from, FiberCtx *to) {
+    /* Microsoft x64 ABI: from=rcx, to=rdx; callee-saved rbx,rbp,rdi,rsi,r12-r15. */
+    __asm__ volatile(
+        "movq %rsp, 0(%rcx)\n\t"
+        "movq %rbx, 8(%rcx)\n\t"
+        "movq %rbp, 16(%rcx)\n\t"
+        "movq %rdi, 24(%rcx)\n\t"
+        "movq %rsi, 32(%rcx)\n\t"
+        "movq %r12, 40(%rcx)\n\t"
+        "movq %r13, 48(%rcx)\n\t"
+        "movq %r14, 56(%rcx)\n\t"
+        "movq %r15, 64(%rcx)\n\t"
+        "movq 0(%rdx), %rsp\n\t"
+        "movq 8(%rdx), %rbx\n\t"
+        "movq 16(%rdx), %rbp\n\t"
+        "movq 24(%rdx), %rdi\n\t"
+        "movq 32(%rdx), %rsi\n\t"
+        "movq 40(%rdx), %r12\n\t"
+        "movq 48(%rdx), %r13\n\t"
+        "movq 56(%rdx), %r14\n\t"
+        "movq 64(%rdx), %r15\n\t"
+        "movq 72(%rdx), %rcx\n\t"
+        "ret\n\t");
+}
+#elif defined(__x86_64__)
 __attribute__((naked)) static void fiber_ctx_switch(FiberCtx *from, FiberCtx *to) {
     __asm__ volatile(
         "movq %rsp, 0(%rdi)\n\t"
@@ -4534,8 +4592,21 @@ void p_shutdown(void) {
                 __atomic_load_n(&profReleases, __ATOMIC_RELAXED));
     }
 }
+static void init_recursive_mutex(pthread_mutex_t *m) {
+    pthread_mutexattr_t attr;
+#if !defined(_WIN32)
+    pthread_mutex_destroy(m);
+#endif
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(m, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
 void p_init(void) {
     if (initRegistered) return;
+    init_recursive_mutex(&valueMutex);
+    init_recursive_mutex(&envMutex);
+    init_recursive_mutex(&gcMutex);
     const char *profile = getenv("PISKRA_PROFILE_RUNTIME");
     runtimeProfileEnabled = profile && profile[0] && strcmp(profile, "0") != 0;
     initRegistered = 1;
