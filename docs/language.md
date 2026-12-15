@@ -152,7 +152,14 @@ There are three import forms (top level only):
 - `import geo from "./geo.pis"` binds the module itself as a value of type `Module`; exports are reached with member or index access (`geo.area_of_circle(2)`). A module value is an ordinary value: it can be stored in a variable or list, passed to a function, and compared by identity.
 - `import "setup"` loads the module for its side effects only.
 
-Paths are resolved relative to the importing file; the `.pis` suffix may be omitted. A module's top-level code runs exactly once, the first time it is imported, no matter how many files import it. Imports are live bindings: if the exporting module updates an exported variable, importers observe the new value. Imported bindings cannot be reassigned. Circular imports are allowed: a module value is created before its top-level code runs, so a cycle observes a partially initialized module until loading completes.
+A module can also pass another module's exports through unchanged with a re-export (`{ x as y }` renames). The re-exported name is the same live binding — updates in the origin module are visible through every module that re-exports it — but it is not a local binding in the re-exporting file. Re-exporting a name the origin does not export, or exporting the same name twice, is a compile-time error.
+
+```pis
+-- barrel.pis
+export { hypot, PI } from "./math.pis"
+```
+
+Paths are resolved relative to the importing file; the `.pis` suffix may be omitted. A module's top-level code runs exactly once, the first time it is imported, no matter how many files import it — the same file reached through different paths (`.`, `..`, or a symlink) is still one module. Imports are live bindings: if the exporting module updates an exported variable, importers observe the new value. Imported bindings cannot be reassigned, and module values are immutable: assigning through a namespace (`geo.x = 1`) is a runtime type error, even for exported variables — only the defining module can update its exports. Circular imports are allowed: a module value is created before its top-level code runs, so a cycle observes a partially initialized module until loading completes. Reading an exported binding before the exporting module has initialized it (only possible during a circular import) is a runtime error rather than a silent `nil`.
 
 The compiler builds the whole module graph before compiling: importing a missing file or a missing export is a compile-time error pointing at the import. Reading a non-exported name through a module value is a runtime error listing the available exports.
 

@@ -245,7 +245,7 @@ private:
             }
             if (s->kind == StmtKind::Destructure)
                 for (const auto& name : s->names) boundAnywhere_.insert(name);
-            if (s->kind == StmtKind::Import) {
+            if (s->kind == StmtKind::Import && !s->reexport) {
                 if (!s->modLocal.empty()) { boundAnywhere_.insert(s->modLocal); importedNames_.insert(s->modLocal); }
                 for (const auto& pr : s->modNames) { boundAnywhere_.insert(pr.second); importedNames_.insert(pr.second); }
             }

@@ -280,6 +280,7 @@ struct ModuleEntry {
     ModuleEntry *next;
 };
 static ModuleEntry *moduleList;
+static pthread_mutex_t moduleMutex = PTHREAD_MUTEX_INITIALIZER; /* serializes module_load */
 typedef struct CopyMemo CopyMemo;
 struct PStringBuilder;
 extern void p_string_builder_free(struct PStringBuilder *b);
@@ -746,6 +747,9 @@ static void free_env_payload(PEnv *env, DestroyWork *w) {
     release_env_into(env->parent, w);
 }
 static void free_cell_payload(PCell *cell, DestroyWork *w) {
+    free(cell->initName);
+    cell->initName = NULL;
+    cell->initPending = 0;
     release_value_into(cell->value, w);
 }
 static void process_destroy_work(DestroyWork *w) {
@@ -828,11 +832,18 @@ PCell *p_cell_new(void) {
 }
 static PValue *cell_get_borrowed(PCell *cell) {
     if (!cell) return p_nil();
+    if (cell->initPending) {
+        char buf[1024];
+        snprintf(buf, sizeof buf, "binding '%s' accessed before initialization (cyclic import)",
+                 cell->initName ? cell->initName : "?");
+        raise_error(P_ERR_TYPE, buf);
+    }
     return cell->value ? cell->value : p_nil();
 }
 PValue *p_cell_get(PCell *cell) { return own(p_retain(cell_get_borrowed(cell))); }
 void p_cell_set(PCell *cell, PValue *value) {
     if (!cell) return;
+    if (cell->initPending) { cell->initPending = 0; free(cell->initName); cell->initName = NULL; }
     value = value ? value : p_nil();
     if (value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
     value = value ? value : p_nil();
@@ -5195,18 +5206,15 @@ static PValue *module_get_fresh(PValue *c, const char *key) {
 }
 
 static void module_set(PValue *c, const char *key, PValue *value) {
-    EnvEntry *e;
-    PCell *cell;
+    (void)value;
     if (!c || c->tag != V_MODULE || !key) return;
-    check_not_frozen(c);
-    P_LOCK(envMutex);
-    e = env_find_local(c->as.module.exports, key);
-    cell = e ? e->cell : NULL;
-    P_UNLOCK(envMutex);
-    if (!cell) { module_no_export(c, key); return; }
-    P_LOCK(valueMutex);
-    p_cell_set(cell, value);
-    P_UNLOCK(valueMutex);
+    /* Namespaces are read-only views: assigning through one would rewrite
+       the exporting module's bindings (including its consts) behind its
+       back. The exporter itself writes via its own environment cells. */
+    char buf[1024];
+    snprintf(buf, sizeof buf, "cannot assign to '%s' of module '%s': module namespaces are immutable",
+             key, module_display_name(c));
+    raise_error(P_ERR_TYPE, buf);
 }
 
 PCell *p_env_own_cell(PEnv *env, const char *name) {
@@ -5248,6 +5256,8 @@ static void module_precreate_cells(ModuleEntry *entry) {
             memcpy(name, p, len);
             name[len] = '\0';
             cell = make_cell_untracked();
+            cell->initPending = 1;
+            cell->initName = copy_cstr(name);
             p_env_define_cell(entry->moduleEnv, name, cell);
             p_env_define_cell(entry->exportsEnv, name, cell);
             release_cell_impl(cell);
@@ -5260,9 +5270,10 @@ static void module_precreate_cells(ModuleEntry *entry) {
 
 static PValue *module_load(ModuleEntry *entry, int guarded) {
     long mark;
+    P_LOCK(moduleMutex); /* recursive: nested requires re-enter on this thread */
     PValue *closure, *result = NULL;
-    if (entry->state == 2) return p_retain(entry->initResult ? entry->initResult : p_nil());
-    if (entry->state == 1) return p_retain(p_nil()); /* cycle: init in progress */
+    if (entry->state == 2) { PValue *r = p_retain(entry->initResult ? entry->initResult : p_nil()); P_UNLOCK(moduleMutex); return r; }
+    if (entry->state == 1) { P_UNLOCK(moduleMutex); return p_retain(p_nil()); } /* cycle: init in progress */
     /* Everything created here lands on this thread's resource stack; the
        registry keeps its own retains and the pop releases the temporaries
        (exactly one release per registered reference). */
@@ -5318,12 +5329,19 @@ static PValue *module_load(ModuleEntry *entry, int guarded) {
         }
         if (!result) result = p_nil();
     } else {
-        result = p_call(closure, 0, NULL);
+        PValue *error = NULL;
+        if (call_guarded(closure, 0, NULL, &result, &error)) {
+            entry->state = 0; /* init failed: a later require may retry */
+            P_UNLOCK(moduleMutex);
+            if (error && error->rc >= 0) raise_value_owned(error);
+            raise_error(P_ERR_USER, "module initialization failed");
+        }
+        if (!result) result = p_nil();
     }
     entry->initResult = p_retain(result);
     entry->state = 2;
     p_pop(mark);
-    return p_retain(entry->initResult);
+    { PValue *loaded = p_retain(entry->initResult); P_UNLOCK(moduleMutex); return loaded; }
 }
 
 static ModuleEntry *module_lookup_or_raise(const char *key) {
@@ -5395,6 +5413,20 @@ void p_module_bind(PValue *module, const char *origName, PEnv *env, const char *
     cell = p_env_own_cell(module->as.module.exports, origName);
     if (!cell) { module_no_export(module, origName); return; }
     p_env_define_cell(env, alias, cell);
+    release_cell_impl(cell);
+}
+
+/* Re-export an origin module's binding under an alias in this module's
+   exports environment (same shared cell: live binding, cycle-safe). */
+void p_module_reexport(PValue *module, const char *origName, PEnv *exportsEnv, const char *alias) {
+    PCell *cell;
+    if (!module || module->tag != V_MODULE || !exportsEnv || !alias) {
+        raise_error(P_ERR_TYPE, "re-export expects a module value");
+        return;
+    }
+    cell = p_env_own_cell(module->as.module.exports, origName);
+    if (!cell) { module_no_export(module, origName); return; }
+    p_env_define_cell(exportsEnv, alias, cell);
     release_cell_impl(cell);
 }
 
@@ -5493,6 +5525,7 @@ void p_init(void) {
     init_recursive_mutex(&valueMutex);
     init_recursive_mutex(&envMutex);
     init_recursive_mutex(&gcMutex);
+    init_recursive_mutex(&moduleMutex);
     p_module_register("math", "math", builtin_math_init,
                       "PI,E,TAU,sqrt,pow,abs,floor,ceil,round,sin,cos,tan,asin,acos,atan,atan2,exp,log,log10,min,max,random,randomseed", 1);
     const char *profile = getenv("PISKRA_PROFILE_RUNTIME");

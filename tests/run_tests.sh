@@ -38,13 +38,20 @@ if [ "$IS_WINDOWS" -eq 0 ] && command -v "${CXX:-c++}" >/dev/null 2>&1; then
     fi
 fi
 
+# Symlink fixture for 116_modules_symlink_once: the same file reached via a
+# symlinked path must load exactly once (canonical module identity).
+if [ "$IS_WINDOWS" -eq 0 ]; then
+    mkdir -p "$FIXTURE_DIR/link"
+    ln -sf ../counter.pis "$FIXTURE_DIR/link/counter_link.pis"
+fi
+
 for f in "$ROOT"/tests/cases/*.pis; do
     name="$(basename "$f" .pis)"
     dir="$(dirname "$f")"
 
-    if [ "$name" = "99_shared_library" ] && [ "$IS_WINDOWS" -eq 1 ]; then
+    if { [ "$name" = "99_shared_library" ] || [ "$name" = "116_modules_symlink_once" ]; } && [ "$IS_WINDOWS" -eq 1 ]; then
         skip=$((skip + 1))
-        echo "SKIP: $name (shared-library fixture not built on Windows)"
+        echo "SKIP: $name (fixture not available on Windows)"
         continue
     fi
     stdout_file="$dir/$name.stdout"

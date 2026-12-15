@@ -46,6 +46,8 @@ struct PCell {
     int gcMark;
     PCell *gcPrev, *gcNext;
     PValue *value; /* owned */
+    int initPending;     /* 1 until first p_cell_set: cyclic-import TDZ guard */
+    char *initName;      /* owned; binding name for the TDZ error (initPending only) */
 };
 
 /* Map entry. `value` is at offset 8, which the compiler's inline cache reads
@@ -308,6 +310,7 @@ void p_module_register_shared(const char *key, const char *display, const char *
 PValue *p_require(const char *key);
 PValue *p_module_run(const char *key); /* entry point: guarded load, returns init result */
 void p_module_bind(PValue *module, const char *origName, PEnv *env, const char *alias);
+void p_module_reexport(PValue *module, const char *origName, PEnv *exportsEnv, const char *alias);
 PEnv *p_module_exports_env(PEnv *moduleEnv); /* borrowed; registry-owned */
 
 /* ---------- inline cache helpers for constant-key reads ---------- */

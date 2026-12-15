@@ -736,7 +736,7 @@ void DynamicCodegen::prepareInlineIntFunctions() {
                 if (!stmt->name2.empty()) boundNames.insert(stmt->name2);
             }
             for (const auto& n : stmt->names) boundNames.insert(n);
-            if (stmt->kind == StmtKind::Import) {
+            if (stmt->kind == StmtKind::Import && !stmt->reexport) {
                 if (!stmt->modLocal.empty()) boundNames.insert(stmt->modLocal);
                 for (const auto& pr : stmt->modNames) boundNames.insert(pr.second);
             }
@@ -3182,10 +3182,17 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
             std::string key = keyIt == importKeys_.end() ? s.modPath : keyIt->second;
             std::string mod = temp();
             emit(mod + " =l call $p_require(l " + dataString(key) + ")");
-            if (!s.modLocal.empty())
-                emit("call $p_env_define_static(l " + env + ", l " + dataString(s.modLocal) + ", l " + mod + ")");
-            for (const auto& pr : s.modNames)
-                emit("call $p_module_bind(l " + mod + ", l " + dataString(pr.first) + ", l " + env + ", l " + dataString(pr.second) + ")");
+            if (s.reexport) {
+                std::string exportsEnv = temp();
+                emit(exportsEnv + " =l call $p_module_exports_env(l " + env + ")");
+                for (const auto& pr : s.modNames)
+                    emit("call $p_module_reexport(l " + mod + ", l " + dataString(pr.first) + ", l " + exportsEnv + ", l " + dataString(pr.second) + ")");
+            } else {
+                if (!s.modLocal.empty())
+                    emit("call $p_env_define_static(l " + env + ", l " + dataString(s.modLocal) + ", l " + mod + ")");
+                for (const auto& pr : s.modNames)
+                    emit("call $p_module_bind(l " + mod + ", l " + dataString(pr.first) + ", l " + env + ", l " + dataString(pr.second) + ")");
+            }
             break;
         }
         case StmtKind::ExprStmt: (void)expr(*s.expr,env); break;
@@ -3793,7 +3800,7 @@ std::string DynamicCodegen::emitProgram() {
                 else if (stmt->kind == StmtKind::Destructure)
                     for (const auto& n : stmt->names) if (n != "_") exportedNames_.insert(n);
             }
-            if (stmt->kind == StmtKind::Import) {
+            if (stmt->kind == StmtKind::Import && !stmt->reexport) {
                 if (!stmt->modLocal.empty()) importedNames_.insert(stmt->modLocal);
                 for (const auto& pr : stmt->modNames) importedNames_.insert(pr.second);
             }

@@ -1,0 +1,2 @@
+export { x } from "./modules/cellmod.pis"
+export const x = 5

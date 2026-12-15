@@ -20,6 +20,11 @@
 #define NOMINMAX
 #include <windows.h>
 #endif
+#if defined(_WIN32)
+#include <direct.h> // _fullpath/_MAX_PATH for module path canonicalization
+#else
+#include <limits.h> // realpath for module path canonicalization
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -446,6 +451,21 @@ std::string normalizePath(const std::string& p) {
         if (!out.empty() && out.back() != '/') out += '/';
         out += parts[i];
     }
+    // Canonicalize through the filesystem when the path exists, so the same
+    // file reached via different spellings (symlinks, ./, ../) maps to one
+    // module identity and loads exactly once. Nonexistent paths keep the
+    // lexical form; the missing-module error names it.
+#if defined(_WIN32)
+    {
+        char full[_MAX_PATH];
+        if (_fullpath(full, out.c_str(), _MAX_PATH)) return full;
+    }
+#else
+    {
+        char *rp = realpath(out.c_str(), nullptr);
+        if (rp) { std::string r = rp; free(rp); return r; }
+    }
+#endif
     return out;
 }
 
@@ -616,6 +636,40 @@ std::vector<ModuleInfo> buildModuleGraph(const std::string& entryFile) {
             if (!parsed.count(tidx)) worklist.push_back(tidx);
         }
     }
+    // Resolve re-export aliases (`export {x} from "..."`) against the fully
+    // built graph. Fixpoint iteration handles chains and cycles; exports
+    // from native sources are validated at runtime instead.
+    {
+        std::vector<std::set<std::string>> directExports(mods.size());
+        for (size_t i = 0; i < mods.size(); ++i) directExports[i] = mods[i].exports;
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (size_t i = 0; i < mods.size(); ++i) {
+                if (mods[i].native || mods[i].builtin) continue;
+                for (const auto& fn : mods[i].program.funcs) {
+                    if (fn.name != "main") continue;
+                    for (const auto& stmt : fn.body) {
+                        if (stmt->kind != piskra::StmtKind::Import || !stmt->reexport) continue;
+                        auto tit = mods[i].importTargets.find(stmt->modPath);
+                        if (tit == mods[i].importTargets.end()) continue;
+                        const ModuleInfo& target = mods[tit->second];
+                        for (const auto& pr : stmt->modNames) {
+                            if (!target.native && !target.exports.count(pr.first)) continue;
+                            if (directExports[i].count(pr.second))
+                                throw piskra::CompileError(stmt->pos.str() + ": duplicate export '" + pr.second + "' in module '" + mods[i].display + "'", stmt->pos);
+                            if (!mods[i].exports.count(pr.second)) {
+                                mods[i].exports.insert(pr.second);
+                                mods[i].exportOrder.push_back(pr.second);
+                                changed = true;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
     // Named imports are checked against the target's export list now.
     for (size_t i = 0; i < mods.size(); ++i) {
         if (mods[i].native) continue;
@@ -628,8 +682,11 @@ std::vector<ModuleInfo> buildModuleGraph(const std::string& entryFile) {
                 const ModuleInfo& target = mods[tit->second];
                 if (target.native) continue; // native exports are known only at runtime
                 for (const auto& pr : stmt->modNames) {
-                    if (!target.exports.count(pr.first))
+                    if (!target.exports.count(pr.first)) {
+                        if (stmt->reexport)
+                            throw piskra::CompileError(stmt->pos.str() + ": cannot re-export '" + pr.first + "': module '" + stmt->modPath + "' has no export '" + pr.first + "'", stmt->pos);
                         throw piskra::CompileError(stmt->pos.str() + ": module '" + stmt->modPath + "' has no export '" + pr.first + "'", stmt->pos);
+                    }
                 }
             }
             break;

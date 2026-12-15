@@ -68,7 +68,7 @@ private:
     std::vector<StmtPtr> parseBlock();
     StmtPtr parseStmt();
     StmtPtr parseConstStmt(Pos pos);
-    StmtPtr parseImportStmt(Pos pos);
+    StmtPtr parseImportStmt(Pos pos, bool reexport = false);
     bool looksLikeImport() const;
     bool isExportStart() const;
     StmtPtr parseDestructureStmt(Pos pos, bool isConst = false);

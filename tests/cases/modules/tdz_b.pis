@@ -1,0 +1,9 @@
+import { aval } from "./tdz_a.pis"
+try {
+    print(aval)
+    print("read-ok")
+} catch e {
+    print("tdz-blocked")
+}
+export const bval = 7
+print("b done")

@@ -155,6 +155,7 @@ struct Stmt {
     std::string modPath;   // path exactly as written ("math", "./geo.pis", "./fast.cpp")
     std::string modLocal;  // namespace form (`import name from ...`): local binding name
     std::vector<std::pair<std::string, std::string>> modNames; // named form: (exported name, local alias)
+    bool reexport = false; // `export { name } from "..."`: share the origin binding as this module's export (no local binding)
     std::string catchName; // try/catch optional error binding name
     bool hasCatch = false;
     bool hasFinally = false;

@@ -37,13 +37,15 @@ bool Parser::isExportStart() const {
     if (n1.text == "function" || n1.text == "def" || n1.text == "const" ||
         n1.text == "async" || n1.text == "thread") return true;
     if (n1.text == "[") return true;
+    if (n1.text == "{") return true; // re-export: export { a, b as c } from "..." 
     if (n1.kind == TokKind::Ident && (peekN(2).text == "=" || peekN(2).text == ":")) return true;
     return false;
 }
 
-StmtPtr Parser::parseImportStmt(Pos pos) {
-    next(); // 'import'
+StmtPtr Parser::parseImportStmt(Pos pos, bool reexport) {
+    if (!reexport) next(); // 'import' (for a re-export the caller already consumed 'export')
     auto stmt = std::make_unique<Stmt>(StmtKind::Import, pos);
+    stmt->reexport = reexport;
     auto readPath = [&]() {
         if (peek().kind != TokKind::Str) failAt("expected a module path string");
         Token t = next();
@@ -60,7 +62,9 @@ StmtPtr Parser::parseImportStmt(Pos pos) {
             failAt(std::string("expected ") + what);
         return next().text;
     };
-    if (peek().kind == TokKind::Str) {
+    if (reexport && !at("{"))
+        failAt("expected '{' after 'export': re-export form is `export { name } from \"module\"`");
+    if (!reexport && peek().kind == TokKind::Str) {
         stmt->modPath = readPath();
     } else if (at("{")) {
         next();
@@ -334,7 +338,12 @@ Program Parser::parseProgram() {
         } else if (text == "export" && isExportStart()) {
             Token expTok = next();
             const std::string& head = peek().text;
-            if (head == "function" || head == "def") {
+            if (head == "{") {
+                auto stmt = parseImportStmt(expTok.pos, true);
+                stmt->platforms = tags;
+                if (scriptBody.empty()) scriptPos = stmt->pos;
+                scriptBody.push_back(std::move(stmt));
+            } else if (head == "function" || head == "def") {
                 FuncDef fn = parseFuncDef();
                 if (fn.extension) failAt(expTok, "extension methods cannot be exported");
                 fn.isExport = true;
