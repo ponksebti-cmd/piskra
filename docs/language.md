@@ -257,6 +257,29 @@ function makeVec(x, y) {
 print(makeVec(1, 2) + makeVec(3, 4))   -- (4, 6)
 ```
 
+## Low-level memory: `raw.memory`
+
+The built-in `raw` module (imported with `import raw from "raw"`; a local
+file named `raw` shadows it as usual) exposes safe, handle-based access to
+raw memory blocks, implemented in C++ in the runtime. `alloc(bytes)` returns
+an opaque integer handle to a zero-filled block; every operation validates
+the handle and the byte range against the block before touching it, so
+out-of-bounds accesses, use-after-free, and double-free raise ordinary
+catchable errors instead of corrupting memory. Handles are never reused
+within a process. Accesses use `memcpy`, so unaligned offsets are fine.
+
+- `alloc(n)` / `free(h)` / `realloc(h, n)` / `size(h)` / `addr(h)` — block
+  lifecycle; `addr` returns the raw address for interop with native code
+  (the escape hatch: the runtime no longer checks accesses through it).
+- `readU8 readI8 readU16 readI16 readU32 readI32 readU64 readI64 readF32
+  readF64(h, offset)` and the matching `write*(h, offset, value)` — typed
+  accessors. Integer writes range-check their type; `readU64` values wrap
+  to the signed 64-bit bit pattern so they round-trip through `writeU64`.
+- `copy(dst, dstOff, src, srcOff, len)` and `set(h, off, byte, len)` —
+  bulk operations (`copy` is overlap-safe).
+- `readStr(h, off)` reads a NUL-terminated string; `writeStr(h, off, s)`
+  writes a string plus its terminating NUL.
+
 ## Strings, operators, and built-ins
 
 Strings support interpolation (`"Hello, {name}!"`), concatenation via `..` or `+`, and `str(value)`. `len`, `int`, `float`, `type`, `globals`, `print`, and `puts` are ordinary runtime functions and can be rebound. `type(value)` returns a runtime type name; `globals()` is a live map view. `wait(seconds)` sleeps for the given number of seconds (default 1, fractions allowed), `input(prompt)` reads a line from stdin (the prompt is optional; at EOF it returns an empty string), `clear()` clears the terminal, and `exit(code)` terminates the process immediately with the given status (default 0). Calling a non-function is a runtime error.

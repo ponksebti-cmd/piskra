@@ -1,0 +1,12 @@
+oob-read	caught:	raw.memory.readI64: out of bounds (offset 12, access 8, block size 16)
+neg-offset	caught:	raw.memory.readU8: out of bounds (offset -1, access 1, block size 16)
+bad-handle	caught:	raw.memory.readU8: invalid handle 99999
+type	caught:	raw.memory.alloc: expects an integer size
+write-oob	caught:	raw.memory.writeU8: out of bounds (offset 16, access 1, block size 16)
+range	caught:	raw.memory.writeU8: value out of range
+str-too-long	caught:	raw.memory.writeStr: out of bounds (offset 0, access 17, block size 16)
+abc
+use-after-free	caught:	raw.memory.readU8: invalid handle 1
+double-free	caught:	raw.memory.free: invalid handle 1
+abc
+survived

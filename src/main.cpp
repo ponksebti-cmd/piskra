@@ -518,6 +518,7 @@ struct BuiltinModuleInfo {
 
 static const BuiltinModuleInfo kBuiltinModules[] = {
     {"math", "PI,E,TAU,sqrt,pow,abs,floor,ceil,round,sin,cos,tan,asin,acos,atan,atan2,exp,log,log10,min,max,random,randomseed"},
+    {"raw", "memory"},
 };
 
 const BuiltinModuleInfo* findBuiltinModule(const std::string& name) {
@@ -769,6 +770,27 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
         if (!keepSsa) for (const auto& f : cleanup) std::remove(f.c_str());
         return 1;
     };
+    // The built-in `raw` module is implemented in C++ (runtime/raw_memory.cpp,
+    // next to the runtime): compile and link it only when imported.
+    bool wantRaw = false;
+    for (const auto& mi : modules) if (mi.builtin && mi.key == "raw") { wantRaw = true; break; }
+    if (wantRaw) {
+        std::string rawObj = "piskra_raw_memory.o";
+        std::string cmd = shellQuote(cxxCompiler()) + " -O2 -c " + shellQuote(runtimeDir + "/raw_memory.cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(rawObj);
+        std::ostringstream log;
+        if (runCommand(cmd, log) != 0)
+            return failWith("failed to compile built-in raw module\n" + log.str());
+        extraObjects.push_back(rawObj);
+        cleanup.push_back(rawObj);
+        // The final link runs under c++ (for raw_memory.o), which would
+        // compile piskra_dynamic.c as C++; precompile it as C instead.
+        std::string runtimeObj = "piskra_runtime.o";
+        std::string cmd2 = shellQuote(cCompiler()) + " -O2 -DPISKRA_RAW_MEMORY -c " + shellQuote(runtimeC) + " -o " + shellQuote(runtimeObj);
+        if (runCommand(cmd2, log) != 0)
+            return failWith("failed to compile runtime for raw module\n" + log.str());
+        extraObjects.push_back(runtimeObj);
+        cleanup.push_back(runtimeObj);
+    }
     for (size_t i = 0; i < modules.size(); ++i) {
         ModuleInfo& mi = modules[i];
         if (mi.builtin) continue; // registered by the runtime itself (e.g. "math")
@@ -828,10 +850,12 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
         cleanup.push_back(glueAsm);
     }
     std::ostringstream linkCommand;
-    linkCommand << shellQuote(cCompiler()) << qbeLinkArgs() << " -O2 -pthread";
+    linkCommand << shellQuote(wantRaw ? cxxCompiler() : cCompiler()) << qbeLinkArgs() << " -O2 -pthread";
+
     for (const auto& f : asmFiles) linkCommand << " " << shellQuote(f);
     for (const auto& f : extraObjects) linkCommand << " " << shellQuote(f);
-    linkCommand << " " << shellQuote(runtimeC) << " -o " << shellQuote(outBin) << " -lm";
+    if (!wantRaw) linkCommand << " " << shellQuote(runtimeC);
+    linkCommand << " -o " << shellQuote(outBin) << " -lm";
 #if !defined(_WIN32)
     linkCommand << " -ldl"; // dlopen for shared-library modules
 #endif

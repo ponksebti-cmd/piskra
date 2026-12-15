@@ -5949,6 +5949,9 @@ static void init_recursive_mutex(pthread_mutex_t *m) {
     pthread_mutex_init(m, &attr);
     pthread_mutexattr_destroy(&attr);
 }
+#ifdef PISKRA_RAW_MEMORY
+extern void piskra_register_raw_builtin(void);
+#endif
 void p_init(void) {
     if (initRegistered) return;
     init_recursive_mutex(&valueMutex);
@@ -5957,6 +5960,11 @@ void p_init(void) {
     init_recursive_mutex(&moduleMutex);
     p_module_register("math", "math", builtin_math_init,
                       "PI,E,TAU,sqrt,pow,abs,floor,ceil,round,sin,cos,tan,asin,acos,atan,atan2,exp,log,log10,min,max,random,randomseed", 1);
+#ifdef PISKRA_RAW_MEMORY
+    /* The C++ `raw` module (runtime/raw_memory.cpp) is linked in by the
+       driver only when the program imports "raw". */
+    piskra_register_raw_builtin();
+#endif
     const char *profile = getenv("PISKRA_PROFILE_RUNTIME");
     runtimeProfileEnabled = profile && profile[0] && strcmp(profile, "0") != 0;
     initRegistered = 1;
