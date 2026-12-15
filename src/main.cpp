@@ -520,6 +520,7 @@ struct BuiltinModuleInfo {
 static const BuiltinModuleInfo kBuiltinModules[] = {
     {"math", "PI,E,TAU,sqrt,pow,abs,floor,ceil,round,sin,cos,tan,asin,acos,atan,atan2,exp,log,log10,min,max,random,randomseed"},
     {"raw", "memory,os,fs,ffi,net,sync"},
+    {"fs", "readFile,writeFile,appendFile,readLines,writeLines,readJson,writeJson,open,exists,isDir,isFile,stat,size,list,cwd,chdir,home,mkdir,removeFile,removeDir,removeAll,move,rename,copy,tempDir,tempFile,join,basename,dirname,ext,norm,abs,SEEK_SET,SEEK_CUR,SEEK_END"},
 };
 
 const BuiltinModuleInfo* findBuiltinModule(const std::string& name) {
@@ -774,11 +775,18 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
     // The built-in `raw` module is implemented in C++ (runtime/raw_memory.cpp,
     // next to the runtime): compile and link it only when imported.
     bool wantRaw = false;
-    for (const auto& mi : modules) if (mi.builtin && mi.key == "raw") { wantRaw = true; break; }
-    if (wantRaw) {
+    bool wantFs = false;
+    for (const auto& mi : modules) {
+        if (mi.builtin && mi.key == "raw") wantRaw = true;
+        if (mi.builtin && mi.key == "fs") wantFs = true;
+    }
+    bool wantCxx = wantRaw || wantFs;
+    if (wantCxx) {
         std::ostringstream log;
         static const char *rawSources[] = {"raw_memory", "raw_os", "raw_fs", "raw_sync", "raw_net", "raw_ffi"};
-        for (const char *rawName : rawSources) {
+        const int rawCount = wantRaw ? 6 : 0;
+        for (int ri = 0; ri < rawCount; ri++) {
+            const char *rawName = rawSources[ri];
             std::string rawObj = std::string("piskra_") + rawName + ".o";
             std::string cmd = shellQuote(cxxCompiler()) + " -O2 -c " + shellQuote(runtimeDir + "/" + rawName + ".cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(rawObj);
             if (runCommand(cmd, log) != 0)
@@ -786,10 +794,21 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
             extraObjects.push_back(rawObj);
             cleanup.push_back(rawObj);
         }
+        if (wantFs) {
+            std::string fsObj = "piskra_fs_module.o";
+            std::string cmd = shellQuote(cxxCompiler()) + " -O2 -c " + shellQuote(runtimeDir + "/fs_module.cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(fsObj);
+            if (runCommand(cmd, log) != 0)
+                return failWith("failed to compile built-in fs module\n" + log.str());
+            extraObjects.push_back(fsObj);
+            cleanup.push_back(fsObj);
+        }
         // The final link runs under c++ (for raw_memory.o), which would
         // compile piskra_dynamic.c as C++; precompile it as C instead.
         std::string runtimeObj = "piskra_runtime.o";
-        std::string cmd2 = shellQuote(cCompiler()) + " -O2 -DPISKRA_RAW_MEMORY -c " + shellQuote(runtimeC) + " -o " + shellQuote(runtimeObj);
+        std::string builtinDefs;
+        if (wantRaw) builtinDefs += " -DPISKRA_RAW_MEMORY";
+        if (wantFs) builtinDefs += " -DPISKRA_FS_MODULE";
+        std::string cmd2 = shellQuote(cCompiler()) + " -O2" + builtinDefs + " -c " + shellQuote(runtimeC) + " -o " + shellQuote(runtimeObj);
         if (runCommand(cmd2, log) != 0)
             return failWith("failed to compile runtime for raw module\n" + log.str());
         extraObjects.push_back(runtimeObj);
@@ -854,11 +873,11 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
         cleanup.push_back(glueAsm);
     }
     std::ostringstream linkCommand;
-    linkCommand << shellQuote(wantRaw ? cxxCompiler() : cCompiler()) << qbeLinkArgs() << " -O2 -pthread";
+    linkCommand << shellQuote(wantCxx ? cxxCompiler() : cCompiler()) << qbeLinkArgs() << " -O2 -pthread";
 
     for (const auto& f : asmFiles) linkCommand << " " << shellQuote(f);
     for (const auto& f : extraObjects) linkCommand << " " << shellQuote(f);
-    if (!wantRaw) linkCommand << " " << shellQuote(runtimeC);
+    if (!wantCxx) linkCommand << " " << shellQuote(runtimeC);
     linkCommand << " -o " << shellQuote(outBin) << " -lm";
 #if !defined(_WIN32)
     linkCommand << " -ldl"; // dlopen for shared-library modules

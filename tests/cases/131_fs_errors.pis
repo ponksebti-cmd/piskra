@@ -1,0 +1,24 @@
+import fs from "fs"
+
+dir = fs.tempDir()
+missing = fs.join(dir, "missing.txt")
+try {
+    fs.readFile(missing)
+    print("unexpected")
+} catch e {
+    print("read-error-caught")
+}
+try {
+    fs.open(missing, "qz")
+    print("unexpected")
+} catch e {
+    print("mode-error-caught")
+}
+try {
+    fs.readJson(missing)
+    print("unexpected")
+} catch e {
+    print("json-error-caught")
+}
+fs.removeDir(dir)
+print("fs-errors-ok")

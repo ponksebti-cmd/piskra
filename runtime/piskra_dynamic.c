@@ -5976,6 +5976,9 @@ PValue *p_program_argv_list(void) {
 #ifdef PISKRA_RAW_MEMORY
 extern void piskra_register_raw_builtin(void);
 #endif
+#ifdef PISKRA_FS_MODULE
+extern void piskra_register_fs_builtin(void);
+#endif
 void p_init(void) {
     if (initRegistered) return;
     init_recursive_mutex(&valueMutex);
@@ -5988,6 +5991,9 @@ void p_init(void) {
     /* The C++ `raw` module (runtime/raw_memory.cpp) is linked in by the
        driver only when the program imports "raw". */
     piskra_register_raw_builtin();
+#endif
+#ifdef PISKRA_FS_MODULE
+    piskra_register_fs_builtin();
 #endif
     const char *profile = getenv("PISKRA_PROFILE_RUNTIME");
     runtimeProfileEnabled = profile && profile[0] && strcmp(profile, "0") != 0;

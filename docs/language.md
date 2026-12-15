@@ -257,6 +257,40 @@ function makeVec(x, y) {
 print(makeVec(1, 2) + makeVec(3, 4))   -- (4, 6)
 ```
 
+## Files: the `fs` module
+
+The built-in `fs` module is the beginner-friendly, path-based way to work
+with files and directories. Import it with `import fs from "fs"`. Unlike
+`raw.fs`, it hides file handles, creates parent directories for file writes,
+and uses catchable errors that include the operation and path.
+
+- Text files: `readFile(path)`, `writeFile(path, text)`,
+  `appendFile(path, text)`, `readLines(path)`, and
+  `writeLines(path, lines)`. `writeLines` writes one line per list item
+  (including a final newline for a non-empty list).
+- JSON: `readJson(path)` parses JSON objects as maps and arrays as lists;
+  `writeJson(path, value[, pretty])` serializes supported Piskra values.
+  The optional third argument enables indented output. Cyclic or unsupported
+  values are rejected rather than silently omitted.
+- Queries: `exists(path)`, `isDir(path)`, `isFile(path)`, `stat(path)`
+  (map with `exists`, `isDir`, `isFile`, `size`, and `mtime`), `size(path)`,
+  and `list(path)` (entry names).
+- Directories and files: `cwd()`, `chdir(path)`, `home()`, recursive,
+  idempotent `mkdir(path)`, `removeFile(path)`, `removeDir(path)` for an
+  empty directory, and recursive `removeAll(path)`. `move(src, dst)`,
+  `rename(src, dst)`, and `copy(src, dst)` operate on paths.
+- Temporary paths: `tempDir()` creates a temporary directory and
+  `tempFile()` creates a temporary file.
+- Path helpers: `join(...)`, `basename(path)`, `dirname(path)`, `ext(path)`,
+  `norm(path)`, and `abs(path)`. `SEEK_SET`, `SEEK_CUR`, and `SEEK_END`
+  are constants used by open file objects.
+- `open(path[, mode])` returns a File object exposing `read([count])`,
+  `readAll()`, `readLine()`, `write(text)`, `seek(offset[, origin])`,
+  `tell()`, `eof()`, `flush()`, and `close()`. Its `path` and `closed`
+  fields are inspectable; stringifying it shows its path and closed state.
+  Modes use standard C file mode strings such as `"r"`, `"w"`, `"a"`,
+  and `"r+"`/`"w+"`.
+
 ## Low-level access: the `raw` module
 
 The built-in `raw` module (imported with `import raw from "raw"`; a local
