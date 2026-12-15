@@ -898,7 +898,7 @@ ExprPtr Parser::parseEquality() {
 ExprPtr Parser::parseRelational() {
     ExprPtr lhs = parseShift();
     for (;;) {
-        if (at("<") || at("<=") || at(">") || at(">=")) {
+        if (at("<") || at("<=") || at(">") || at(">=") || at("in")) {
             std::string op = next().text;
             auto rhs = parseShift();
             Pos lhsPos = lhs->pos;

@@ -2483,7 +2483,8 @@ std::string DynamicCodegen::comprehension(const Expr& e, const std::string& env)
        and temporaries; a rejecting filter pops the mark before continuing. */
     emitClause = [&](size_t clauseIndex, const std::string& outerEnv) {
         const ComprehensionClause& clause = e.comprehension[clauseIndex];
-        const std::string sequence = expr(*clause.iterable, outerEnv);
+        std::string sequence = expr(*clause.iterable, outerEnv);
+        { std::string resolved = temp(); emit(resolved + " =l call $p_iter_resolve(l " + sequence + ")"); sequence = resolved; }
         const std::string indexSlot = temp(), zero = temp();
         emit(indexSlot + " =l alloc8 8"); emit(zero + " =l copy 0"); emit("storel " + zero + ", " + indexSlot);
         const std::string condition = label("comp_cond"), body = label("comp_body"),
@@ -2742,6 +2743,7 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
             else if (e.op == "*") fn = "p_mul";
             else if (e.op == "/") fn = "p_div";
             else if (e.op == "%") fn = "p_mod";
+            else if (e.op == "in") fn = "p_contains";
             else if (e.op == "&&" || e.op == "and") fn = "p_logic_and";
             else if (e.op == "||" || e.op == "or") fn = "p_logic_or";
             else if (e.op == "&") fn = "p_bit_and";
@@ -3344,6 +3346,7 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                 hoistedGuards_ = std::move(savedGuards);
             } else {
                 std::string seq=expr(*s.expr2,env),slot=temp(),zero=temp();emit(slot+" =l alloc8 8");emit(zero+" =l copy 0");emit("storel "+zero+", "+slot);
+                { std::string resolved = temp(); emit(resolved + " =l call $p_iter_resolve(l " + seq + ")"); seq = resolved; }
                 bool canHoistCount = s.expr2->kind == ExprKind::Ident && nativeValueVars_.count(s.expr2->name);
                 std::function<bool(const Expr&)> hasSideEffectCall = [&](const Expr& e) {
                     if (e.kind == ExprKind::Call || (e.kind == ExprKind::Unary && (e.op == "spawn" || e.op == "parallel"))) return true;

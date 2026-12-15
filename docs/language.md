@@ -223,12 +223,45 @@ If a file named `math.pis` (or `math.cpp`, `math.so`, ...) sits next to your pro
 - Maps accept string, numeric, and boolean keys (not `nil`), preserve insertion order, and support both `item["name"]` and `item.name` access. Lookups are hash-backed (insertion order is still the iteration order), and any hashable value — including lists and maps — can be a key, matched structurally.
 - `for value in items` iterates list values; `for key, value in map` iterates map entries.
 - Lists and maps expose mutation helpers including `insert`, `remove`, `removeAt`, and `pop`; `.count` returns size.
+- Membership: `key in map` tests key presence, `item in list` tests structural membership, and `substring in string` tests containment.
+
+## Metatables
+
+Any map can carry a set of hooks — per-value behavior, bound the way C++ binds operators to a class: the map itself is passed as `self`, and a map with no hooks pays nothing (each operation checks for hooks once). Register a hook by calling the matching `onX` method with a plain function; the registrar returns the map, so registrations chain, and registering `nil` clears a hook. Hook names are reserved only while no entry with that name exists — a real `onIndex` key shadows the registrar. Hooks can only be defined on maps, and the handler must be a plain function (not `async`/`thread`).
+
+| Registrar | Fires | Hook arguments | Result |
+|---|---|---|---|
+| `onIndex` | reading a missing key (`m.k`, `m["k"]`) | `(self, key)` | the value read |
+| `onNewIndex` | before any store to the map | `(self, key, value)` | ignored; throwing aborts the store |
+| `onAssign` | after every store | `(self, key, value)` | ignored |
+| `onDelete` | before an existing key is removed (`delete(m, k)`, `m.remove(k)`) | `(self, key)` | ignored; throwing keeps the key |
+| `onString` | `str(m)`, `print(m)`, and `..` conversion | `(self)` | the string to use |
+| `onAdd`, `onSubtract`, `onMultiply`, `onDivide`, `onModulo` | the matching binary operator | `(self, other)` | the operation result |
+| `onEqual` | `==`, `!=` | `(self, other)` | truthy means equal |
+| `onCompare` | `<`, `<=`, `>`, `>=` | `(self, other)` | truthy means `self < other` |
+| `onLength` | `len(m)`, `m.count` | `(self)` | the length (iteration still counts real entries unless `onIterate` is set) |
+| `onIterate` | `for ... in m` and comprehensions | `(self)` | the iterable to loop over instead |
+| `onContains` | `key in m` | `(self, key)` | truthy means present |
+| `onCall` | `m(args...)` | `(self, args...)` | the call result |
+
+For binary operations the left operand's hook wins; if it has none, the right operand's hook runs with itself as `self`. Hooks apply to operators only — structural equality inside the runtime (map keys, `remove(value)` matching) is unchanged. While an `onIndex`/`onNewIndex`/`onAssign`/`onDelete` hook is running, nested operations on the same map skip that hook (the read or write still happens), so a hook may adjust its own map without recursing. `.copy()` carries the hooks to the copy.
+
+```pis
+function makeVec(x, y) {
+    v = {x: x, y: y}
+    v.onString((self) => { return "(" .. str(self.x) .. ", " .. str(self.y) .. ")" })
+    v.onAdd((self, o) => { return makeVec(self.x + o.x, self.y + o.y) })
+    v.onLength((self) => { return 2 })
+    return v
+}
+print(makeVec(1, 2) + makeVec(3, 4))   -- (4, 6)
+```
 
 ## Strings, operators, and built-ins
 
 Strings support interpolation (`"Hello, {name}!"`), concatenation via `..` or `+`, and `str(value)`. `len`, `int`, `float`, `type`, `globals`, `print`, and `puts` are ordinary runtime functions and can be rebound. `type(value)` returns a runtime type name; `globals()` is a live map view. `wait(seconds)` sleeps for the given number of seconds (default 1, fractions allowed), `input(prompt)` reads a line from stdin (the prompt is optional; at EOF it returns an empty string), `clear()` clears the terminal, and `exit(code)` terminates the process immediately with the given status (default 0). Calling a non-function is a runtime error.
 
-Arithmetic and comparison operators include `+ - * / %`, `== != < <= > >=`, bitwise `& | ^ ~`, and shifts `<< >>`. Compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`) are supported. Equality is structural for lists and maps: `[1, 2] == [1, 2]` and `{a: 1, b: 2} == {b: 2, a: 1}` are both `true` (map order does not matter, numeric `1` equals `1.0`), and cyclic structures compare coinductively.
+Arithmetic and comparison operators include `+ - * / %`, `== != < <= > >=`, membership `in`, bitwise `& | ^ ~`, and shifts `<< >>`. Compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`) are supported. Equality is structural for lists and maps: `[1, 2] == [1, 2]` and `{a: 1, b: 2} == {b: 2, a: 1}` are both `true` (map order does not matter, numeric `1` equals `1.0`), and cyclic structures compare coinductively.
 
 ## Compilation and optimization
 

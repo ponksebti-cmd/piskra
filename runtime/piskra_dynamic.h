@@ -29,6 +29,7 @@ typedef enum {
 } VTag;
 
 typedef struct PValue PValue;
+typedef struct PMeta PMeta; /* metatable hooks (defined in piskra_dynamic.c) */
 typedef struct PEnv PEnv;
 typedef struct PCell PCell;
 typedef struct Entry Entry;
@@ -120,6 +121,7 @@ struct PValue {
     int frozen;
     Entry **mapBuckets;
     size_t mapBucketCount;
+    PMeta *meta; /* metatable hooks; only V_MAP values carry one (NULL = none) */
 };
 
 /* Set to 1 immediately before the first native task is created and never
@@ -214,6 +216,34 @@ PValue *p_bit_xor(PValue *a, PValue *b);
 PValue *p_shift_left(PValue *a, PValue *b);
 PValue *p_shift_right(PValue *a, PValue *b);
 PValue *p_cmp(PValue *a, PValue *b, long op);
+
+/* ---------- metatables (value hooks on maps) ---------- */
+/* Hook ids for p_meta_define; registered from Piskra with the matching
+   `onX` registrar names (m.onAdd(fn)). A hook is a plain function taking
+   the map itself as its first argument. Passing nil clears a hook. */
+enum {
+    P_META_INDEX = 0,    /* (self, key) -> value for a missing key */
+    P_META_NEWINDEX,     /* (self, key, value) before a new key is stored */
+    P_META_ASSIGN,       /* (self, key, value) after any store */
+    P_META_DELETE,       /* (self, key) before an existing key is removed */
+    P_META_STRING,       /* (self) -> string conversion */
+    P_META_ADD,          /* (self, other) */
+    P_META_SUBTRACT,     /* (self, other) */
+    P_META_MULTIPLY,     /* (self, other) */
+    P_META_DIVIDE,       /* (self, other) */
+    P_META_MODULO,       /* (self, other) */
+    P_META_EQUAL,        /* (self, other) -> bool, for == / != */
+    P_META_COMPARE,      /* (self, other) -> bool meaning self < other */
+    P_META_LENGTH,       /* (self) -> len() */
+    P_META_ITERATE,      /* (self) -> iterable to loop over instead */
+    P_META_CONTAINS,     /* (self, key) -> bool, for `key in self` */
+    P_META_CALL,         /* (self, args...) when the map is called */
+    P_META_COUNT
+};
+void p_meta_define(PValue *map, long hook, PValue *fn); /* fn: function or nil */
+long p_meta_hook_id(const char *name); /* "onAdd" -> P_META_ADD, else -1 */
+PValue *p_contains(PValue *item, PValue *container); /* `item in container` */
+PValue *p_iter_resolve(PValue *value); /* effective iterable (onIterate) */
 long p_truthy(PValue *v);
 long long p_as_int(PValue *v);
 long p_is_int(PValue *v);

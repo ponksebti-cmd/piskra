@@ -100,6 +100,9 @@ typedef struct ThreadState {
     PExcFrame *excTop;
     int flowKind;      /* 0 none, 1 return, 2 break, 3 continue */
     PValue *flowValue; /* owned */
+    PValue *metaGuardMaps[32];   /* maps whose self-referential hooks are firing */
+    unsigned metaGuardMasks[32]; /* active-hook bitmask per guard slot */
+    int metaGuardLen;
     struct ThreadState *next;
 } ThreadState;
 
@@ -242,6 +245,20 @@ static void gc_maybe(void);
 static void gc_collect(int all);
 static PValue *own(PValue *v);
 static PValue *env_get_borrowed(PEnv *env, const char *name);
+/* Metatable hooks (implementation in the metatables section below): */
+struct PMeta {
+    PValue *hooks[P_META_COUNT];
+    int inString; /* reentrancy guard for the onString hook */
+};
+static PValue *meta_hook_of(PValue *v, int hook);
+static PValue *meta_invoke(PValue *hook, PValue **argv, long argc);
+static PValue *meta_string_or_null(PValue *v);
+static PValue *meta_invoke_guarded(PValue *map, int hook, PValue **argv, long argc);
+static int meta_registrar_id(const char *name);
+static PValue *meta_make_registrar(PValue *map, int hook);
+static int meta_has_write_hooks(PValue *v);
+static void meta_map_set(PValue *c, PValue *key, PValue *value);
+static PValue *map_delete_entry(PValue *m, PValue *key);
 static PValue *cell_get_borrowed(PCell *cell);
 static void map_set_value(PValue *m, PValue *key, PValue *value);
 static void raise_value_owned(PValue *error);
@@ -695,6 +712,12 @@ static void release_cell_into(PCell *cell, DestroyWork *w) {
 }
 
 static void free_value_payload(PValue *v, DestroyWork *w) {
+    if (v->meta) {
+        for (int i = 0; i < P_META_COUNT; i++)
+            if (v->meta->hooks[i]) release_value_into(v->meta->hooks[i], w);
+        free(v->meta);
+        v->meta = NULL;
+    }
     switch (v->tag) {
         case V_STRING:
             free(v->as.string.data);
@@ -1290,7 +1313,10 @@ static PValue *to_string_fresh(PValue *v) {
         case V_FLOAT: snprintf(buf, sizeof buf, "%.15g", v->as.real); return raw_string(buf);
         case V_BOOL: return raw_string(v->as.boolean ? "true" : "false");
         case V_LIST: return raw_string("<list>");
-        case V_MAP: return raw_string("<map>");
+        case V_MAP: {
+            PValue *s = meta_string_or_null(v);
+            return s ? s : raw_string("<map>");
+        }
         case V_FUNCTION: return raw_string("<function>");
         case V_TASK: return raw_string("<task>");
         case V_MODULE: {
@@ -1326,22 +1352,43 @@ static PValue *add_impl(PValue *a, PValue *b) {
     if ((a && a->tag == V_FLOAT) || (b && b->tag == V_FLOAT)) return p_float(number(a) + number(b));
     return raw_int(integer(a) + integer(b));
 }
-PValue *p_add(PValue *a, PValue *b) { return own(add_impl(a, b)); }
+/* Binary-operator hook: left operand's hook wins, then the right's (with
+   self always the hooked map). Returns an owned result or NULL. */
+static PValue *meta_arith(int hook, PValue *a, PValue *b) {
+    PValue *x = a ? p_deref(a) : NULL, *y = b ? p_deref(b) : NULL;
+    PValue *h = meta_hook_of(x, hook);
+    if (h) { PValue *args[2] = {x, y}; return own(meta_invoke(h, args, 2)); }
+    h = meta_hook_of(y, hook);
+    if (h) { PValue *args[2] = {y, x}; return own(meta_invoke(h, args, 2)); }
+    return NULL;
+}
+PValue *p_add(PValue *a, PValue *b) {
+    PValue *r = meta_arith(P_META_ADD, a, b);
+    return r ? r : own(add_impl(a, b));
+}
 PValue *p_sub(PValue *a, PValue *b) {
+    PValue *r = meta_arith(P_META_SUBTRACT, a, b);
+    if (r) return r;
     if ((a && a->tag == V_FLOAT) || (b && b->tag == V_FLOAT)) return p_float(number(a) - number(b));
     return own(raw_int(integer(a) - integer(b)));
 }
 PValue *p_mul(PValue *a, PValue *b) {
+    PValue *r = meta_arith(P_META_MULTIPLY, a, b);
+    if (r) return r;
     if ((a && a->tag == V_FLOAT) || (b && b->tag == V_FLOAT)) return p_float(number(a) * number(b));
     return own(raw_int(integer(a) * integer(b)));
 }
 PValue *p_div(PValue *a, PValue *b) {
+    PValue *r = meta_arith(P_META_DIVIDE, a, b);
+    if (r) return r;
     double d = number(b);
     if (d == 0) { raise_error(P_ERR_MATH, "division by zero"); return p_nil(); }
     if (a && b && a->tag == V_INT && b->tag == V_INT) return own(raw_int(a->as.integer / b->as.integer));
     return own(p_float(number(a) / d));
 }
 PValue *p_mod(PValue *a, PValue *b) {
+    PValue *r = meta_arith(P_META_MODULO, a, b);
+    if (r) return r;
     long long d = integer(b);
     if (!d) { raise_error(P_ERR_MATH, "modulo by zero"); return p_nil(); }
     return own(raw_int(integer(a) % d));
@@ -1518,7 +1565,50 @@ static int equal(PValue *a, PValue *b) {
     if (a->tag == V_NIL) return 1;
     return 0;
 }
+/* onCompare: *out receives (a < b) when either operand carries the hook. */
+static int meta_try_lt(PValue *a, PValue *b, int *out) {
+    PValue *h = meta_hook_of(a, P_META_COMPARE);
+    if (h) {
+        PValue *args[2] = {a, b};
+        PValue *r = meta_invoke(h, args, 2);
+        *out = p_truthy(r);
+        if (r && r->rc >= 0) p_release(r);
+        return 1;
+    }
+    h = meta_hook_of(b, P_META_COMPARE);
+    if (h) {
+        PValue *args[2] = {b, a};
+        PValue *r = meta_invoke(h, args, 2);
+        int t = p_truthy(r);
+        if (r && r->rc >= 0) p_release(r);
+        *out = !t;
+        return 1;
+    }
+    return 0;
+}
 PValue *p_cmp(PValue *a, PValue *b, long op) {
+    {
+        PValue *aa = a ? p_deref(a) : NULL, *bb = b ? p_deref(b) : NULL;
+        if (op == 0 || op == 1) {
+            PValue *h = meta_hook_of(aa, P_META_EQUAL);
+            PValue *self = aa, *other = bb;
+            if (!h) { h = meta_hook_of(bb, P_META_EQUAL); self = bb; other = aa; }
+            if (h) {
+                PValue *args[2] = {self, other};
+                PValue *r = meta_invoke(h, args, 2);
+                int t = p_truthy(r);
+                if (r && r->rc >= 0) p_release(r);
+                return p_bool(op == 0 ? t : !t);
+            }
+        } else {
+            int lt = 0, handled = 0;
+            if (op == 2) handled = meta_try_lt(aa, bb, &lt);
+            else if (op == 4) handled = meta_try_lt(bb, aa, &lt);
+            else if (op == 3) { handled = meta_try_lt(bb, aa, &lt); lt = !lt; }
+            else if (op == 5) { handled = meta_try_lt(aa, bb, &lt); lt = !lt; }
+            if (handled) return p_bool(lt);
+        }
+    }
     int c = 0;
     if (a && a->tag == V_STRING && b && b->tag == V_STRING) c = strcmp(a->as.string.data, b->as.string.data);
     else {
@@ -1686,6 +1776,7 @@ static int call_guarded(PValue *fn, long argc, PValue **argv, PValue **outResult
     excFrames = frame.next;
     P_UNLOCK(threadMutex);
     pop_to(frame.resMark, 0); /* release temporaries created inside the unwound call */
+    st->metaGuardLen = 0; /* unwound hooks are gone; never leave a map muted */
     if (outError) *outError = frame.error;
     else if (frame.error && frame.error->rc >= 0) p_release(frame.error);
     if (outResult) *outResult = p_nil();
@@ -2250,9 +2341,19 @@ static PValue *index_fresh(PValue *c, PValue *key) {
             }
             P_LOCK(valueMutex);
             Entry *e = map_find_key(c, key);
-            PValue *v = e ? p_retain(e->value) : p_nil();
+            PValue *v = e ? p_retain(e->value) : NULL;
             P_UNLOCK(valueMutex);
-            return v;
+            if (v) return v;
+            if (key && key->tag == V_STRING) {
+                int id = meta_registrar_id(string_data(key));
+                if (id >= 0) return meta_make_registrar(c, id);
+            }
+            if (meta_hook_of(c, P_META_INDEX)) {
+                PValue *args[2] = {c, key};
+                PValue *r = meta_invoke_guarded(c, P_META_INDEX, args, 2);
+                return r ? r : p_nil();
+            }
+            return p_nil();
         }
         case V_STRING: {
             long long i = integer(key);
@@ -2286,8 +2387,19 @@ PValue *p_index_string(PValue *c, const char *key) {
         if (c->as.map.viewEnv) return p_env_get(c->as.map.viewEnv, key);
         P_LOCK(valueMutex);
         Entry *e = map_find_string(c, key);
-        PValue *v = e ? p_retain(e->value) : p_nil();
+        PValue *v = e ? p_retain(e->value) : NULL;
         P_UNLOCK(valueMutex);
+        if (!v) {
+            int id = meta_registrar_id(key);
+            if (id >= 0) return own(meta_make_registrar(c, id));
+            if (meta_hook_of(c, P_META_INDEX)) {
+                PValue *boxed = own(raw_string(key ? key : ""));
+                PValue *args[2] = {c, boxed};
+                PValue *r = meta_invoke_guarded(c, P_META_INDEX, args, 2);
+                return r ? own(r) : p_nil();
+            }
+            return p_nil();
+        }
         return own(v);
     }
     if (c->tag == V_MODULE) return own(module_get_fresh(c, key));
@@ -2318,7 +2430,7 @@ static PValue *field_fresh(PValue *c, const char *key) {
     if (!strcmp(key, "count") && (c->tag == V_LIST || c->tag == V_MAP || c->tag == V_STRING)) {
         long long n = 0;
         if (c->tag == V_LIST) { P_LOCK(valueMutex); n = (long long)c->as.list.len; P_UNLOCK(valueMutex); }
-        else if (c->tag == V_MAP) { n = c->as.map.viewEnv ? env_visible_count(c->as.map.viewEnv) : (long long)c->as.map.len; }
+        else if (c->tag == V_MAP) { n = c->as.map.viewEnv ? env_visible_count(c->as.map.viewEnv) : p_count(c); }
         else n = string_size(c);
         return raw_int(n);
     }
@@ -2329,9 +2441,18 @@ static PValue *field_fresh(PValue *c, const char *key) {
         }
         P_LOCK(valueMutex);
         Entry *e = map_find_string(c, key);
-        PValue *v = e ? p_retain(e->value) : p_nil();
+        PValue *v = e ? p_retain(e->value) : NULL;
         P_UNLOCK(valueMutex);
-        return v;
+        if (v) return v;
+        int id = meta_registrar_id(key);
+        if (id >= 0) return meta_make_registrar(c, id);
+        if (meta_hook_of(c, P_META_INDEX)) {
+            PValue *boxed = own(raw_string(key ? key : ""));
+            PValue *args[2] = {c, boxed};
+            PValue *r = meta_invoke_guarded(c, P_META_INDEX, args, 2);
+            return r ? r : p_nil();
+        }
+        return p_nil();
     }
     if (c->tag == V_MODULE) return module_get_fresh(c, key);
     return p_nil();
@@ -2348,7 +2469,11 @@ void p_index_set(PValue *c, PValue *key, PValue *value) {
         module_set(c, string_data(key), value);
         return;
     }
-    if (c->tag == V_MAP) { map_set_value(c, key, value); return; }
+    if (c->tag == V_MAP) {
+        if (meta_has_write_hooks(c)) { meta_map_set(c, key, value); return; }
+        map_set_value(c, key, value);
+        return;
+    }
     if (c->tag == V_STRING) {
         long long i = integer(key);
         PValue *ch = value ? to_string_fresh(value) : raw_string("");
@@ -2434,6 +2559,11 @@ void p_index_set_string(PValue *c, const char *key, PValue *value) {
     if (c && c->tag == V_MAP && key) {
         check_not_frozen(c);
         if (c->as.map.viewEnv) { env_store(c->as.map.viewEnv, key, value, 0, 1); return; }
+        if (meta_has_write_hooks(c)) {
+            PValue *boxedKey = own(raw_string(key ? key : ""));
+            p_index_set(c, boxedKey, value);
+            return;
+        }
         P_LOCK(valueMutex);
         Entry *entry = map_find_string(c, key);
         if (entry) {
@@ -2456,7 +2586,7 @@ void p_index_add_string(PValue *container, const char *key, PValue *delta, long 
     if (!p_locks_active && container && key) {
         PValue *c = p_deref(container);
         PValue *d = p_deref(delta);
-        if (c && c->tag == V_MAP && !c->as.map.viewEnv && !c->frozen && d && d->tag == V_INT) {
+        if (c && c->tag == V_MAP && !c->as.map.viewEnv && !c->frozen && !c->meta && d && d->tag == V_INT) {
             P_LOCK(valueMutex);
             Entry *entry = map_find_string(c, key);
             /* rc == 1: the map entry is the sole owner of this integer
@@ -2488,7 +2618,7 @@ void p_index_add_string_len(PValue *container, const char *key, PValue *value, l
     long long len = p_count(value);
     if (!p_locks_active && container && key) {
         PValue *c = p_deref(container);
-        if (c && c->tag == V_MAP && !c->as.map.viewEnv && !c->frozen) {
+        if (c && c->tag == V_MAP && !c->as.map.viewEnv && !c->frozen && !c->meta) {
             P_LOCK(valueMutex);
             Entry *entry = map_find_string(c, key);
             if (entry && entry->value && entry->value->tag == V_INT && entry->value->rc == 1 && !entry->value->frozen) {
@@ -2516,6 +2646,11 @@ void p_field_set(PValue *c, const char *key, PValue *value) {
     check_not_frozen(c);
     if (c->as.map.viewEnv) {
         env_store(c->as.map.viewEnv, key, value, 0, 0);
+        return;
+    }
+    if (meta_has_write_hooks(c)) {
+        PValue *boxedKey = own(raw_string(key ? key : ""));
+        p_index_set(c, boxedKey, value);
         return;
     }
     map_set_string(c, key, value);
@@ -2617,27 +2752,8 @@ PValue *p_method(PValue *r, const char *name, long argc, PValue **argv) {
         check_not_frozen(recv);
         if (argc > 0) {
             PValue *key = p_deref(argv[0]);
-            P_LOCK(valueMutex);
-            Entry **link = &recv->as.map.first;
-            Entry *prev = NULL;
-            while (*link) {
-                Entry *e = *link;
-                if (equal(e->keyValue, key)) {
-                    *link = e->next;
-                    if (recv->as.map.last == e) recv->as.map.last = prev;
-                    recv->as.map.len--;
-                    recv->as.map.gen++;
-                    map_bucket_remove(recv, e);
-                    P_UNLOCK(valueMutex);
-                    p_release(e->keyValue);
-                    p_release(e->value);
-                    pool_put_mapentry(e);
-                    return own(p_retain(recv));
-                }
-                prev = e;
-                link = &e->next;
-            }
-            P_UNLOCK(valueMutex);
+            PValue *removed = map_delete_entry(recv, key);
+            if (removed && removed->rc >= 0) p_release(removed);
         }
         return own(p_retain(recv));
     }
@@ -2645,8 +2761,293 @@ PValue *p_method(PValue *r, const char *name, long argc, PValue **argv) {
     return p_nil();
 }
 
+/* ============================ metatables (value hooks) ============================
+   A map may carry a PMeta: a fixed set of optional hook functions, bound
+   per value C++-operator style (user.onAdd(fn) installs the `+` behavior
+   for that one map). Operation funnels test for a hook with a single NULL
+   check on the value's meta pointer, so plain maps pay nothing. Hook
+   arguments are borrowed (self first); results cross the call-frame pop
+   via retained references (the p_mark/p_call/p_pop pattern of the list
+   builtins). Hooks fire only through the operator funnels: internal
+   structural equality (map keys, list membership scans) is unaffected. */
+
+static PValue *meta_hook_of(PValue *v, int hook) {
+    if (!v || v->tag != V_MAP || v->as.map.viewEnv || !v->meta) return NULL;
+    return v->meta->hooks[hook];
+}
+/* Owned, unregistered result (retained across the frame pop); the caller
+   releases it when its rc >= 0. */
+static PValue *meta_invoke(PValue *hook, PValue **argv, long argc) {
+    long m = p_mark();
+    PValue *r = p_call(hook, argc, argv);
+    PValue *out = p_retain(r ? r : p_nil());
+    p_pop(m);
+    return out;
+}
+static void meta_hook_release(PValue *r) { if (r && r->rc >= 0) p_release(r); }
+
+/* Reentrancy guard for the self-referential hooks (onIndex, onNewIndex,
+   onAssign, onDelete): while one is firing for a map, nested operations
+   on the same map skip it (the read/write still happens). This is the
+   escape hatch that lets a hook adjust its own map — e.g. an onAssign
+   counter — instead of recursing forever. State lives in the
+   ThreadState and resets when an exception unwinds through
+   call_guarded, so a raising hook cannot leave a map permanently muted.
+   Returns a NULL result when no hook exists or reentry is blocked. */
+static int meta_guard_enter(PValue *map, int hook) {
+    ThreadState *st = thread_state();
+    unsigned bit = 1u << hook;
+    for (int i = 0; i < st->metaGuardLen; i++) {
+        if (st->metaGuardMaps[i] == map) {
+            if (st->metaGuardMasks[i] & bit) return 0;
+            st->metaGuardMasks[i] |= bit;
+            return 1;
+        }
+    }
+    if (st->metaGuardLen >= 32) return 1; /* saturated: fire unguarded */
+    st->metaGuardMaps[st->metaGuardLen] = map;
+    st->metaGuardMasks[st->metaGuardLen] = bit;
+    st->metaGuardLen++;
+    return 1;
+}
+static void meta_guard_leave(PValue *map, int hook) {
+    ThreadState *st = thread_state();
+    unsigned bit = 1u << hook;
+    for (int i = 0; i < st->metaGuardLen; i++) {
+        if (st->metaGuardMaps[i] == map) {
+            st->metaGuardMasks[i] &= ~bit;
+            if (!st->metaGuardMasks[i]) {
+                st->metaGuardLen--;
+                st->metaGuardMaps[i] = st->metaGuardMaps[st->metaGuardLen];
+                st->metaGuardMasks[i] = st->metaGuardMasks[st->metaGuardLen];
+            }
+            return;
+        }
+    }
+}
+static PValue *meta_invoke_guarded(PValue *map, int hook, PValue **argv, long argc) {
+    PValue *h = meta_hook_of(map, hook);
+    if (!h) return NULL;
+    if (!meta_guard_enter(map, hook)) return NULL;
+    PValue *r = meta_invoke(h, argv, argc);
+    meta_guard_leave(map, hook);
+    return r;
+}
+
+static const char *const meta_hook_names[P_META_COUNT] = {
+    "onIndex", "onNewIndex", "onAssign", "onDelete", "onString",
+    "onAdd", "onSubtract", "onMultiply", "onDivide", "onModulo",
+    "onEqual", "onCompare", "onLength", "onIterate", "onContains", "onCall"
+};
+long p_meta_hook_id(const char *name) {
+    if (!name || name[0] != 'o' || name[1] != 'n') return -1;
+    for (int i = 0; i < P_META_COUNT; i++)
+        if (!strcmp(name, meta_hook_names[i])) return i;
+    return -1;
+}
+static int meta_registrar_id(const char *name) { return (int)p_meta_hook_id(name); }
+
+void p_meta_define(PValue *map, long hook, PValue *fn) {
+    PValue *m = map ? p_deref(map) : NULL;
+    PValue *f = fn ? p_deref(fn) : NULL;
+    if (!m || m->tag != V_MAP || m->as.map.viewEnv) {
+        raise_error(P_ERR_TYPE, "hooks can only be defined on maps");
+        return;
+    }
+    if (hook < 0 || hook >= P_META_COUNT) {
+        raise_error(P_ERR_TYPE, "unknown metatable hook");
+        return;
+    }
+    if (f && f->tag != V_NIL) {
+        if (f->tag != V_FUNCTION || f->as.function.kind != 0) {
+            char msg[160];
+            snprintf(msg, sizeof msg, "%s expects a plain function (or nil to clear)", meta_hook_names[hook]);
+            raise_error(P_ERR_TYPE, msg);
+            return;
+        }
+    } else f = NULL; /* nil clears the hook */
+    if (!m->meta) {
+        if (!f) return;
+        m->meta = (PMeta *)xmalloc(sizeof(PMeta));
+        memset(m->meta, 0, sizeof(PMeta));
+    }
+    PValue *old = m->meta->hooks[hook];
+    m->meta->hooks[hook] = f ? p_retain(f) : NULL;
+    if (old && old->rc >= 0) p_release(old);
+    if (!f) {
+        int any = 0;
+        for (int i = 0; i < P_META_COUNT; i++) if (m->meta->hooks[i]) { any = 1; break; }
+        if (!any) { free(m->meta); m->meta = NULL; }
+    }
+}
+static PMeta *meta_clone(PMeta *src) {
+    PMeta *copy = (PMeta *)xmalloc(sizeof(PMeta));
+    memset(copy, 0, sizeof(PMeta));
+    for (int i = 0; i < P_META_COUNT; i++)
+        if (src->hooks[i]) copy->hooks[i] = p_retain(src->hooks[i]);
+    return copy;
+}
+static int meta_has_write_hooks(PValue *v) {
+    return meta_hook_of(v, P_META_NEWINDEX) != NULL || meta_hook_of(v, P_META_ASSIGN) != NULL;
+}
+/* Hooked map store: onNewIndex runs before the write on every store
+   (new and existing keys alike; raising aborts it, so it serves as a
+   validation guard), onAssign is notified after every successful store. */
+static void meta_map_set(PValue *c, PValue *key, PValue *value) {
+    if (!key) key = p_nil();
+    if (!value) value = p_nil();
+    if (meta_hook_of(c, P_META_NEWINDEX)) {
+        PValue *args[3] = {c, key, value};
+        meta_hook_release(meta_invoke_guarded(c, P_META_NEWINDEX, args, 3));
+    }
+    map_set_value(c, key, value);
+    if (meta_hook_of(c, P_META_ASSIGN)) {
+        PValue *args[3] = {c, key, value};
+        meta_hook_release(meta_invoke_guarded(c, P_META_ASSIGN, args, 3));
+    }
+}
+/* Removes key from m; fires onDelete before unlinking an existing entry
+   (raising aborts the delete). Returns the removed value retained and
+   unregistered, or the nil singleton when the key was absent. The caller
+   performs the usual frozen/view checks first. */
+static PValue *map_delete_entry(PValue *m, PValue *key) {
+    P_LOCK(valueMutex);
+    Entry *e = map_find_key(m, key);
+    P_UNLOCK(valueMutex);
+    if (!e) return p_nil();
+    if (meta_hook_of(m, P_META_DELETE)) {
+        PValue *args[2] = {m, key};
+        meta_hook_release(meta_invoke_guarded(m, P_META_DELETE, args, 2));
+    }
+    P_LOCK(valueMutex);
+    Entry **link = &m->as.map.first;
+    Entry *prev = NULL;
+    Entry *cur = *link;
+    while (cur) {
+        if (equal(cur->keyValue, key)) {
+            *link = cur->next;
+            if (m->as.map.last == cur) m->as.map.last = prev;
+            m->as.map.len--;
+            m->as.map.gen++;
+            map_bucket_remove(m, cur);
+            PValue *removed = p_retain(cur->value);
+            P_UNLOCK(valueMutex);
+            p_release(cur->keyValue);
+            p_release(cur->value);
+            pool_put_mapentry(cur);
+            return removed;
+        }
+        prev = cur;
+        link = &cur->next;
+        cur = *link;
+    }
+    P_UNLOCK(valueMutex);
+    return p_nil();
+}
+/* `m.onAdd` when m has no such entry: a bound registrar function value.
+   Calling it installs (or with nil clears) the hook and returns m. */
+static PValue *bi_meta_registrar(PEnv *e, long n, PValue **a) {
+    PValue *self = p_deref(env_get_borrowed(e, "\001meta_self"));
+    PValue *idv = env_get_borrowed(e, "\001meta_hook");
+    long hook = (idv && idv->tag == V_INT) ? (long)idv->as.integer : -1;
+    const char *name = (hook >= 0 && hook < P_META_COUNT) ? meta_hook_names[hook] : "on?";
+    if (n < 1) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "%s expects a handler function", name);
+        raise_error(P_ERR_TYPE, msg);
+        return p_nil();
+    }
+    if (!self || self->tag != V_MAP || self->as.map.viewEnv) {
+        raise_error(P_ERR_TYPE, "hook registrar lost its map");
+        return p_nil();
+    }
+    p_meta_define(self, hook, a[0]);
+    return own(p_retain(self));
+}
+static PValue *meta_make_registrar(PValue *map, int hook) {
+    PEnv *e = p_env_new(NULL);
+    PValue *idv = raw_int(hook);
+    p_env_define(e, "\001meta_hook", idv);
+    if (idv->rc >= 0) p_release(idv);
+    p_env_define(e, "\001meta_self", map);
+    PValue *f = raw_function(bi_meta_registrar, e, "", 1, 0);
+    /* no release: p_env_new's resource-stack registration balances at the
+       scope pop, and the function's retain keeps the env alive beyond it */
+    return f;
+}
+/* onString conversion: owned, unregistered string, or NULL to use the
+   default "<map>" rendering (no hook, hook returned the map itself, or
+   the hook is already running for this map). */
+static PValue *meta_string_or_null(PValue *v) {
+    PValue *h = meta_hook_of(v, P_META_STRING);
+    if (!h || v->meta->inString) return NULL;
+    v->meta->inString = 1;
+    PValue *args[1] = {v};
+    PValue *r = meta_invoke(h, args, 1);
+    v->meta->inString = 0;
+    if (!r || r == v) { meta_hook_release(r); return NULL; }
+    if (r->tag == V_STRING) return r;
+    PValue *s = to_string_fresh(r);
+    meta_hook_release(r);
+    return s;
+}
+PValue *p_iter_resolve(PValue *value) {
+    PValue *c = value ? p_deref(value) : NULL;
+    PValue *h = meta_hook_of(c, P_META_ITERATE);
+    if (!h) return value;
+    PValue *args[1] = {c};
+    return own(meta_invoke(h, args, 1));
+}
+PValue *p_contains(PValue *item, PValue *container) {
+    PValue *c = container ? p_deref(container) : NULL;
+    PValue *k = item ? p_deref(item) : NULL;
+    if (!c || !k) return p_bool(0);
+    if (c->tag == V_MAP && !c->as.map.viewEnv) {
+        PValue *h = meta_hook_of(c, P_META_CONTAINS);
+        if (h) {
+            PValue *args[2] = {c, k};
+            PValue *r = meta_invoke(h, args, 2);
+            int t = p_truthy(r);
+            meta_hook_release(r);
+            return p_bool(t);
+        }
+        P_LOCK(valueMutex);
+        int found = map_find_key(c, k) != NULL;
+        P_UNLOCK(valueMutex);
+        return p_bool(found);
+    }
+    if (c->tag == V_LIST) {
+        P_LOCK(valueMutex);
+        int found = 0;
+        if (c->as.list.integerOnly) {
+            if (k->tag == V_INT || k->tag == V_FLOAT) {
+                double d = number(k);
+                for (size_t i = 0; i < c->as.list.len; i++)
+                    if ((double)list_load_int(c, i) == d) { found = 1; break; }
+            }
+        } else {
+            for (size_t i = 0; i < c->as.list.len && !found; i++)
+                if (equal(c->as.list.items[i], k)) found = 1;
+        }
+        P_UNLOCK(valueMutex);
+        return p_bool(found);
+    }
+    if (c->tag == V_STRING && k->tag == V_STRING) {
+        long n = string_size(c), m = string_size(k);
+        if (m == 0) return p_bool(1);
+        if (m > n) return p_bool(0);
+        const char *hay = string_data(c), *needle = string_data(k);
+        for (long i = 0; i + m <= n; i++)
+            if (!memcmp(hay + i, needle, (size_t)m)) return p_bool(1);
+        return p_bool(0);
+    }
+    if (c->tag == V_MODULE && k->tag == V_STRING)
+        return p_bool(module_find_borrowed(c, string_data(k)) != NULL);
+    return p_bool(0);
+}
+
 /* ============================ iteration ============================ */
-long long p_count(PValue *v) {
+static long long count_raw(PValue *v) {
     if (!v) return 0;
     if (v->tag == V_REF) v = cell_get_borrowed(v->as.reference.cell);
     if (v->tag == V_LIST) { P_LOCK(valueMutex); long long n = (long long)v->as.list.len; P_UNLOCK(valueMutex); return n; }
@@ -2664,7 +3065,23 @@ long long p_count(PValue *v) {
     }
     return 0;
 }
-long long p_iter_count(PValue *v) { return p_count(v); }
+long long p_count(PValue *v) {
+    if (!v) return 0;
+    PValue *c = p_deref(v);
+    PValue *h = meta_hook_of(c, P_META_LENGTH);
+    if (h) {
+        PValue *args[1] = {c};
+        PValue *r = meta_invoke(h, args, 1);
+        long long n = r ? integer(r) : 0;
+        if (r && r->rc >= 0) p_release(r);
+        return n;
+    }
+    return count_raw(v);
+}
+/* Iteration counts stay structural: p_iter_resolve substitutes an
+   onIterate map's effective iterable before counting, and onLength is a
+   len()/.count concern only. */
+long long p_iter_count(PValue *v) { return count_raw(v); }
 /* Owned, unregistered key/value for position `i` (0-based). */
 static PValue *iter_key_fresh(PValue *v, long long i) {
     if (!v) return p_nil();
@@ -2763,7 +3180,13 @@ PValue *p_print_values(long argc, PValue **argv) {
         else if (v->tag == V_FLOAT) printf("%.15g", v->as.real);
         else if (v->tag == V_BOOL) fputs(v->as.boolean ? "true" : "false", stdout);
         else if (v->tag == V_LIST) fputs("<list>", stdout);
-        else if (v->tag == V_MAP) fputs("<map>", stdout);
+        else if (v->tag == V_MAP) {
+            PValue *s = meta_string_or_null(v);
+            if (s) {
+                fwrite(string_data(s), 1, (size_t)string_size(s), stdout);
+                if (s->rc >= 0) p_release(s);
+            } else fputs("<map>", stdout);
+        }
         else if (v->tag == V_TASK) fputs("<task>", stdout);
         else if (v->tag == V_MODULE) {
             const char *disp = module_display_name(v);
@@ -2845,6 +3268,7 @@ static PValue *copy_impl(PValue *value, CopyMemo *memo) {
             }
         }
     }
+    if (value->tag == V_MAP && value->meta) copy->meta = meta_clone(value->meta);
     return copy;
 }
 PValue *p_copy_value(PValue *value) { return own(copy_entry(value)); }
@@ -2880,11 +3304,22 @@ PValue *p_exit(PValue *result, long mark) {
 static PValue *p_spawn_async(PValue *fnValue, long argc, PValue **argv);
 PValue *p_call(PValue *fnValue, long argc, PValue **argv) {
     PValue *fn = p_deref(fnValue);
+    if (argc < 0) { raise_error(P_ERR_TYPE, "invalid argument count"); return p_nil(); }
+    {
+        PValue *callHook = meta_hook_of(fn, P_META_CALL);
+        if (callHook) {
+            PValue **args2 = (PValue **)xmalloc(sizeof(PValue *) * (size_t)(argc + 1));
+            args2[0] = fn;
+            for (long i = 0; i < argc; i++) args2[i + 1] = argv[i];
+            PValue *r = meta_invoke(callHook, args2, argc + 1);
+            free(args2);
+            return own(r);
+        }
+    }
     if (!fn || fn->tag != V_FUNCTION || !fn->as.function.call) {
         raise_error(P_ERR_TYPE, "attempt to call a non-function");
         return p_nil();
     }
-    if (argc < 0) { raise_error(P_ERR_TYPE, "invalid argument count"); return p_nil(); }
     if (fn->as.function.kind == 1) return p_spawn_async(fnValue, argc, argv);
     if (fn->as.function.kind == 2) return p_spawn(fnValue, argc, argv, 1);
     PValue *result = fn->as.function.call(fn->as.function.env, argc, argv);
@@ -3765,6 +4200,8 @@ static void gc_mark_all(MarkStack *ms) {
                 case V_REF: ms_cell(ms, v->as.reference.cell); break;
                 default: break;
             }
+            if (v->meta)
+                for (int i = 0; i < P_META_COUNT; i++) ms_value(ms, v->meta->hooks[i]);
         }
         while (ms->elen) {
             PEnv *e = ms->envs[--ms->elen];
@@ -3811,6 +4248,12 @@ static void gc_sever_value(PValue *v) {
             if (v->as.reference.cell && (v->as.reference.cell->gcGone || v->as.reference.cell->rc < 0)) v->as.reference.cell = NULL;
             break;
         default: break;
+    }
+    if (v->meta) {
+        for (int i = 0; i < P_META_COUNT; i++) {
+            PValue *h = v->meta->hooks[i];
+            if (h && (h->gcGone || h->rc < 0)) v->meta->hooks[i] = NULL;
+        }
     }
 }
 static void gc_sever_env(PEnv *env) {
@@ -4525,29 +4968,7 @@ static PValue *bi_delete(PEnv *e, long n, PValue **a) {
     if (m->as.map.viewEnv) { raise_error(P_ERR_TYPE, "cannot delete from the globals view"); return p_nil(); }
     check_not_frozen(m);
     PValue *key = p_deref(a[1]);
-    P_LOCK(valueMutex);
-    Entry **link = &m->as.map.first;
-    Entry *prev = NULL;
-    while (*link) {
-        Entry *cur = *link;
-        if (equal(cur->keyValue, key)) {
-            *link = cur->next;
-            if (m->as.map.last == cur) m->as.map.last = prev;
-            m->as.map.len--;
-            m->as.map.gen++;
-            map_bucket_remove(m, cur);
-            PValue *removed = p_retain(cur->value);
-            P_UNLOCK(valueMutex);
-            p_release(cur->keyValue);
-            p_release(cur->value);
-            pool_put_mapentry(cur);
-            return own(removed);
-        }
-        prev = cur;
-        link = &cur->next;
-    }
-    P_UNLOCK(valueMutex);
-    return p_nil();
+    return own(map_delete_entry(m, key));
 }
 static PValue *bi_merge(PEnv *e, long n, PValue **a) {
     (void)e;
@@ -4940,8 +5361,15 @@ PValue *p_ic_index(PValue *obj, const char *key, MapIC *ic) {
         }
         Entry *e = map_find_string(obj, key);
         ic->map = obj; ic->entry = e; ic->gen = obj->as.map.gen;
-        PValue *v = e ? p_retain(e->value) : p_nil();
+        PValue *v = e ? p_retain(e->value) : NULL;
         P_UNLOCK(valueMutex);
+        if (!v) {
+            /* Misses go through the generic path so metatable hooks
+               (onIndex) and registrars apply. */
+            PValue *bk = own(raw_string(key ? key : ""));
+            PValue *r = index_fresh(obj, bk);
+            return own(r);
+        }
         return own(v);
     }
     return p_index_string(obj, key);
@@ -4956,8 +5384,9 @@ PValue *p_ic_field(PValue *obj, const char *key, MapIC *ic) {
         }
         Entry *e = map_find_string(obj, key);
         ic->map = obj; ic->entry = e; ic->gen = obj->as.map.gen;
-        PValue *v = e ? p_retain(e->value) : p_nil();
+        PValue *v = e ? p_retain(e->value) : NULL;
         P_UNLOCK(valueMutex);
+        if (!v) return own(field_fresh(obj, key));
         return own(v);
     }
     return p_field(obj, key);

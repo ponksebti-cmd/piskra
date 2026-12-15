@@ -106,7 +106,7 @@ std::string numericJoinName(const TypeSpec& a, const TypeSpec& b, bool division)
 TypeSpec binaryResultType(const std::string& op, const TypeSpec& lt, const TypeSpec& rt) {
     if (op == "..") return stringType();
     if (op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" ||
-        op == "&&" || op == "||" || op == "and" || op == "or") return boolType();
+        op == "in" || op == "&&" || op == "||" || op == "and" || op == "or") return boolType();
     if (op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" || op == "%") return intType();
     if (op == "+") {
         if (lt.isNamed("String") || rt.isNamed("String")) return stringType();
