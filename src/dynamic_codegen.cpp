@@ -2040,7 +2040,17 @@ bool DynamicCodegen::stmtMayAllocate(const Stmt& s) {
         if (alloc) return;
         switch (e.kind) {
             case ExprKind::IntLit: case ExprKind::FloatLit: case ExprKind::BoolLit:
-            case ExprKind::NilLit: case ExprKind::Ident:
+            case ExprKind::NilLit:
+                return;
+            case ExprKind::Ident:
+                /* In a frameless body an identifier read is a slot load and
+                   registers nothing. In an env-framed body it lowers to
+                   p_env_get, whose owned result is pushed on the resource
+                   stack: without a per-iteration mark/pop the stack grows
+                   by one entry per read per iteration, and every GC cycle
+                   rescans it whole (quadratic loop times). Native-int
+                   assignments never reach here (early return above). */
+                if (!frameless_) alloc = true;
                 return;
             case ExprKind::StringLit:
                 if (e.strParts.empty()) return; /* literal string is immortal */
@@ -3265,12 +3275,18 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
             std::string iterMark;
             if (markBody) iterMark=temp();
             emit("jmp @"+cond);emitLabel(cond);
+            /* Mark before evaluating the condition: in env-framed bodies
+               the condition's own temporaries register on the resource
+               stack, and marking only the body would accumulate one set
+               per iteration (every GC cycle then rescans the whole stack:
+               quadratic). Pops remain on the body-exit, break/continue,
+               and loop-exit edges below. */
+            if (markBody) emit(iterMark+" =l call $p_mark()");
             std::string truth;
             if (isNativeBoolExpr(*s.expr)) truth=nativeBoolExpr(*s.expr);
             else if (emitTypeTestTruth(*s.expr, env, truth)) {}
             else { std::string value=expr(*s.expr,env);truth=temp();emit(truth+" =l call $p_truthy(l "+value+")"); }
             emit("jnz "+truth+", @"+body+", @"+exit);emitLabel(body);
-            if (markBody) emit(iterMark+" =l call $p_mark()");
             if (reuseEnvironment && !skipReset) emit("call $p_env_reset_iteration(l " + child + ", l " + keepFirst + ", l " + keepSecond + ")");
             else if (!reuseEnvironment && needsChildEnvironment(s.body)) { child=temp();emit(child+" =l call $p_env_new(l "+env+")"); }
             loops_.push_back({cond,end,iterMark});block(s.body,child);loops_.pop_back();
