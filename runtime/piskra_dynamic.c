@@ -9,6 +9,9 @@
 #include <limits.h>
 #include <setjmp.h>
 #include <pthread.h>
+#if !defined(__x86_64__) && !defined(__aarch64__)
+#include <ucontext.h>
+#endif
 
 /* ===========================================================================
    Piskra runtime.
@@ -45,16 +48,19 @@ typedef struct Extension {
     struct Extension *next;
 } Extension;
 
+struct Fiber;
 struct PTask {
     pthread_t thread;
     pthread_mutex_t mutex;
     pthread_cond_t completed;
-    int finished, joining, joined, parallel, failed;
+    int finished, joining, joined, parallel, failed, isAsync;
     PValue *result;   /* owned */
     PValue *error;    /* owned */
     PValue *function; /* owned */
     PValue **args;    /* owned refs */
     long argc;
+    struct Fiber *fiber;    /* async tasks only; owned by the event loop */
+    struct Fiber *waiters;  /* fibers suspended awaiting this task */
     struct PTask *next;
 };
 
@@ -79,6 +85,30 @@ typedef struct ThreadState {
     PValue *flowValue; /* owned */
     struct ThreadState *next;
 } ThreadState;
+
+/* Fibers: lightweight cooperative tasks driven by a single event-loop
+   thread. Each fiber has its own stack and its own ThreadState
+   (temporaries, exception frames, flow slot), so suspending a fiber never
+   disturbs another fiber's bookkeeping on the shared loop thread. */
+typedef struct FiberCtx {
+#if defined(__x86_64__)
+    void *sp, *rbx, *rbp, *r12, *r13, *r14, *r15, *arg;
+#elif defined(__aarch64__)
+    void *x19, *x20, *x21, *x22, *x23, *x24, *x25, *x26, *x27, *x28, *fp, *lr, *sp, *arg;
+#else
+    ucontext_t uc;
+#endif
+} FiberCtx;
+struct Fiber {
+    FiberCtx ctx;
+    void *stack;          /* malloc'd stack; NULL until first dispatch */
+    ThreadState state;    /* this fiber's private thread state */
+    PTask *task;          /* owning task */
+    int done;
+    struct Fiber *next;     /* event-loop ready queue */
+    struct Fiber *waitNext; /* waiter chain inside a PTask */
+};
+typedef struct Fiber Fiber;
 
 typedef struct DestroyItem { int kind; void *ptr; } DestroyItem; /* 0 value, 1 env, 2 cell */
 /* The destruction cascade almost always holds only a handful of pending
@@ -198,7 +228,7 @@ static PValue *raw_string_len(const char *s, long len);
 static PValue *raw_string(const char *s);
 static PValue *raw_list(void);
 static PValue *raw_map(void);
-static PValue *raw_function(PFunction fn, PEnv *env, const char *referenceFlags, long paramCount);
+static PValue *raw_function(PFunction fn, PEnv *env, const char *referenceFlags, long paramCount, long kind);
 typedef struct CopyMemo CopyMemo;
 struct PStringBuilder;
 extern void p_string_builder_free(struct PStringBuilder *b);
@@ -1105,18 +1135,19 @@ PValue *raw_list(void) {
 PValue *raw_map(void) { return new_value(V_MAP); }
 PValue *p_list(void) { return own(raw_list()); }
 PValue *p_map(void) { return own(raw_map()); }
-PValue *raw_function(PFunction fn, PEnv *env, const char *referenceFlags, long paramCount) {
+PValue *raw_function(PFunction fn, PEnv *env, const char *referenceFlags, long paramCount, long kind) {
     PValue *v = new_value(V_FUNCTION);
     v->as.function.call = fn;
     v->as.function.env = retain_env(env);
     v->as.function.referenceFlags = referenceFlags;
     v->as.function.paramCount = paramCount;
     v->as.function.copyArgs = 0; /* arguments are shared references; no implicit copy */
+    v->as.function.kind = (int)kind;
     return v;
 }
-PValue *p_function(PFunction fn, PEnv *env, const char *referenceFlags, long paramCount, long copyArgs) {
+PValue *p_function(PFunction fn, PEnv *env, const char *referenceFlags, long paramCount, long copyArgs, long kind) {
     (void)copyArgs;
-    return own(raw_function(fn, env, referenceFlags, paramCount));
+    return own(raw_function(fn, env, referenceFlags, paramCount, kind));
 }
 
 /* ============================ conversion helpers ============================ */
@@ -1508,6 +1539,20 @@ void p_flow_take(long *status, PValue **value) {
     st->flowValue = NULL;
 }
 
+/* Invoke a function body directly, bypassing async/thread dispatch.
+   Trampolines (workers, fibers, try arms) use this: the task already
+   decided how the body runs; dispatching again would re-spawn it. */
+static PValue *call_body(PValue *fnValue, long argc, PValue **argv) {
+    PValue *fn = p_deref(fnValue);
+    if (!fn || fn->tag != V_FUNCTION || !fn->as.function.call) {
+        raise_error(P_ERR_TYPE, "attempt to call a non-function");
+        return p_nil();
+    }
+    if (argc < 0) { raise_error(P_ERR_TYPE, "invalid argument count"); return p_nil(); }
+    PValue *result = fn->as.function.call(fn->as.function.env, argc, argv);
+    return result ? result : p_nil();
+}
+
 /* Execute a callable under a fresh exception frame with resource-stack
    unwinding. Returns 0 on normal completion, 1 if an exception escaped.
    `*outResult` (optional) receives an OWNED result on success; `*outError`
@@ -1524,7 +1569,7 @@ static int call_guarded(PValue *fn, long argc, PValue **argv, PValue **outResult
     P_UNLOCK(threadMutex);
     st->excTop = &frame;
     if (setjmp(frame.env) == 0) {
-        PValue *r = p_call(fn, argc, argv);
+        PValue *r = call_body(fn, argc, argv);
         st->excTop = frame.prev;
         P_LOCK(threadMutex);
         excFrames = frame.next;
@@ -2672,6 +2717,7 @@ PValue *p_exit(PValue *result, long mark) {
     if (keep && keep->rc >= 0) res_push(thread_state(), RES_VALUE, keep);
     return keep;
 }
+static PValue *p_spawn_async(PValue *fnValue, long argc, PValue **argv);
 PValue *p_call(PValue *fnValue, long argc, PValue **argv) {
     PValue *fn = p_deref(fnValue);
     if (!fn || fn->tag != V_FUNCTION || !fn->as.function.call) {
@@ -2679,6 +2725,8 @@ PValue *p_call(PValue *fnValue, long argc, PValue **argv) {
         return p_nil();
     }
     if (argc < 0) { raise_error(P_ERR_TYPE, "invalid argument count"); return p_nil(); }
+    if (fn->as.function.kind == 1) return p_spawn_async(fnValue, argc, argv);
+    if (fn->as.function.kind == 2) return p_spawn(fnValue, argc, argv, 1);
     PValue *result = fn->as.function.call(fn->as.function.env, argc, argv);
     return result ? result : p_nil();
 }
@@ -2703,6 +2751,10 @@ PValue *p_call_top(PValue *fn, long argc, PValue **argv) {
     exit(1);
 }
 
+static void wake_fibers(Fiber *list);
+static void event_loop_stop(void);
+static PValue *fiber_await(PValue *value);
+static PValue *await_finish(PTask *task);
 static void *task_worker(void *opaque) {
     PTask *task = (PTask *)opaque;
     ThreadState state;
@@ -2718,8 +2770,11 @@ static void *task_worker(void *opaque) {
         task->result = result ? p_retain(result) : p_nil();
     }
     task->finished = 1;
+    Fiber *waiters = task->waiters;
+    task->waiters = NULL;
     pthread_cond_broadcast(&task->completed);
     pthread_mutex_unlock(&task->mutex);
+    wake_fibers(waiters);
     state.gcDisabled++;
     pop_to(0, 0); /* release worker-local temporaries; task holds its own refs */
     state.gcDisabled--;
@@ -2727,6 +2782,338 @@ static void *task_worker(void *opaque) {
     __atomic_sub_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
     return NULL;
 }
+
+/* ============================ fibers (async tasks) ============================
+   An `async function` call never runs the body inline and never takes an
+   OS thread: it creates a fiber (own stack, own ThreadState) on a single
+   event-loop thread and returns a task handle immediately. Inside a
+   fiber, `await` on an unfinished task registers the fiber as a waiter
+   and switches back to the loop, so other fibers keep running. Thread
+   tasks (`thread function`, `spawn`, `parallel`) finish on their worker
+   threads and wake any waiting fibers via wake_fibers(). */
+
+#define FIBER_STACK_SIZE (8u << 20)
+#define FIBER_STACK_CACHE_MAX 32
+
+static _Thread_local Fiber *currentFiber;
+static FiberCtx loopCtx;
+static pthread_t loopThread;
+static int loopStarted, loopStop;
+static pthread_mutex_t loopMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t loopCond = PTHREAD_COND_INITIALIZER;
+static Fiber *readyHead, *readyTail;
+static void *fiberStackCache[FIBER_STACK_CACHE_MAX];
+static int fiberStackCacheN; /* loop thread only (freed after it joins) */
+#if !defined(__x86_64__) && !defined(__aarch64__)
+static ucontext_t loopUc;
+static _Thread_local Fiber *fiberStartArg;
+#endif
+
+#if defined(__x86_64__)
+__attribute__((naked)) static void fiber_ctx_switch(FiberCtx *from, FiberCtx *to) {
+    __asm__ volatile(
+        "movq %rsp, 0(%rdi)\n\t"
+        "movq %rbx, 8(%rdi)\n\t"
+        "movq %rbp, 16(%rdi)\n\t"
+        "movq %r12, 24(%rdi)\n\t"
+        "movq %r13, 32(%rdi)\n\t"
+        "movq %r14, 40(%rdi)\n\t"
+        "movq %r15, 48(%rdi)\n\t"
+        "movq 0(%rsi), %rsp\n\t"
+        "movq 8(%rsi), %rbx\n\t"
+        "movq 16(%rsi), %rbp\n\t"
+        "movq 24(%rsi), %r12\n\t"
+        "movq 32(%rsi), %r13\n\t"
+        "movq 40(%rsi), %r14\n\t"
+        "movq 48(%rsi), %r15\n\t"
+        "movq 56(%rsi), %rdi\n\t"
+        "ret\n\t");
+}
+#elif defined(__aarch64__)
+__attribute__((naked)) static void fiber_ctx_switch(FiberCtx *from, FiberCtx *to) {
+    __asm__ volatile(
+        "stp x19, x20, [x0]\n\t"
+        "stp x21, x22, [x0, 16]\n\t"
+        "stp x23, x24, [x0, 32]\n\t"
+        "stp x25, x26, [x0, 48]\n\t"
+        "stp x27, x28, [x0, 64]\n\t"
+        "stp x29, x30, [x0, 80]\n\t"
+        "str sp, [x0, 96]\n\t"
+        "ldp x19, x20, [x1]\n\t"
+        "ldp x21, x22, [x1, 16]\n\t"
+        "ldp x23, x24, [x1, 32]\n\t"
+        "ldp x25, x26, [x1, 48]\n\t"
+        "ldp x27, x28, [x1, 64]\n\t"
+        "ldp x29, x30, [x1, 80]\n\t"
+        "ldr x9, [x1, 96]\n\t"
+        "mov sp, x9\n\t"
+        "ldr x0, [x1, 104]\n\t"
+        "ret\n\t");
+}
+#endif
+
+static void fiber_trampoline(Fiber *f);
+#if !defined(__x86_64__) && !defined(__aarch64__)
+static void fiber_trampoline_entry(void) { fiber_trampoline(fiberStartArg); }
+#endif
+
+static void fiber_ctx_make(FiberCtx *ctx, void *base, size_t size, Fiber *arg) {
+#if defined(__x86_64__)
+    uintptr_t top = ((uintptr_t)base + size) & ~(uintptr_t)15;
+    memset(ctx, 0, sizeof *ctx);
+    void **slot = (void **)(top - 16);
+    *slot = (void *)fiber_trampoline;
+    ctx->sp = slot;
+    ctx->arg = arg;
+#elif defined(__aarch64__)
+    uintptr_t top = ((uintptr_t)base + size) & ~(uintptr_t)15;
+    memset(ctx, 0, sizeof *ctx);
+    ctx->lr = (void *)fiber_trampoline;
+    ctx->sp = (void *)top;
+    ctx->arg = arg;
+#else
+    (void)arg;
+    memset(ctx, 0, sizeof *ctx);
+    getcontext(&ctx->uc);
+    ctx->uc.uc_stack.ss_sp = base;
+    ctx->uc.uc_stack.ss_size = size;
+    ctx->uc.uc_link = &loopUc;
+    makecontext(&ctx->uc, fiber_trampoline_entry, 0);
+#endif
+}
+
+static void fiber_ctx_swap(FiberCtx *from, FiberCtx *to) {
+/* Returns when the counterpart context switches back to this one. */
+#if defined(__x86_64__) || defined(__aarch64__)
+    fiber_ctx_switch(from, to);
+#else
+    swapcontext(&from->uc, &to->uc);
+#endif
+}
+
+static void *fiber_stack_get(void) {
+    if (fiberStackCacheN > 0) return fiberStackCache[--fiberStackCacheN];
+    void *p = malloc(FIBER_STACK_SIZE);
+    if (!p) { fprintf(stderr, "piskra: Memory: out of memory\n"); fflush(stderr); _exit(1); }
+    return p;
+}
+static void fiber_stack_put(void *p) {
+    if (fiberStackCacheN < FIBER_STACK_CACHE_MAX) fiberStackCache[fiberStackCacheN++] = p;
+    else free(p);
+}
+
+static void enqueue_fiber(Fiber *f) {
+    pthread_mutex_lock(&loopMutex);
+    f->next = NULL;
+    if (readyTail) readyTail->next = f; else readyHead = f;
+    readyTail = f;
+    pthread_cond_signal(&loopCond);
+    pthread_mutex_unlock(&loopMutex);
+}
+
+static void wake_fibers(Fiber *list) {
+    if (!list) return;
+    Fiber *tail = list;
+    while (tail->waitNext) tail = tail->waitNext;
+    pthread_mutex_lock(&loopMutex);
+    for (Fiber *f = list; f;) {
+        Fiber *next = f->waitNext;
+        f->next = next;
+        f->waitNext = NULL;
+        f = next;
+    }
+    if (readyTail) readyTail->next = list; else readyHead = list;
+    readyTail = tail;
+    pthread_cond_signal(&loopCond);
+    pthread_mutex_unlock(&loopMutex);
+}
+
+/* Link/unlink a fiber's ThreadState without touching t_state (which the
+   spawner owns right now) and without draining pools (not thread exit). */
+static void fiber_state_link(ThreadState *st) {
+    memset(st, 0, sizeof *st);
+    pthread_mutex_lock(&threadMutex);
+    st->next = threadStates;
+    threadStates = st;
+    pthread_mutex_unlock(&threadMutex);
+}
+static void fiber_state_unlink(ThreadState *st) {
+    pthread_mutex_lock(&threadMutex);
+    ThreadState **link = &threadStates;
+    while (*link && *link != st) link = &(*link)->next;
+    if (*link) *link = st->next;
+    pthread_mutex_unlock(&threadMutex);
+    free(st->entries);
+    st->entries = NULL; st->len = st->cap = 0;
+}
+
+static void fiber_destroy(Fiber *f) {
+    fiber_state_unlink(&f->state);
+    if (f->stack) fiber_stack_put(f->stack);
+    free(f);
+}
+
+static void fiber_trampoline(Fiber *f) {
+    PTask *task = f->task;
+    PValue *result = NULL;
+    PValue *error = NULL;
+    int failed = call_guarded(task->function, task->argc, task->args, &result, &error);
+    pthread_mutex_lock(&task->mutex);
+    if (failed) {
+        task->failed = 1;
+        task->error = error; /* owned by task, unregistered */
+    } else {
+        task->result = result ? p_retain(result) : p_nil();
+    }
+    task->finished = 1;
+    Fiber *waiters = task->waiters;
+    task->waiters = NULL;
+    pthread_cond_broadcast(&task->completed);
+    pthread_mutex_unlock(&task->mutex);
+    f->state.gcDisabled++;
+    pop_to(0, 0); /* release fiber-local temporaries; the task holds its own refs */
+    f->state.gcDisabled--;
+    wake_fibers(waiters);
+    f->done = 1;
+    __atomic_sub_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
+    fiber_ctx_swap(&f->ctx, &loopCtx); /* never returns */
+    abort();
+}
+
+static ThreadState loopThreadState;
+static void *event_loop_main(void *unused) {
+    (void)unused;
+    thread_state_register_worker(&loopThreadState);
+    for (;;) {
+        pthread_mutex_lock(&loopMutex);
+        while (!loopStop && !readyHead) pthread_cond_wait(&loopCond, &loopMutex);
+        Fiber *f = readyHead;
+        if (!f) { pthread_mutex_unlock(&loopMutex); break; }
+        readyHead = f->next;
+        if (!readyHead) readyTail = NULL;
+        f->next = NULL;
+        pthread_mutex_unlock(&loopMutex);
+        if (!f->stack) {
+            f->stack = fiber_stack_get();
+            fiber_ctx_make(&f->ctx, f->stack, FIBER_STACK_SIZE, f);
+#if !defined(__x86_64__) && !defined(__aarch64__)
+            fiberStartArg = f;
+#endif
+        }
+        t_state = &f->state;
+        currentFiber = f;
+        fiber_ctx_swap(&loopCtx, &f->ctx);
+        currentFiber = NULL;
+        t_state = &loopThreadState;
+        if (f->done) fiber_destroy(f);
+    }
+    thread_state_unregister(&loopThreadState);
+    return NULL;
+}
+
+static int ensure_event_loop(void) {
+    pthread_mutex_lock(&loopMutex);
+    if (!loopStarted) {
+        loopStop = 0;
+        if (pthread_create(&loopThread, NULL, event_loop_main, NULL) != 0) {
+            pthread_mutex_unlock(&loopMutex);
+            return 0;
+        }
+        loopStarted = 1;
+    }
+    pthread_mutex_unlock(&loopMutex);
+    return 1;
+}
+
+static void event_loop_stop(void) {
+    pthread_mutex_lock(&loopMutex);
+    if (!loopStarted) { pthread_mutex_unlock(&loopMutex); return; }
+    loopStop = 1;
+    pthread_cond_broadcast(&loopCond);
+    pthread_mutex_unlock(&loopMutex);
+    pthread_join(loopThread, NULL);
+    loopStarted = 0;
+    loopStop = 0;
+    for (int i = 0; i < fiberStackCacheN; i++) free(fiberStackCache[i]);
+    fiberStackCacheN = 0;
+}
+
+/* `await` inside a fiber: suspend until the target task completes and the
+   loop re-dispatches this fiber. No locks are held across the suspension,
+   and the fiber's ThreadState/stack keep its temporaries intact. */
+static PValue *fiber_await(PValue *value) {
+    PValue *taskValue = p_deref(value);
+    if (!taskValue || taskValue->tag != V_TASK || !taskValue->as.task) {
+        raise_error(P_ERR_TYPE, "await expects a task");
+        return p_nil();
+    }
+    PTask *task = taskValue->as.task;
+    Fiber *self = currentFiber;
+    pthread_mutex_lock(&task->mutex);
+    if (!task->finished) {
+        self->waitNext = task->waiters;
+        task->waiters = self;
+        pthread_mutex_unlock(&task->mutex);
+        fiber_ctx_swap(&self->ctx, &loopCtx);
+    } else {
+        pthread_mutex_unlock(&task->mutex);
+    }
+    return await_finish(task);
+}
+
+static PValue *p_spawn_async(PValue *fnValue, long argc, PValue **argv) {
+    p_locks_active = 1;
+    PValue *fn = p_deref(fnValue);
+    if (!fn || fn->tag != V_FUNCTION || !fn->as.function.call) {
+        raise_error(P_ERR_TYPE, "spawn expects a function call");
+        return p_nil();
+    }
+    if (argc < 0) { raise_error(P_ERR_TYPE, "invalid async argument count"); return p_nil(); }
+    PValue **args = argc ? (PValue **)xmalloc((size_t)argc * sizeof(PValue *)) : NULL;
+    for (long i = 0; i < argc; i++) {
+        PValue *arg = argv ? p_deref(argv[i]) : p_nil();
+        args[i] = p_retain(arg);
+    }
+    PTask *task = (PTask *)xcalloc(1, sizeof(PTask));
+    pthread_mutex_init(&task->mutex, NULL);
+    pthread_cond_init(&task->completed, NULL);
+    task->function = p_retain(fn);
+    task->args = args;
+    task->argc = argc;
+    task->isAsync = 1;
+    Fiber *f = (Fiber *)xcalloc(1, sizeof(Fiber));
+    f->task = task;
+    task->fiber = f;
+    fiber_state_link(&f->state);
+    PValue *handle = new_value(V_TASK);
+    handle->as.task = task;
+    int refused = 0; /* 1 = shutting down, 2 = no event loop */
+    if (!ensure_event_loop()) refused = 2;
+    if (!refused) {
+        P_LOCK(taskMutex);
+        if (shuttingDown) refused = 1;
+        else { task->next = tasks; tasks = task; }
+        P_UNLOCK(taskMutex);
+    }
+    if (refused) {
+        fiber_state_unlink(&f->state);
+        free(f);
+        p_release(task->function);
+        for (long i = 0; i < argc; i++) p_release(task->args[i]);
+        free(task->args);
+        pthread_cond_destroy(&task->completed);
+        pthread_mutex_destroy(&task->mutex);
+        free(task);
+        p_release(handle);
+        raise_error(P_ERR_TYPE, refused == 2 ? "failed to create event loop" : "cannot spawn while shutting down");
+        return p_nil();
+    }
+    own(handle);
+    __atomic_add_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
+    enqueue_fiber(f);
+    return handle;
+}
+
 PValue *p_spawn(PValue *fnValue, long argc, PValue **argv, long parallel) {
     p_locks_active = 1;
     PValue *fn = p_deref(fnValue);
@@ -2735,6 +3122,7 @@ PValue *p_spawn(PValue *fnValue, long argc, PValue **argv, long parallel) {
         return p_nil();
     }
     if (argc < 0) { raise_error(P_ERR_TYPE, "invalid async argument count"); return p_nil(); }
+    if (fn->as.function.kind == 1) return p_spawn_async(fnValue, argc, argv);
     PValue **args = argc ? (PValue **)xmalloc((size_t)argc * sizeof(PValue *)) : NULL;
     for (long i = 0; i < argc; i++) {
         PValue *arg = argv ? p_deref(argv[i]) : p_nil();
@@ -2780,6 +3168,14 @@ PValue *p_spawn(PValue *fnValue, long argc, PValue **argv, long parallel) {
 static void join_task(PTask *task) {
     pthread_mutex_lock(&task->mutex);
     if (task->joined) { pthread_mutex_unlock(&task->mutex); return; }
+    if (task->isAsync) {
+        /* No OS thread to join: the fiber finishes on the event-loop
+           thread and broadcasts completion like a worker would. */
+        while (!task->finished) pthread_cond_wait(&task->completed, &task->mutex);
+        task->joined = 1;
+        pthread_mutex_unlock(&task->mutex);
+        return;
+    }
     while (task->joining) pthread_cond_wait(&task->completed, &task->mutex);
     if (task->finished) { task->joined = 1; pthread_mutex_unlock(&task->mutex); return; }
     task->joining = 1;
@@ -2790,14 +3186,7 @@ static void join_task(PTask *task) {
     pthread_cond_broadcast(&task->completed);
     pthread_mutex_unlock(&task->mutex);
 }
-PValue *p_await(PValue *value) {
-    PValue *taskValue = p_deref(value);
-    if (!taskValue || taskValue->tag != V_TASK || !taskValue->as.task) {
-        raise_error(P_ERR_TYPE, "await expects a task");
-        return p_nil();
-    }
-    PTask *task = taskValue->as.task;
-    join_task(task);
+static PValue *await_finish(PTask *task) {
     pthread_mutex_lock(&task->mutex);
     int failed = task->failed;
     PValue *result = task->result;
@@ -2823,6 +3212,18 @@ PValue *p_await(PValue *value) {
         return p_nil();
     }
     return own(p_retain(result ? result : p_nil()));
+}
+
+PValue *p_await(PValue *value) {
+    if (currentFiber) return fiber_await(value);
+    PValue *taskValue = p_deref(value);
+    if (!taskValue || taskValue->tag != V_TASK || !taskValue->as.task) {
+        raise_error(P_ERR_TYPE, "await expects a task");
+        return p_nil();
+    }
+    PTask *task = taskValue->as.task;
+    join_task(task);
+    return await_finish(task);
 }
 
 /* ============================ garbage collection ============================ */
@@ -3865,7 +4266,7 @@ static PValue *bi_pow(PEnv *e, long n, PValue **a) {
 
 /* ============================ builtins registry ============================ */
 static void install(PEnv *env, const char *name, PFunction fn, long params, const char *refFlags) {
-    PValue *f = raw_function(fn, env, refFlags, params);
+    PValue *f = raw_function(fn, env, refFlags, params, 0);
     p_env_define(env, name, f);
     p_release(f);
 }
@@ -4041,6 +4442,7 @@ void p_shutdown(void) {
     P_LOCK(taskMutex);
     tasks = NULL;
     P_UNLOCK(taskMutex);
+    event_loop_stop();
     for (Extension *ex = extensions; ex; ex = ex->next) {
         free(ex->name);
         if (ex->function) p_release(ex->function);

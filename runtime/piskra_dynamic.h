@@ -101,6 +101,7 @@ struct PValue {
             const char *referenceFlags;
             long paramCount;
             int copyArgs;
+            int kind; /* 0 = plain call, 1 = async (fiber task), 2 = thread (OS-thread task) */
         } function;
         struct { PCell *cell; } reference;
         PTask *task;
@@ -144,7 +145,7 @@ PValue *p_string_len(const char *s, long len);
 PValue *p_literal_string(const char *text);
 PValue *p_list(void);
 PValue *p_map(void);
-PValue *p_function(PFunction fn, PEnv *env, const char *referenceFlags, long paramCount, long copyArgs);
+PValue *p_function(PFunction fn, PEnv *env, const char *referenceFlags, long paramCount, long copyArgs, long kind);
 PValue *p_copy_value(PValue *value); /* explicit deep copy (.copy()) */
 
 PStringBuilder *p_string_builder_new(PValue *initial);

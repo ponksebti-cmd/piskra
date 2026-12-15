@@ -755,7 +755,7 @@ void DynamicCodegen::prepareInlineIntFunctions() {
     if (observesGlobals) return;
 
     for (const auto& fn : program_.funcs) {
-        if (fn.extension || fn.variadic || definitionCounts[fn.name] != 1 || unsafeNames.count(fn.name) ||
+        if (fn.extension || fn.variadic || fn.isAsync || fn.isThread || definitionCounts[fn.name] != 1 || unsafeNames.count(fn.name) ||
             fn.body.size() != 1 || fn.body.front()->kind != StmtKind::Return || !fn.body.front()->expr) continue;
         std::set<std::string> params;
         bool safe = true;
@@ -770,6 +770,7 @@ bool DynamicCodegen::canInlineIntCall(const Expr& e) const {
     if (e.kind != ExprKind::Call || e.a || e.name.empty()) return false;
     auto found = inlineIntFunctions_.find(e.name);
     if (found == inlineIntFunctions_.end() || inlineIntShadowedNames_.count(e.name) ||
+        found->second->isAsync || found->second->isThread ||
         e.args.size() != found->second->params.size()) return false;
     for (const auto& arg : e.args) if (!isNativeIntExpr(*arg)) return false;
     return true;
@@ -2599,7 +2600,7 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
             const std::string target = integerSpecializations_.count(e.function.get())
                 ? "$piskra_dispatch_" + std::to_string(it->second)
                 : "$piskra_fn_" + std::to_string(it->second);
-            emit(out + " =l call $p_function(l " + target + ", l " + env + ", l " + dataString(referenceFlags(*e.function)) + ", l " + std::to_string(e.function->params.size()) + ", l 0)"); return out;
+            emit(out + " =l call $p_function(l " + target + ", l " + env + ", l " + dataString(referenceFlags(*e.function)) + ", l " + std::to_string(e.function->params.size()) + ", l 0, l " + std::to_string(e.function->isAsync ? 1 : (e.function->isThread ? 2 : 0)) + ")"); return out;
         }
         case ExprKind::Field: {
             if (e.a && e.a->kind == ExprKind::Ident) {
@@ -2809,7 +2810,7 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
                     if (target) { ambiguousTarget = true; break; }
                     target = candidate;
                 }
-                if (target && !ambiguousTarget && e.args.size() == target->params.size()) {
+                if (target && !ambiguousTarget && !target->isAsync && !target->isThread && e.args.size() == target->params.size()) {
                     std::vector<std::string> args;
                     for (const auto& a : e.args) args.push_back(expr(*a, env));
                     std::string argv = argVector(args);
@@ -3461,10 +3462,10 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
             if (arms == tryArms_.end()) break;
             const TryArms& a = arms->second;
             std::string tryClosure = temp(), catchClosure = temp(), finallyClosure = temp();
-            emit(tryClosure + " =l call $p_function(l $piskra_fn_" + std::to_string(a.tryId) + ", l " + env + ", l " + dataString("") + ", l 0, l 0)");
-            if (a.catchId >= 0) emit(catchClosure + " =l call $p_function(l $piskra_fn_" + std::to_string(a.catchId) + ", l " + env + ", l " + dataString("0") + ", l 1, l 0)");
+            emit(tryClosure + " =l call $p_function(l $piskra_fn_" + std::to_string(a.tryId) + ", l " + env + ", l " + dataString("") + ", l 0, l 0, l 0)");
+            if (a.catchId >= 0) emit(catchClosure + " =l call $p_function(l $piskra_fn_" + std::to_string(a.catchId) + ", l " + env + ", l " + dataString("0") + ", l 1, l 0, l 0)");
             else emit(catchClosure + " =l call $p_nil()");
-            if (a.finallyId >= 0) emit(finallyClosure + " =l call $p_function(l $piskra_fn_" + std::to_string(a.finallyId) + ", l " + env + ", l " + dataString("") + ", l 0, l 0)");
+            if (a.finallyId >= 0) emit(finallyClosure + " =l call $p_function(l $piskra_fn_" + std::to_string(a.finallyId) + ", l " + env + ", l " + dataString("") + ", l 0, l 0, l 0)");
             else emit(finallyClosure + " =l call $p_nil()");
             std::string stSlot = temp(), valSlot = temp(), errSlot = temp();
             emit(stSlot + " =l alloc8 8");
@@ -3794,8 +3795,9 @@ std::string DynamicCodegen::emitProgram() {
     code_.clear();temp_=0;
     code_="export function l $main() {\n@start\n";
     emit("call $p_init()");std::string global=temp();emit(global+" =l call $p_env_new(l 0)");emit("call $p_install_builtins(l "+global+")");
-    for(const auto& fn:program_.funcs){int id=functionIds_[&fn];const std::string callTarget=integerSpecializations_.count(&fn)?"$piskra_dispatch_"+std::to_string(id):"$piskra_fn_"+std::to_string(id);std::string closure=temp();emit(closure+" =l call $p_function(l "+callTarget+", l "+global+", l "+dataString(referenceFlags(fn))+", l "+std::to_string(fn.params.size())+", l 1)");if(fn.extension)emit("call $p_extension_register(l "+dataString(fn.name)+", l "+closure+")");else emit("call $p_env_define_static(l "+global+", l "+dataString(fn.name)+", l "+closure+")");}
+    for(const auto& fn:program_.funcs){int id=functionIds_[&fn];const std::string callTarget=integerSpecializations_.count(&fn)?"$piskra_dispatch_"+std::to_string(id):"$piskra_fn_"+std::to_string(id);std::string closure=temp();emit(closure+" =l call $p_function(l "+callTarget+", l "+global+", l "+dataString(referenceFlags(fn))+", l "+std::to_string(fn.params.size())+", l 1, l "+std::to_string(fn.isAsync ? 1 : (fn.isThread ? 2 : 0)) + ")");if(fn.extension)emit("call $p_extension_register(l "+dataString(fn.name)+", l "+closure+")");else emit("call $p_env_define_static(l "+global+", l "+dataString(fn.name)+", l "+closure+")");}
     std::string mainfn=temp(),result=temp();emit(mainfn+" =l call $p_env_get(l "+global+", l "+dataString("main")+")");emit(result+" =l call $p_call_top(l "+mainfn+", l 0, l 0)");std::string exit=temp();emit(exit+" =l call $p_as_int(l "+result+")");emit("ret "+exit);code_+="}\n";
     return data_+"\n"+body+code_;
 }
 }
+

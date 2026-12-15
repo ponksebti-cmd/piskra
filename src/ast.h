@@ -184,6 +184,8 @@ struct FuncDef {
     // continue inside them propagate to the enclosing statement through the
     // runtime flow slot (so `finally` still runs) instead of returning here.
     bool tryArm = false;
+    bool isAsync = false;  // `async function`: call returns a task; body suspends at `await`
+    bool isThread = false; // `thread function`: call runs the body on an OS thread
     std::vector<StmtPtr> body;
     Pos pos;
 };

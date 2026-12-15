@@ -51,6 +51,16 @@ Program Parser::parseProgram() {
         if (text == "struct") failAt(peek(), structRemovedMsg);
         else if (text == "def" || text == "function") {
             prog.funcs.push_back(parseFuncDef());
+        } else if ((text == "async" || text == "thread") &&
+                   (peekN(1).text == "def" || peekN(1).text == "function" ||
+                    peekN(1).text == "async" || peekN(1).text == "thread")) {
+            Token mod = next();
+            bool isAsyncMod = mod.text == "async";
+            if (peek().text == "async" || peek().text == "thread")
+                failAt(mod, "a function cannot be both 'async' and 'thread'");
+            FuncDef fn = parseFuncDef();
+            if (isAsyncMod) fn.isAsync = true; else fn.isThread = true;
+            prog.funcs.push_back(std::move(fn));
         } else {
             auto stmt = parseStmt();
             if (scriptBody.empty()) scriptPos = stmt->pos;
@@ -733,6 +743,20 @@ ExprPtr Parser::parseAtom() {
     }
     if (t.kind == TokKind::Sym && t.text == "[") return parseArrayLit();
     if (t.kind == TokKind::Sym && t.text == "{") { return parseMapLit(); }
+    if (t.kind == TokKind::Ident && (t.text == "async" || t.text == "thread")) {
+        const std::string otherMod = t.text == "async" ? "thread" : "async";
+        if (peekN(1).text == otherMod)
+            failAt(t, "a function cannot be both 'async' and 'thread'");
+        if (peekN(1).text == "function") {
+            bool isAsyncMod = t.text == "async";
+            next();
+            auto e = parseFunctionExpr();
+            if (e->function) {
+                if (isAsyncMod) e->function->isAsync = true; else e->function->isThread = true;
+            }
+            return e;
+        }
+    }
     if (t.kind == TokKind::Ident && t.text == "function") { return parseFunctionExpr(); }
     if (t.kind == TokKind::Ident) {
         if (t.text == "true") {

@@ -487,6 +487,7 @@ private:
 
     // ---------- functions ----------
     void checkFuncDef(const FuncDef& fn) {
+        if (fn.isAsync && fn.isThread) fail(fn.pos, "a function cannot be both 'async' and 'thread'");
         for (const auto& param : fn.params) if (param.hasTypeAnn) validateTypeSpec(param.typeAnn);
         if (fn.hasReturnTypeAnn) validateTypeSpec(fn.returnTypeAnn);
         std::set<std::string> seen;
@@ -962,6 +963,7 @@ private:
                     requireAssignable(e.args[i]->pos, fn->params[i].typeAnn, argTypes[i],
                                       "argument " + std::to_string(i + 1) + " to '" + e.name + "'");
             }
+            if (fn->isAsync || fn->isThread) return namedType("Task");
             if (fn->hasReturnTypeAnn) return fn->returnTypeAnn;
             return TypeSpec::any();
         }

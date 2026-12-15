@@ -108,14 +108,17 @@ add = (x, y) => x + y
 
 Functions are first-class, closures capture mutable lexical environments, and variadic functions accept `...`. Lists, maps, and strings are shared objects: function arguments and assignments share the same value, so a callee that pushes to a list mutates the caller's list. Use `copy(value)` (or `value.copy()`) for a deep copy. Extension methods declared with a leading dot, such as `function .addSymbol(self, symbol) { ... }`, receive their receiver by reference. Functions may be declared with `function` or the compatible `def name(...) { ... }` form. Type annotations do not create a static mode; they are checked at runtime as described above. Function expressions with statement bodies also require braces.
 
-`spawn` and `parallel` start native worker threads and return task handles; `await` waits and returns a result. Task arguments are shared values; output and shared runtime operations are synchronized, and unawaited tasks are joined during shutdown.
+Concurrency is declared on functions. A plain `function` runs synchronously when called. An `async function` call returns a task handle immediately and schedules the body on a lightweight cooperative event loop: when the body awaits an unfinished task it suspends instead of blocking a thread, and other async work runs meanwhile. A `thread function` call runs the body on its own OS thread, in parallel with everything else. `await` waits for a task and returns its result (or re-raises its error). The `spawn` and `parallel` prefixes remain available on any call and behave like `thread` execution (on an `async` function they behave like a direct async call). Task arguments are shared values; output and shared runtime operations are synchronized, and unawaited tasks are joined during shutdown.
 
 ```pis
-function work(n) {
+thread function calculate(n) {
     return n * 2
 }
-task = spawn work(21)
-print(await task)
+async function fetch(seed) {
+    task = calculate(seed)
+    return await task
+}
+print(await fetch(21))
 ```
 
 ## Lists and maps

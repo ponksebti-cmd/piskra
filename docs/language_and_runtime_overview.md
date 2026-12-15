@@ -27,7 +27,7 @@ greet("Piskra")
 - **Lists and maps:** `[]` list literals, `{}` map literals, indexing, iteration, and built-in collection operations. Lists and maps are shared references; use `copy()` when a deep copy is required.
 - **Control flow:** `if`/`else`, `while`, `for`, `break`, and `continue`.
 - **Errors:** `try`/`catch`/`finally`, `throw`, and structured runtime errors.
-- **Concurrency:** task creation with `spawn` or `parallel`, and `await`.
+- **Concurrency:** `async` functions on a cooperative event loop, `thread` functions on OS threads, task creation with `spawn` or `parallel`, and `await`.
 - **Standard library:** functions for printing, conversion, collections, strings, maps, sorting, and runtime inspection.
 
 Type annotations do not convert Piskra into a statically typed language. They check values at runtime; unannotated code remains dynamically typed. Generic spellings such as `List<Int>` and `Map<String, Int>` are currently recognized primarily as container-kind annotations, not as full element-by-element static types.
@@ -87,7 +87,7 @@ These are microbenchmarks from the Arena sandbox, not universal performance guar
 
 ## Tests
 
-The regression suite currently passes **94/94**. Targeted ASan/UBSan runs were also performed for the memory stress case, map optimization fallbacks, string-builder success and alias fallback, and the allocation-free inlined-call loop. Leak detection was disabled for those sanitizer commands, so they test address/undefined behavior rather than process-exit leak totals.
+The regression suite currently passes **100/100**. Targeted ASan/UBSan runs were also performed for the memory stress case, map optimization fallbacks, string-builder success and alias fallback, and the allocation-free inlined-call loop. Leak detection was disabled for those sanitizer commands, so they test address/undefined behavior rather than process-exit leak totals.
 
 ## Current limitations
 
