@@ -130,6 +130,8 @@ struct PValue {
 extern volatile int p_locks_active;
 
 void p_init(void);
+void p_set_argv(long argc, char **argv); /* called by generated main() */
+PValue *p_program_argv_list(void);       /* argv as a list of strings */
 void p_shutdown(void);
 
 /* ---------- temporary resource stack ---------- */

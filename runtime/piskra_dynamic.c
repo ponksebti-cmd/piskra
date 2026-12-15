@@ -5949,6 +5949,30 @@ static void init_recursive_mutex(pthread_mutex_t *m) {
     pthread_mutex_init(m, &attr);
     pthread_mutexattr_destroy(&attr);
 }
+/* Program command-line arguments, captured by generated main() so the
+   raw.os module can expose them. Copied once; first call wins. */
+static long progArgc = 0;
+static char **progArgv = NULL;
+void p_set_argv(long argc, char **argv) {
+    if (progArgv) return;
+    progArgc = argc;
+    progArgv = (char **)malloc(sizeof(char *) * (size_t)(argc > 0 ? argc : 1));
+    if (!progArgv) { progArgc = 0; return; }
+    for (long i = 0; i < argc; i++) {
+        const char *s = (argv && argv[i]) ? argv[i] : "";
+        size_t n = strlen(s) + 1;
+        progArgv[i] = (char *)malloc(n);
+        if (progArgv[i]) memcpy(progArgv[i], s, n);
+    }
+}
+
+PValue *p_program_argv_list(void) {
+    PValue *list = raw_list();
+    for (long i = 0; i < progArgc; i++)
+        list_add_impl(list, own(raw_string(progArgv[i] ? progArgv[i] : "")));
+    return own(list);
+}
+
 #ifdef PISKRA_RAW_MEMORY
 extern void piskra_register_raw_builtin(void);
 #endif

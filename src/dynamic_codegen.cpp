@@ -3910,8 +3910,8 @@ std::string DynamicCodegen::emitProgram() {
         std::string extra=code_;
         if(emitMain_){
             code_.clear();temp_=0;
-            code_="export function l $main() {\n@start\n";
-            emit("call $p_init()");std::string global=temp();emit(global+" =l call $p_env_new(l 0)");emit("call $p_install_builtins(l "+global+")");
+            code_="export function w $main(w %argc, l %argv) {\n@start\n";
+            emit("call $p_init()");emit("call $p_set_argv(w %argc, l %argv)");std::string global=temp();emit(global+" =l call $p_env_new(l 0)");emit("call $p_install_builtins(l "+global+")");
             emit("call $piskra_modules_register()");
             std::string runResult=temp(),exitCode=temp();
             emit(runResult+" =l call $p_module_run(l "+dataString(entryKey_)+")");
@@ -3923,8 +3923,8 @@ std::string DynamicCodegen::emitProgram() {
         return data_+"\n"+body+extra;
     }
     code_.clear();temp_=0;
-    code_="export function l $main() {\n@start\n";
-    emit("call $p_init()");std::string global=temp();emit(global+" =l call $p_env_new(l 0)");emit("call $p_install_builtins(l "+global+")");
+    code_="export function w $main(w %argc, l %argv) {\n@start\n";
+    emit("call $p_init()");emit("call $p_set_argv(w %argc, l %argv)");std::string global=temp();emit(global+" =l call $p_env_new(l 0)");emit("call $p_install_builtins(l "+global+")");
     for(const auto& fn:program_.funcs){int id=functionIds_[&fn];const std::string callTarget=integerSpecializations_.count(&fn)?"$piskra_dispatch_"+std::to_string(id):"$piskra_fn_"+std::to_string(id);std::string closure=temp();emit(closure+" =l call $p_function(l "+callTarget+", l "+global+", l "+dataString(referenceFlags(fn))+", l "+std::to_string(fn.params.size())+", l 1, l "+std::to_string(fn.isAsync ? 1 : (fn.isThread ? 2 : 0)) + ")");if(fn.extension)emit("call $p_extension_register(l "+dataString(fn.name)+", l "+closure+")");else emit("call $p_env_define_static(l "+global+", l "+dataString(fn.name)+", l "+closure+")");}
     std::string mainfn=temp(),result=temp();emit(mainfn+" =l call $p_env_get(l "+global+", l "+dataString("main")+")");emit(result+" =l call $p_call_top(l "+mainfn+", l 0, l 0)");std::string exit=temp();emit(exit+" =l call $p_as_int(l "+result+")");emit("ret "+exit);code_+="}\n";
     return data_+"\n"+body+code_;

@@ -257,28 +257,161 @@ function makeVec(x, y) {
 print(makeVec(1, 2) + makeVec(3, 4))   -- (4, 6)
 ```
 
-## Low-level memory: `raw.memory`
+## Low-level access: the `raw` module
 
 The built-in `raw` module (imported with `import raw from "raw"`; a local
-file named `raw` shadows it as usual) exposes safe, handle-based access to
-raw memory blocks, implemented in C++ in the runtime. `alloc(bytes)` returns
-an opaque integer handle to a zero-filled block; every operation validates
-the handle and the byte range against the block before touching it, so
-out-of-bounds accesses, use-after-free, and double-free raise ordinary
-catchable errors instead of corrupting memory. Handles are never reused
-within a process. Accesses use `memcpy`, so unaligned offsets are fine.
+file named `raw` shadows it as usual) is implemented in C++ in the runtime
+and linked into a program only when imported. It is *not* meant to be
+beginner-friendly: it exposes the machine roughly as C does, with safety
+where it is free (validated handles and ranges raise catchable errors
+instead of corrupting memory) and explicit escape hatches where it is not.
+It has six namespaces: `memory`, `os`, `fs`, `sync`, `net`, and `ffi`.
 
-- `alloc(n)` / `free(h)` / `realloc(h, n)` / `size(h)` / `addr(h)` — block
-  lifecycle; `addr` returns the raw address for interop with native code
-  (the escape hatch: the runtime no longer checks accesses through it).
-- `readU8 readI8 readU16 readI16 readU32 readI32 readU64 readI64 readF32
-  readF64(h, offset)` and the matching `write*(h, offset, value)` — typed
-  accessors. Integer writes range-check their type; `readU64` values wrap
-  to the signed 64-bit bit pattern so they round-trip through `writeU64`.
-- `copy(dst, dstOff, src, srcOff, len)` and `set(h, off, byte, len)` —
-  bulk operations (`copy` is overlap-safe).
-- `readStr(h, off)` reads a NUL-terminated string; `writeStr(h, off, s)`
-  writes a string plus its terminating NUL.
+### `raw.memory`
+
+Handle-based memory blocks. `alloc(n)` returns an opaque integer handle to
+a zero-filled block; every operation validates the handle and the byte
+range first, so out-of-bounds accesses, use-after-free, and double-free are
+catchable errors. Handles are never reused within a process. Typed
+accesses use `memcpy`, so unaligned offsets are safe.
+
+- Lifecycle: `alloc(n)`, `free(h)`, `realloc(h, n)`, `size(h)`, `kind(h)`
+  (`"heap"`, `"aligned"`, `"mmap"`, or `"filemap"`), `addr(h)` and
+  `addrOf(h, off)` (raw addresses, for FFI interop).
+- Alternate allocation: `alignedAlloc(n, align)`, `mapAnon(n)` (anonymous
+  mmap), `mapFile(path)` (shared file mapping), `protect(h, flags)` with
+  `PROT_READ`/`PROT_WRITE`/`PROT_EXEC` bit flags, and `pageSize()`.
+- Typed accessors (host byte order): `readU8 readI8 readU16 readI16 readU32
+  readI32 readU64 readI64 readF32 readF64(h, off)` and matching
+  `write*(h, off, value)` (integer writes range-check; `readU64` wraps to
+  the signed bit pattern so it round-trips).
+- Explicit-endian variants of the 16/32/64-bit accessors:
+  `readU32LE`, `readU32BE`, `writeF64BE`, and so on.
+- Unchecked raw-address access (the escape hatch, null-checked only):
+  `peekU8(addr)` … `peekF64(addr)` and `poke*(addr, value)`.
+- Bulk/string helpers: `copy(dst, dstOff, src, srcOff, len)` (overlap-safe),
+  `set(h, off, byte, len)`, `readStr`/`writeStr` (NUL-terminated),
+  `allocStr(s)` (a block holding a copy of a string plus its NUL).
+- Struct packing: `pack(fmt, ...)` returns a block, `unpack(fmt, h[, off])`
+  returns a list, `fmtSize(fmt)` returns the byte size. The format is an
+  optional prefix (`<` little-endian, `>` big-endian, `=` host order
+  packed, `@` host order with C alignment padding — the default) followed
+  by `[count]type` items: `b B h H i I l L q Q f d` scalars (`l`/`L` follow
+  C `long`), `P` pointer-sized unsigned, `c` one byte, `s` a counted byte
+  string, `x` a pad byte.
+- Bytes utilities: `randomBytes(n)` (OS randomness as a binary string),
+  `hex(h, off, len)`, `fromHex(s)`, `base64(h, off, len)`, `fromBase64(s)`
+  (the `from*` forms return blocks).
+
+### `raw.os`
+
+Environment, command line, clocks, processes, and the terminal.
+
+- `getenv(name)` (string or `nil`), `setenv(name, value)`, `unsetenv(name)`,
+  `environ()` (a map of all variables).
+- `args()` — the program's command line as a list (`args()[1]` is the
+  program path). With `piskra run file.pis -- a b`, everything after `--`
+  is passed to the program.
+- Identity: `pid()`, `ppid()`, `hostname()`, `cpuCount()`, `osName()`,
+  `archName()`.
+- Time: `timeWall()` (epoch seconds, fractional), `timeMono()` (monotonic
+  seconds), `strftime(fmt[, epoch])`, `localtime(epoch)` / `gmtime(epoch)`
+  returning `{year, month, day, hour, minute, second, wday, yday}` maps.
+- Processes: `launch(argv)` returns a pid (stdio inherited);
+  `waitPid(pid)` returns `{code, signal}` (`code` is -1 when signaled);
+  `run(argv)` captures stdout and returns `{out, code, signal}`;
+  `system(cmd)` returns `{code, signal}`; `kill(pid, sig)` returns a bool.
+  Signal constants `SIGINT`, `SIGKILL`, `SIGTERM`, … and fds `STDIN`,
+  `STDOUT`, `STDERR` are exported as integers.
+- Terminal: `isatty(fd)`, `winsize()` (`{cols, rows}`), `setRaw(fd)` /
+  `restore(fd)` (canonical mode + echo off), and `getch()` (one byte from
+  stdin without waiting for a line; reads a single byte in raw mode).
+
+### `raw.fs`
+
+Files, directories, and lexical paths. File handles are validated integers.
+
+- `open(path, mode)` with C modes (`"r"`, `"w"`, `"a"`, `"rb"`, …);
+  `read(h, n)`, `readAll(h)`, `readLine(h)` (strips the newline),
+  `write(h, s)`, `seek(h, off, whence)` with `SEEK_SET`/`SEEK_CUR`/`SEEK_END`,
+  `tell(h)`, `flush(h)`, `eof(h)`, `fileno(h)`, `close(h)`.
+- Whole-file helpers: `readFile(path)`, `writeFile(path, data)`,
+  `appendFile(path, data)`. All raise catchable errors on failure.
+- Directories: `cwd()`, `chdir(path)`, `list(path)` (sorted names),
+  `mkdir(path[, recursive])`, `rmdir(path)`, `remove(path)` (file or empty
+  dir), `rename(from, to)`, `tempDir()`, `tempFile()` (created paths).
+- Queries: `exists(path)`, `isDir(path)`, `isFile(path)`,
+  `stat(path)` → `{size, mtime, isDir, isFile}`.
+- Paths (lexical, Python-like): `join(...)` (an absolute component resets
+  the result), `basename(p)`, `dirname(p)`, `ext(p)` (includes the dot),
+  `norm(p)`, `abs(p)`.
+
+### `raw.sync`
+
+Mutexes, condition variables, semaphores, read/write locks, and atomics on
+`raw.memory` blocks. These block the OS thread: use them from `thread
+function`s (in async fibers they stall the event loop's thread).
+
+- `mutex()` / `rmutex()` (recursive), `lock(h)`, `unlock(h)`, `tryLock(h)`.
+- `condvar()`, `condWait(cv, mutex)`, `condWaitTimeout(cv, mutex, seconds)`
+  (true if signaled), `condSignal(cv)`, `condBroadcast(cv)`. The mutex must
+  come from `mutex()` (a predicate should guard the wait, and signalers
+  should set it under the lock).
+- `semaphore(n)`, `semWait(h)`, `semTryWait(h)`, `semPost(h)`.
+- `rwlock()`, `readLock`/`readUnlock`, `writeLock`/`writeUnlock`,
+  `tryReadLock`, `tryWriteLock`. `destroy(h)` frees any sync object;
+  `threadId()` returns a per-OS-thread integer.
+- Atomics (64-bit, 8-byte aligned offsets in memory blocks):
+  `atomicLoad(h, off)`, `atomicStore(h, off, v)`, `atomicAdd`/`atomicSub`
+  (return the new value), `atomicExchange(h, off, v)` (returns the old),
+  `atomicCas(h, off, expected, desired)` (returns whether it swapped).
+
+### `raw.net`
+
+TCP/UDP sockets (IPv4) and `poll`. Socket handles are validated integers;
+failures raise catchable errors. Blocking calls block the OS thread —
+from async code, use non-blocking sockets with `poll` or a thread.
+
+- Servers/clients: `tcpServer(port)` (port 0 chooses a free port),
+  `localPort(h)`, `localAddr(h)` (`{host, port}`), `accept(server)`,
+  `tcpClient(host, port)`.
+- Streams: `send(h, s)` (one send), `sendAll(h, s)`, `recv(h, n)` (up to n
+  bytes; `""` at EOF), `recvAll(h, n)` (exactly n unless EOF), `close(h)`.
+- Datagrams: `udp()`, `bindUdp(h, port)`, `sendTo(h, s, host, port)`,
+  `recvFrom(h, n)` → `{data, host, port}`.
+- Tuning: `setNonBlocking(h, bool)`, `setTimeout(h, seconds)` (a recv past
+  the timeout raises), `resolve(host)` (list of IPv4 strings).
+- `poll(readList, writeList, timeoutSeconds)` → `{read: [...], write: [...]}`
+  with the ready handles in input order; timeout 0 is immediate.
+
+### `raw.ffi`
+
+Call C functions and pass Piskra functions as C callbacks, via libffi
+(loaded with `dlopen` at first use; if libffi is unavailable, calls raise
+a catchable error).
+
+- `load()` → the main program (handle 0); `load(path)` → a library handle;
+  `sym(lib, name)` → a function address; `close(lib)`.
+- `func(lib, name, signature)` → a callable Piskra function;
+  `call(address, signature, args...)` calls by address.
+- Signatures look like `"i32(i32)"`, `"L(p)"`, `"i(p, ...)"`. Types:
+  `void bool i8 u8 i16 u16 i32 u32 i64 u64 f32 f64 ptr str` and the
+  one-letter forms `v b c C h H i I l L q Q f d p s` (`l`/`L` follow C
+  `long`). `ptr` accepts an integer address, a string (temporary copy), or
+  `nil`; `str` accepts a string (temporary NUL-terminated copy), an integer
+  address, or `nil`. Temporary copies live until the call returns — a C
+  function that retains pointers needs `memory.allocStr` instead. Variadic
+  signatures (`...`) type extra arguments by value (int→i64, float→f64,
+  string→str, bool→i32, nil→ptr). Structs are passed by pointer to memory
+  blocks (use `pack`/`unpack` layouts); by-value struct returns are not
+  supported.
+- `callback(signature, fn)` → an address usable wherever a C function
+  pointer is expected; `releaseCallback(addr)` frees it. Exceptions inside
+  a callback do not unwind through C frames: they are recorded and
+  re-raised after the FFI call returns; a wrongly-typed return becomes 0
+  together with a pending error.
+- `errno()` returns the errno captured after the last FFI call;
+  `strerror(code)` renders an error code as text.
 
 ## Strings, operators, and built-ins
 

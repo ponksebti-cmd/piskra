@@ -49,6 +49,7 @@ struct Args {
     std::string out;      // output binary
     std::string ssaFile;  // optional ssa output
     bool keepPhes = false;
+    std::vector<std::string> programArgs; // after `--` in run mode
 };
 
 std::string slurp(const std::string& path) {
@@ -518,7 +519,7 @@ struct BuiltinModuleInfo {
 
 static const BuiltinModuleInfo kBuiltinModules[] = {
     {"math", "PI,E,TAU,sqrt,pow,abs,floor,ceil,round,sin,cos,tan,asin,acos,atan,atan2,exp,log,log10,min,max,random,randomseed"},
-    {"raw", "memory"},
+    {"raw", "memory,os,fs,ffi,net,sync"},
 };
 
 const BuiltinModuleInfo* findBuiltinModule(const std::string& name) {
@@ -775,13 +776,16 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
     bool wantRaw = false;
     for (const auto& mi : modules) if (mi.builtin && mi.key == "raw") { wantRaw = true; break; }
     if (wantRaw) {
-        std::string rawObj = "piskra_raw_memory.o";
-        std::string cmd = shellQuote(cxxCompiler()) + " -O2 -c " + shellQuote(runtimeDir + "/raw_memory.cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(rawObj);
         std::ostringstream log;
-        if (runCommand(cmd, log) != 0)
-            return failWith("failed to compile built-in raw module\n" + log.str());
-        extraObjects.push_back(rawObj);
-        cleanup.push_back(rawObj);
+        static const char *rawSources[] = {"raw_memory", "raw_os", "raw_fs", "raw_sync", "raw_net", "raw_ffi"};
+        for (const char *rawName : rawSources) {
+            std::string rawObj = std::string("piskra_") + rawName + ".o";
+            std::string cmd = shellQuote(cxxCompiler()) + " -O2 -c " + shellQuote(runtimeDir + "/" + rawName + ".cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(rawObj);
+            if (runCommand(cmd, log) != 0)
+                return failWith("failed to compile built-in raw module\n" + log.str());
+            extraObjects.push_back(rawObj);
+            cleanup.push_back(rawObj);
+        }
         // The final link runs under c++ (for raw_memory.o), which would
         // compile piskra_dynamic.c as C++; precompile it as C instead.
         std::string runtimeObj = "piskra_runtime.o";
@@ -858,6 +862,8 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
     linkCommand << " -o " << shellQuote(outBin) << " -lm";
 #if !defined(_WIN32)
     linkCommand << " -ldl"; // dlopen for shared-library modules
+#else
+    if (wantRaw) linkCommand << " -lbcrypt"; // BCryptGenRandom for raw.memory.randomBytes
 #endif
     {
 #if !defined(_WIN32)
@@ -899,14 +905,16 @@ int runAndCheck(const Args& args) {
 #endif
     if (compile(args.file, outName, args.ssaFile, false) != 0) return 1;
     // run
-    int status = std::system((std::string("./") + outName).c_str());
+    std::string runCommandLine = "./" + std::string(outName);
+    for (const auto& a : args.programArgs) runCommandLine += " " + shellQuote(a);
+    int status = std::system(runCommandLine.c_str());
     return (status == 0) ? 0 : 1;
 }
 
 void printUsage(const char* argv0) {
     std::cerr << "usage: " << argv0 << " <command> ...\n\n"
               << "  piskra compile <file.pis> [-o <bin>] [--ssa <ssa-out>] [--keep-ssa] [--platform <name>]\n"
-              << "  piskra run <file.pis>      compile and run\n"
+              << "  piskra run <file.pis> [-- args...]  compile and run\n"
               << "  piskra check <file.pis>    parse + semantic check (no codegen)\n"
               << "  --platform <windows|linux|macos>  target platform for platform-specific\n"
               << "                             declarations (default: host OS)\n"
@@ -925,8 +933,11 @@ int main(int argc, char** argv) {
     // Pull --platform out of the remaining arguments (any position), so the
     // mode blocks below see a clean tail whose first element is the file.
     std::vector<std::string> tail;
+    bool afterDashDash = false;
     for (int i = 2; i < argc; i++) {
         std::string a = argv[i];
+        if (afterDashDash) { args.programArgs.push_back(a); continue; }
+        if (a == "--") { afterDashDash = true; continue; }
         std::string value;
         if (a == "--platform") {
             if (i + 1 >= argc) { std::cerr << "error: --platform requires a platform name (windows, linux, macos)\n"; return 1; }
