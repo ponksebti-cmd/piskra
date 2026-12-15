@@ -11,6 +11,11 @@
 #include <pthread.h>
 #include <time.h>
 #include <errno.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 #if !defined(__x86_64__) && !defined(__aarch64__)
 #include <ucontext.h>
 #endif
@@ -3564,12 +3569,21 @@ static PValue *bi_range(PEnv *e, long n, PValue **a) {
 static PValue *bi_print(PEnv *e, long n, PValue **a) { (void)e; return p_print_values(n, a); }
 static PValue *bi_wait(PEnv *e, long n, PValue **a) {
     (void)e;
-    double ms = n ? number(p_deref(a[0])) : 1000.0;
-    if (!(ms > 0)) return p_nil();
+    double sec = n ? number(p_deref(a[0])) : 1.0;
+    if (!(sec > 0)) return p_nil();
+#if defined(_WIN32)
+    double remaining = sec * 1000.0;
+    while (remaining > 0) {
+        DWORD chunk = remaining > 60000.0 ? 60000 : (DWORD)(remaining + 0.5);
+        Sleep(chunk);
+        remaining -= (double)chunk;
+    }
+#else
     struct timespec ts;
-    ts.tv_sec = (time_t)(ms / 1000.0);
-    ts.tv_nsec = (long)((ms - (double)ts.tv_sec * 1000.0) * 1000000.0);
+    ts.tv_sec = (time_t)sec;
+    ts.tv_nsec = (long)((sec - (double)ts.tv_sec) * 1000000000.0);
     while (nanosleep(&ts, &ts) != 0 && errno == EINTR) { }
+#endif
     return p_nil();
 }
 static PValue *bi_input(PEnv *e, long n, PValue **a) {
@@ -3578,11 +3592,18 @@ static PValue *bi_input(PEnv *e, long n, PValue **a) {
         PValue *prompt = p_deref(a[0]);
         if (prompt && prompt->tag == V_STRING) { fputs(prompt->as.string.data, stdout); fflush(stdout); }
     }
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t len = getline(&line, &cap, stdin);
-    if (len < 0) { free(line); return own(raw_string("")); }
-    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+    /* Portable line reader (no getline dependency): growable buffer,
+       stops at '\n' or EOF, strips one trailing '\r'. */
+    size_t cap = 128, len = 0;
+    char *line = (char *)xmalloc(cap);
+    int c;
+    while ((c = fgetc(stdin)) != EOF) {
+        if (c == '\n') break;
+        if (len + 1 >= cap) { cap *= 2; line = (char *)xrealloc(line, cap); }
+        line[len++] = (char)c;
+    }
+    if (len > 0 && line[len - 1] == '\r') len--;
+    line[len] = '\0';
     PValue *result = own(raw_string(line));
     free(line);
     return result;

@@ -1,4 +1,4 @@
-wait(25)
+wait(0.025)
 print("ready")
 clear()
 print("cleared")
