@@ -69,7 +69,7 @@ struct PTask {
     pthread_t thread;
     pthread_mutex_t mutex;
     pthread_cond_t completed;
-    int finished, joining, joined, parallel, failed, isAsync;
+    int finished, joining, joined, parallel, failed, isAsync, isPooled;
     PValue *result;   /* owned */
     PValue *error;    /* owned */
     PValue *function; /* owned */
@@ -77,7 +77,8 @@ struct PTask {
     long argc;
     struct Fiber *fiber;    /* async tasks only; owned by the event loop */
     struct Fiber *waiters;  /* fibers suspended awaiting this task */
-    struct PTask *next;
+    struct PTask *next;     /* global task list (shutdown/GC) */
+    struct PTask *qnext;    /* pool work queue */
 };
 
 typedef struct PExcFrame {
@@ -126,6 +127,8 @@ struct Fiber {
     int done;
     struct Fiber *next;     /* event-loop ready queue */
     struct Fiber *waitNext; /* waiter chain inside a PTask */
+    struct Fiber *timerNext; /* timer queue (wait() sleeps) */
+    struct timespec deadline; /* when this fiber's wait() expires */
 };
 typedef struct Fiber Fiber;
 
@@ -179,7 +182,7 @@ static ThreadState *threadStates;
 static ThreadState mainThreadState;
 static _Thread_local ThreadState *t_state;
 static _Thread_local int insideTask;
-static long activeTasks; /* worker threads not yet exited */
+static long activeTasks; /* tasks submitted but not yet finished */
 
 /* ---------- GC state ---------- */
 static PValue *gcValues;
@@ -400,6 +403,7 @@ void p_pop(long mark) { pop_to(mark, 1); }
 /* ---------- GC bookkeeping ---------- */
 static void gc_link_value(PValue *v) {
     if (!value_is_gc(v)) return;
+    P_LOCK(gcMutex);
     v->gcTracked = 1;
     v->gcPrev = NULL;
     v->gcNext = gcValues;
@@ -407,17 +411,21 @@ static void gc_link_value(PValue *v) {
     gcValues = v;
     gcTracked++;
     gcAllocSinceCollect++;
+    P_UNLOCK(gcMutex);
 }
 static void gc_unlink_value(PValue *v) {
     if (!v->gcTracked) return;
+    P_LOCK(gcMutex);
     if (v->gcPrev) v->gcPrev->gcNext = v->gcNext;
     else if (gcValues == v) gcValues = v->gcNext;
     if (v->gcNext) v->gcNext->gcPrev = v->gcPrev;
     v->gcPrev = v->gcNext = NULL;
     v->gcTracked = 0;
     gcTracked--;
+    P_UNLOCK(gcMutex);
 }
 static void gc_link_env(PEnv *e) {
+    P_LOCK(gcMutex);
     e->gcTracked = 1;
     e->gcPrev = NULL;
     e->gcNext = gcEnvs;
@@ -425,17 +433,21 @@ static void gc_link_env(PEnv *e) {
     gcEnvs = e;
     gcTracked++;
     gcAllocSinceCollect++;
+    P_UNLOCK(gcMutex);
 }
 static void gc_unlink_env(PEnv *e) {
     if (!e->gcTracked) return;
+    P_LOCK(gcMutex);
     if (e->gcPrev) e->gcPrev->gcNext = e->gcNext;
     else if (gcEnvs == e) gcEnvs = e->gcNext;
     if (e->gcNext) e->gcNext->gcPrev = e->gcPrev;
     e->gcPrev = e->gcNext = NULL;
     e->gcTracked = 0;
     gcTracked--;
+    P_UNLOCK(gcMutex);
 }
 static void gc_link_cell(PCell *c) {
+    P_LOCK(gcMutex);
     c->gcTracked = 1;
     c->gcPrev = NULL;
     c->gcNext = gcCells;
@@ -443,15 +455,18 @@ static void gc_link_cell(PCell *c) {
     gcCells = c;
     gcTracked++;
     gcAllocSinceCollect++;
+    P_UNLOCK(gcMutex);
 }
 static void gc_unlink_cell(PCell *c) {
     if (!c->gcTracked) return;
+    P_LOCK(gcMutex);
     if (c->gcPrev) c->gcPrev->gcNext = c->gcNext;
     else if (gcCells == c) gcCells = c->gcNext;
     if (c->gcNext) c->gcNext->gcPrev = c->gcPrev;
     c->gcPrev = c->gcNext = NULL;
     c->gcTracked = 0;
     gcTracked--;
+    P_UNLOCK(gcMutex);
 }
 
 /* ---------- fixed-size object pools (slabs) ----------
@@ -493,7 +508,7 @@ typedef struct SlabHdr {
 #define SLAB_BYTES 32768
 static pthread_mutex_t slabOrphanMutex = PTHREAD_MUTEX_INITIALIZER;
 #define SLAB_OF(ptr) ((SlabHdr *)((uintptr_t)(ptr) & ~(uintptr_t)(SLAB_BYTES - 1)))
-#define DEFINE_SLAB_POOL(TYPE, LINK, SING, PLUR) \
+#define DEFINE_SLAB_POOL(TYPE, LINK, SING, PLUR, POISON) \
     static _Thread_local TYPE *pool##PLUR; \
     static _Thread_local long pool##PLUR##N; \
     static _Thread_local SlabHdr *slab##PLUR; \
@@ -556,6 +571,7 @@ static pthread_mutex_t slabOrphanMutex = PTHREAD_MUTEX_INITIALIZER;
     static void pool_put_##SING(TYPE *v) { \
         SlabHdr *h = SLAB_OF(v); \
         memset(v, 0, sizeof(TYPE)); \
+        POISON; \
         if (h->owner != thread_state()) { \
             TYPE *head; \
             do { head = (TYPE *)h->retHead; v->LINK = head; } \
@@ -589,11 +605,11 @@ static pthread_mutex_t slabOrphanMutex = PTHREAD_MUTEX_INITIALIZER;
         orphan##PLUR = NULL; \
         while (h) { SlabHdr *next = h->next; piskra_aligned_free(h); h = next; } \
     }
-DEFINE_SLAB_POOL(PValue, gcNext, value, Values)
-DEFINE_SLAB_POOL(PEnv, gcNext, env, Envs)
-DEFINE_SLAB_POOL(PCell, gcNext, cell, Cells)
-DEFINE_SLAB_POOL(EnvEntry, next, entry, Entries)
-DEFINE_SLAB_POOL(Entry, next, mapentry, MapEntries)
+DEFINE_SLAB_POOL(PValue, gcNext, value, Values, v->rc = -999)
+DEFINE_SLAB_POOL(PEnv, gcNext, env, Envs, v->rc = -999)
+DEFINE_SLAB_POOL(PCell, gcNext, cell, Cells, v->rc = -999)
+DEFINE_SLAB_POOL(EnvEntry, next, entry, Entries, (void)0)
+DEFINE_SLAB_POOL(Entry, next, mapentry, MapEntries, (void)0)
 static void pools_drain(void) {
     pool_drain_Values();
     pool_drain_Envs();
@@ -624,13 +640,13 @@ PValue *p_retain(PValue *value) {
     return value;
 }
 static PEnv *retain_env(PEnv *env) {
-    if (!env) return env;
+    if (!env || env->rc < 0) return env;
     if (p_locks_active) __atomic_add_fetch(&env->rc, 1, __ATOMIC_RELAXED);
     else env->rc++;
     return env;
 }
 static PCell *retain_cell(PCell *cell) {
-    if (!cell) return cell;
+    if (!cell || cell->rc < 0) return cell;
     if (p_locks_active) __atomic_add_fetch(&cell->rc, 1, __ATOMIC_RELAXED);
     else cell->rc++;
     return cell;
@@ -661,7 +677,7 @@ static void release_value_into(PValue *v, DestroyWork *w) {
     else if (old < 0) { fprintf(stderr, "piskra: Memory: reference count underflow\n"); abort(); }
 }
 static void release_env_into(PEnv *env, DestroyWork *w) {
-    if (!env || env->gcGone) return;
+    if (!env || env->rc < 0 || env->gcGone) return;
     long old;
     if (p_locks_active) old = __atomic_sub_fetch(&env->rc, 1, __ATOMIC_ACQ_REL);
     else old = --env->rc;
@@ -669,7 +685,7 @@ static void release_env_into(PEnv *env, DestroyWork *w) {
     else if (old < 0) { fprintf(stderr, "piskra: Memory: environment reference underflow\n"); abort(); }
 }
 static void release_cell_into(PCell *cell, DestroyWork *w) {
-    if (!cell || cell->gcGone) return;
+    if (!cell || cell->rc < 0 || cell->gcGone) return;
     long old;
     if (p_locks_active) old = __atomic_sub_fetch(&cell->rc, 1, __ATOMIC_ACQ_REL);
     else old = --cell->rc;
@@ -769,7 +785,7 @@ void p_release(PValue *value) {
     work_dispose(&w);
 }
 static void release_env_impl(PEnv *env) {
-    if (!env || env->gcGone) return;
+    if (!env || env->rc < 0 || env->gcGone) return;
     long old;
     if (p_locks_active) old = __atomic_sub_fetch(&env->rc, 1, __ATOMIC_ACQ_REL);
     else old = --env->rc;
@@ -783,7 +799,7 @@ static void release_env_impl(PEnv *env) {
     work_dispose(&w);
 }
 static void release_cell_impl(PCell *cell) {
-    if (!cell || cell->gcGone) return;
+    if (!cell || cell->rc < 0 || cell->gcGone) return;
     long old;
     if (p_locks_active) old = __atomic_sub_fetch(&cell->rc, 1, __ATOMIC_ACQ_REL);
     else old = --cell->rc;
@@ -2888,10 +2904,7 @@ static void wake_fibers(Fiber *list);
 static void event_loop_stop(void);
 static PValue *fiber_await(PValue *value);
 static PValue *await_finish(PTask *task);
-static void *task_worker(void *opaque) {
-    PTask *task = (PTask *)opaque;
-    ThreadState state;
-    thread_state_register_worker(&state);
+static void run_task_body(PTask *task) {
     PValue *result = NULL;
     PValue *error = NULL;
     int failed = call_guarded(task->function, task->argc, task->args, &result, &error);
@@ -2908,12 +2921,189 @@ static void *task_worker(void *opaque) {
     pthread_cond_broadcast(&task->completed);
     pthread_mutex_unlock(&task->mutex);
     wake_fibers(waiters);
+}
+
+static void *task_worker(void *opaque) {
+    PTask *task = (PTask *)opaque;
+    ThreadState state;
+    thread_state_register_worker(&state);
+    run_task_body(task);
     state.gcDisabled++;
     pop_to(0, 0); /* release worker-local temporaries; task holds its own refs */
     state.gcDisabled--;
     thread_state_unregister(&state);
     __atomic_sub_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
     return NULL;
+}
+
+
+/* ============================ thread-task pool ============================
+   Thread tasks (`thread function`, `spawn`, `parallel`) normally run on a
+   small pool of persistent worker threads instead of creating (and tearing
+   down) an OS thread per task — creating a thread that runs a few
+   microseconds of work otherwise costs more than the work itself. Workers
+   are created lazily on the first thread spawn, sized to the hardware
+   concurrency; before that the runtime stays on its lock-free
+   single-threaded fast paths. Each worker owns one ThreadState and its TLS
+   slab pools for its whole lifetime; between jobs the resource stack and
+   flow state are reset exactly as a dedicated thread's exit did. If pool
+   creation fails entirely, spawns fall back to dedicated threads. */
+
+static pthread_mutex_t poolMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t poolCond = PTHREAD_COND_INITIALIZER;
+static PTask *poolHead, *poolTail;
+static pthread_t *poolThreads;
+static long poolCount;
+static int poolStarted; /* creation attempted (success makes poolCount > 0) */
+static int poolStop;    /* set at shutdown: workers exit once drained */
+
+static long cpu_count(void) {
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwNumberOfProcessors ? (long)si.dwNumberOfProcessors : 4;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? n : 4;
+#endif
+}
+
+static _Thread_local int inPoolWorker; /* 1 on pool worker threads */
+
+/* poolMutex must be held. */
+static PTask *pool_dequeue_locked(void) {
+    PTask *task = poolHead;
+    if (task) {
+        poolHead = task->qnext;
+        task->qnext = NULL;
+        if (!poolHead) poolTail = NULL;
+    }
+    return task;
+}
+
+static void *pool_worker_main(void *unused) {
+    (void)unused;
+    ThreadState state;
+    thread_state_register_worker(&state);
+    inPoolWorker = 1;
+    for (;;) {
+        PTask *task;
+        P_LOCK(poolMutex);
+        while (!poolHead && !poolStop) pthread_cond_wait(&poolCond, &poolMutex);
+        task = pool_dequeue_locked();
+        P_UNLOCK(poolMutex);
+        if (!task) break; /* stopped and drained */
+        run_task_body(task);
+        state.gcDisabled++;
+        pop_to(0, 0); /* release job temporaries; the task holds its own refs */
+        state.gcDisabled--;
+        if (state.flowValue) { p_release(state.flowValue); state.flowValue = NULL; }
+        state.flowKind = 0;
+        state.excTop = NULL;
+        __atomic_sub_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
+    }
+    inPoolWorker = 0;
+    thread_state_unregister(&state); /* drains the TLS slab pools */
+    return NULL;
+}
+
+/* Run one queued job inline on the calling pool worker. Used by
+   work-helping awaits (see join_task): a worker that must wait for a
+   pooled task runs queued jobs instead of blocking, so nested
+   spawn-and-await chains can never deadlock the pool. The caller's
+   resource-stack depth and flow state are restored afterwards. Returns
+   1 when a job ran. */
+static int pool_help_one(void) {
+    PTask *job;
+    ThreadState *st;
+    long savedLen;
+    int savedFlowKind;
+    PValue *savedFlow;
+    PExcFrame *savedExc;
+    P_LOCK(poolMutex);
+    job = pool_dequeue_locked();
+    P_UNLOCK(poolMutex);
+    if (!job) return 0;
+    st = thread_state();
+    savedLen = (long)st->len;
+    savedFlowKind = st->flowKind;
+    savedFlow = st->flowValue;
+    st->flowValue = NULL;
+    st->flowKind = 0;
+    savedExc = st->excTop;
+    run_task_body(job);
+    pop_to(savedLen, 0); /* release the helped job's temporaries */
+    if (st->flowValue) { p_release(st->flowValue); st->flowValue = NULL; }
+    st->flowKind = savedFlowKind;
+    st->flowValue = savedFlow;
+    st->excTop = savedExc;
+    __atomic_sub_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
+    return 1;
+}
+
+static int ensure_pool(void) {
+    P_LOCK(poolMutex);
+    if (poolStarted) {
+        int ok = poolCount > 0;
+        P_UNLOCK(poolMutex);
+        return ok;
+    }
+    poolStarted = 1;
+    {
+        long want = cpu_count();
+        long i;
+        if (want < 1) want = 1;
+        if (want > 64) want = 64;
+        poolThreads = (pthread_t *)xmalloc((size_t)want * sizeof(pthread_t));
+        poolCount = 0;
+        for (i = 0; i < want; i++) {
+            if (pthread_create(&poolThreads[poolCount], NULL, pool_worker_main, NULL) != 0) break;
+            poolCount++;
+        }
+    }
+    P_UNLOCK(poolMutex);
+    return poolCount > 0;
+}
+
+/* Queue a thread task on the pool. Returns 1 when queued, 0 when no pool
+   is available (caller falls back to a dedicated thread), and -1 when the
+   pool is stopping (shutdown in progress; caller must not touch the task,
+   which shutdown may already own). */
+static int pool_submit(PTask *task) {
+    if (!ensure_pool()) return 0;
+    P_LOCK(poolMutex);
+    if (poolStop) {
+        P_UNLOCK(poolMutex);
+        return -1;
+    }
+    task->isPooled = 1;
+    task->qnext = NULL;
+    if (poolTail) poolTail->qnext = task; else poolHead = task;
+    poolTail = task;
+    pthread_cond_signal(&poolCond);
+    P_UNLOCK(poolMutex);
+    return 1;
+}
+
+/* Begin stopping: workers finish queued jobs, then exit. Idempotent. */
+static void pool_stop_begin(void) {
+    P_LOCK(poolMutex);
+    if (!poolStop) {
+        poolStop = 1;
+        pthread_cond_broadcast(&poolCond);
+    }
+    P_UNLOCK(poolMutex);
+}
+
+/* Stop (idempotent) and join the workers. Call only after all tasks have
+   been joined, so the queue is drained and workers are parked or exiting. */
+static void pool_stop(void) {
+    long i;
+    pool_stop_begin();
+    for (i = 0; i < poolCount; i++) pthread_join(poolThreads[i], NULL);
+    free(poolThreads);
+    poolThreads = NULL;
+    poolCount = 0;
 }
 
 /* ============================ fibers (async tasks) ============================
@@ -2935,6 +3125,7 @@ static int loopStarted, loopStop;
 static pthread_mutex_t loopMutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t loopCond = PTHREAD_COND_INITIALIZER;
 static Fiber *readyHead, *readyTail;
+static Fiber *timerHead; /* fibers suspended in wait(), by deadline order of arrival */
 static void *fiberStackCache[FIBER_STACK_CACHE_MAX];
 static int fiberStackCacheN; /* loop thread only (freed after it joins) */
 #if !defined(__x86_64__) && !defined(__aarch64__)
@@ -3086,6 +3277,63 @@ static void wake_fibers(Fiber *list) {
     pthread_mutex_unlock(&loopMutex);
 }
 
+static int ts_before(const struct timespec *a, const struct timespec *b) {
+    return a->tv_sec < b->tv_sec || (a->tv_sec == b->tv_sec && a->tv_nsec < b->tv_nsec);
+}
+/* Move every timer whose deadline has passed onto the ready tail.
+   loopMutex must be held. */
+static void timers_promote_locked(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    Fiber *expiredHead = NULL, *expiredTail = NULL;
+    Fiber **link = &timerHead;
+    while (*link) {
+        Fiber *f = *link;
+        if (!ts_before(&now, &f->deadline)) { /* deadline <= now: expired */
+            *link = f->timerNext;
+            f->timerNext = NULL;
+            f->next = NULL;
+            if (expiredTail) expiredTail->next = f; else expiredHead = f;
+            expiredTail = f;
+        } else link = &f->timerNext;
+    }
+    if (expiredHead) {
+        if (readyTail) readyTail->next = expiredHead; else readyHead = expiredHead;
+        readyTail = expiredTail;
+    }
+}
+static int timers_earliest_locked(struct timespec *out) {
+    Fiber *best = NULL;
+    for (Fiber *f = timerHead; f; f = f->timerNext)
+        if (!best || ts_before(&f->deadline, &best->deadline)) best = f;
+    if (!best) return 0;
+    *out = best->deadline;
+    return 1;
+}
+/* Suspend the current fiber until sec seconds pass. The event loop keeps
+   running other fibers meanwhile, waking this one when its deadline
+   passes (see event_loop_main). */
+static void p_fiber_sleep(double sec) {
+    Fiber *self = currentFiber;
+    struct timespec dl;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += (time_t)sec;
+    dl.tv_nsec += (long)((sec - (double)(time_t)sec) * 1000000000.0);
+    if (dl.tv_nsec >= 1000000000L) { dl.tv_nsec -= 1000000000L; dl.tv_sec++; }
+    pthread_mutex_lock(&loopMutex);
+    self->deadline = dl;
+    self->timerNext = timerHead;
+    timerHead = self;
+    pthread_mutex_unlock(&loopMutex);
+    fiber_ctx_swap(&self->ctx, &loopCtx);
+}
+/* Suspend the current fiber and requeue it at the ready tail, letting
+   every other ready fiber run first (wait(0) as a cooperative yield). */
+static void p_fiber_yield(void) {
+    Fiber *self = currentFiber;
+    enqueue_fiber(self);
+    fiber_ctx_swap(&self->ctx, &loopCtx);
+}
 /* Link/unlink a fiber's ThreadState without touching t_state (which the
    spawner owns right now) and without draining pools (not thread exit). */
 static void fiber_state_link(ThreadState *st) {
@@ -3144,7 +3392,15 @@ static void *event_loop_main(void *unused) {
     thread_state_register_worker(&loopThreadState);
     for (;;) {
         pthread_mutex_lock(&loopMutex);
-        while (!loopStop && !readyHead) pthread_cond_wait(&loopCond, &loopMutex);
+        for (;;) {
+            timers_promote_locked();
+            if (readyHead || loopStop) break;
+            struct timespec dl;
+            if (timers_earliest_locked(&dl))
+                pthread_cond_timedwait(&loopCond, &loopMutex, &dl);
+            else
+                pthread_cond_wait(&loopCond, &loopMutex);
+        }
         Fiber *f = readyHead;
         if (!f) { pthread_mutex_unlock(&loopMutex); break; }
         readyHead = f->next;
@@ -3301,35 +3557,75 @@ PValue *p_spawn(PValue *fnValue, long argc, PValue **argv, long parallel) {
     P_UNLOCK(taskMutex);
     own(handle);
     __atomic_add_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
-    P_LOCK(taskMutex);
-    if (shuttingDown) {
-        P_UNLOCK(taskMutex);
-        __atomic_sub_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
-        raise_error(P_ERR_TYPE, "cannot spawn while shutting down");
-        return p_nil();
-    }
-    int status = pthread_create(&task->thread, NULL, task_worker, task);
-    P_UNLOCK(taskMutex);
-    if (status != 0) {
-        __atomic_sub_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
-        p_release(task->function);
-        for (long i = 0; i < argc; i++) p_release(task->args[i]);
-        free(task->args);
-        pthread_cond_destroy(&task->completed);
-        pthread_mutex_destroy(&task->mutex);
-        free(task);
-        raise_error(P_ERR_TYPE, "failed to create native task");
-        return p_nil();
+    {
+        int queued = pool_submit(task);
+        if (queued < 0) {
+            /* Shutdown owns the task now; do not touch its fields. */
+            __atomic_sub_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
+            raise_error(P_ERR_TYPE, "cannot spawn while shutting down");
+            return p_nil();
+        }
+        if (!queued) {
+            int status;
+            P_LOCK(taskMutex);
+            if (shuttingDown) {
+                P_UNLOCK(taskMutex);
+                __atomic_sub_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
+                raise_error(P_ERR_TYPE, "cannot spawn while shutting down");
+                return p_nil();
+            }
+            status = pthread_create(&task->thread, NULL, task_worker, task);
+            P_UNLOCK(taskMutex);
+            if (status != 0) {
+                __atomic_sub_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
+                p_release(task->function);
+                for (long i = 0; i < argc; i++) p_release(task->args[i]);
+                free(task->args);
+                pthread_cond_destroy(&task->completed);
+                pthread_mutex_destroy(&task->mutex);
+                free(task);
+                raise_error(P_ERR_TYPE, "failed to create native task");
+                return p_nil();
+            }
+        }
     }
     return handle;
 }
 static void join_task(PTask *task) {
     pthread_mutex_lock(&task->mutex);
     if (task->joined) { pthread_mutex_unlock(&task->mutex); return; }
-    if (task->isAsync) {
-        /* No OS thread to join: the fiber finishes on the event-loop
-           thread and broadcasts completion like a worker would. */
-        while (!task->finished) pthread_cond_wait(&task->completed, &task->mutex);
+    if (task->isAsync || task->isPooled) {
+        /* No dedicated OS thread to join: a fiber finishes on the
+           event-loop thread and a pooled task on a pool worker; both
+           broadcast completion like a dedicated worker would. */
+        if (task->isPooled && inPoolWorker) {
+            /* Work-helping await: instead of blocking this worker while
+               the awaited task sits in the queue behind it, run queued
+               jobs inline until the task finishes. The task mutex is
+               dropped while helping (a helped job may await this task),
+               and polling waits are short. */
+            for (;;) {
+                if (task->finished) break;
+                pthread_mutex_unlock(&task->mutex);
+                if (!pool_help_one()) {
+#if defined(_WIN32)
+                    Sleep(1);
+                    pthread_mutex_lock(&task->mutex);
+#else
+                    struct timespec ts;
+                    clock_gettime(CLOCK_REALTIME, &ts);
+                    ts.tv_nsec += 1000000L;
+                    if (ts.tv_nsec >= 1000000000L) { ts.tv_nsec -= 1000000000L; ts.tv_sec++; }
+                    pthread_mutex_lock(&task->mutex);
+                    if (!task->finished) pthread_cond_timedwait(&task->completed, &task->mutex, &ts);
+#endif
+                } else {
+                    pthread_mutex_lock(&task->mutex);
+                }
+            }
+        } else {
+            while (!task->finished) pthread_cond_wait(&task->completed, &task->mutex);
+        }
         task->joined = 1;
         pthread_mutex_unlock(&task->mutex);
         return;
@@ -3482,38 +3778,38 @@ static void gc_sever_value(PValue *v) {
                 for (size_t i = 0; i < v->as.list.len; i++) {
                     PValue *item = v->as.list.items[i];
                     if (item && !item->gcGone && item->rc >= 0) continue;
-                    if (item && item->gcGone) v->as.list.items[i] = NULL;
+                    if (item && (item->gcGone || item->rc < 0)) v->as.list.items[i] = NULL;
                 }
             }
             break;
         case V_MAP: {
             for (Entry *e = v->as.map.first; e; e = e->next) {
-                if (e->keyValue && e->keyValue->gcGone) e->keyValue = NULL;
-                if (e->value && e->value->gcGone) e->value = NULL;
+                if (e->keyValue && (e->keyValue->gcGone || e->keyValue->rc < 0)) e->keyValue = NULL;
+                if (e->value && (e->value->gcGone || e->value->rc < 0)) e->value = NULL;
             }
-            if (v->as.map.viewEnv && v->as.map.viewEnv->gcGone) v->as.map.viewEnv = NULL;
+            if (v->as.map.viewEnv && (v->as.map.viewEnv->gcGone || v->as.map.viewEnv->rc < 0)) v->as.map.viewEnv = NULL;
             break;
         }
         case V_FUNCTION:
-            if (v->as.function.env && v->as.function.env->gcGone) v->as.function.env = NULL;
+            if (v->as.function.env && (v->as.function.env->gcGone || v->as.function.env->rc < 0)) v->as.function.env = NULL;
             break;
         case V_MODULE:
-            if (v->as.module.exports && v->as.module.exports->gcGone) v->as.module.exports = NULL;
+            if (v->as.module.exports && (v->as.module.exports->gcGone || v->as.module.exports->rc < 0)) v->as.module.exports = NULL;
             break;
         case V_REF:
-            if (v->as.reference.cell && v->as.reference.cell->gcGone) v->as.reference.cell = NULL;
+            if (v->as.reference.cell && (v->as.reference.cell->gcGone || v->as.reference.cell->rc < 0)) v->as.reference.cell = NULL;
             break;
         default: break;
     }
 }
 static void gc_sever_env(PEnv *env) {
     for (EnvEntry *e = (EnvEntry *)env->first; e; e = e->next) {
-        if (e->cell && e->cell->gcGone) e->cell = NULL;
+        if (e->cell && (e->cell->gcGone || e->cell->rc < 0)) e->cell = NULL;
     }
-    if (env->parent && env->parent->gcGone) env->parent = NULL;
+    if (env->parent && (env->parent->gcGone || env->parent->rc < 0)) env->parent = NULL;
 }
 static void gc_sever_cell(PCell *cell) {
-    if (cell->value && cell->value->gcGone) cell->value = NULL;
+    if (cell->value && (cell->value->gcGone || cell->value->rc < 0)) cell->value = NULL;
 }
 
 static void gc_collect(int all) {
@@ -3736,6 +4032,14 @@ static PValue *bi_print(PEnv *e, long n, PValue **a) { (void)e; return p_print_v
 static PValue *bi_wait(PEnv *e, long n, PValue **a) {
     (void)e;
     double sec = n ? number(p_deref(a[0])) : 1.0;
+    if (currentFiber) {
+        /* Inside a fiber the OS thread belongs to the event loop:
+           suspend this fiber instead of sleeping the thread, so other
+           async tasks keep running during the wait. */
+        if (sec > 0) p_fiber_sleep(sec);
+        else p_fiber_yield();
+        return p_nil();
+    }
     if (!(sec > 0)) return p_nil();
 #if defined(_WIN32)
     double remaining = sec * 1000.0;
@@ -5124,6 +5428,7 @@ static void modules_shutdown(void) {
 void p_shutdown(void) {
     if (insideTask) return;
     shuttingDown = 1;
+    pool_stop_begin(); /* workers drain queued jobs, then exit */
     P_LOCK(taskMutex);
     PTask *task = tasks;
     P_UNLOCK(taskMutex);
@@ -5143,6 +5448,7 @@ void p_shutdown(void) {
     P_LOCK(taskMutex);
     tasks = NULL;
     P_UNLOCK(taskMutex);
+    pool_stop();
     event_loop_stop();
     for (Extension *ex = extensions; ex; ex = ex->next) {
         free(ex->name);
