@@ -377,6 +377,8 @@ struct ModuleInfo {
     std::string key;       // registry key "m<index>"
     std::string display;   // basename without extension (messages, printing)
     bool native = false;
+    bool shared = false;   // .so/.dll/.dylib: dlopen'ed at runtime, not linked
+    bool builtin = false;  // provided by the runtime itself (e.g. "math")
     std::string nativeSymbol; // piskra_register_<sanitized display>
     piskra::Program program;  // Piskra modules only
     std::set<std::string> exports;
@@ -453,8 +455,14 @@ std::string sanitizeSymbol(const std::string& name) {
     return out;
 }
 
+bool isSharedExt(const std::string& ext);
+
 bool isNativeExt(const std::string& ext) {
-    return ext == ".cpp" || ext == ".cc" || ext == ".c" || ext == ".o" || ext == ".a" || ext == ".lib";
+    return ext == ".cpp" || ext == ".cc" || ext == ".c" || ext == ".o" || ext == ".a" || ext == ".lib" || isSharedExt(ext);
+}
+
+bool isSharedExt(const std::string& ext) {
+    return ext == ".so" || ext == ".dll" || ext == ".dylib";
 }
 
 void collectModuleExports(ModuleInfo& mi) {
@@ -479,6 +487,21 @@ void collectModuleExports(ModuleInfo& mi) {
     }
 }
 
+struct BuiltinModuleInfo {
+    const char* name;
+    const char* exportsCsv;
+};
+
+static const BuiltinModuleInfo kBuiltinModules[] = {
+    {"math", "PI,E,TAU,sqrt,pow,abs,floor,ceil,round,sin,cos,tan,asin,acos,atan,atan2,exp,log,log10,min,max,random,randomseed"},
+};
+
+const BuiltinModuleInfo* findBuiltinModule(const std::string& name) {
+    for (const auto& bm : kBuiltinModules)
+        if (name == bm.name) return &bm;
+    return nullptr;
+}
+
 std::vector<ModuleInfo> buildModuleGraph(const std::string& entryFile) {
     std::vector<ModuleInfo> mods;
     std::map<std::string, size_t> byPath;
@@ -494,7 +517,31 @@ std::vector<ModuleInfo> buildModuleGraph(const std::string& entryFile) {
         std::string ext = pathExtOf(canon);
         mi.display = ext.empty() ? base : base.substr(0, base.size() - ext.size());
         mi.native = isNativeExt(ext);
+        mi.shared = isSharedExt(ext);
         mi.nativeSymbol = "piskra_register_" + sanitizeSymbol(mi.display);
+        mods.push_back(std::move(mi));
+        return idx;
+    };
+    auto addBuiltinModule = [&](const BuiltinModuleInfo& bm) -> size_t {
+        std::string canon = std::string("::builtin::") + bm.name;
+        auto it = byPath.find(canon);
+        if (it != byPath.end()) return it->second;
+        size_t idx = mods.size();
+        byPath[canon] = idx;
+        ModuleInfo mi;
+        mi.path = canon;
+        mi.key = bm.name;
+        mi.display = bm.name;
+        mi.builtin = true;
+        std::string csv = bm.exportsCsv;
+        size_t start = 0;
+        while (start < csv.size()) {
+            size_t comma = csv.find(',', start);
+            std::string name = csv.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+            if (!name.empty()) { mi.exports.insert(name); mi.exportOrder.push_back(name); }
+            if (comma == std::string::npos) break;
+            start = comma + 1;
+        }
         mods.push_back(std::move(mi));
         return idx;
     };
@@ -506,7 +553,7 @@ std::vector<ModuleInfo> buildModuleGraph(const std::string& entryFile) {
         worklist.pop_back();
         if (parsed.count(idx)) continue;
         parsed.insert(idx);
-        if (mods[idx].native) continue;
+        if (mods[idx].native || mods[idx].builtin) continue;
         {
             ModuleInfo& mi = mods[idx];
             std::string source = slurp(mi.path);
@@ -539,13 +586,25 @@ std::vector<ModuleInfo> buildModuleGraph(const std::string& entryFile) {
                 found = tryCandidate(imp.written, resolved);
             } else {
                 found = tryCandidate(imp.written + ".pis", resolved) ||
+                        tryCandidate(imp.written + ".so", resolved) ||
+                        tryCandidate(imp.written + ".dll", resolved) ||
+                        tryCandidate(imp.written + ".dylib", resolved) ||
                         tryCandidate(imp.written + ".cpp", resolved) ||
                         tryCandidate(imp.written + ".cc", resolved) ||
                         tryCandidate(imp.written + ".c", resolved) ||
                         tryCandidate(imp.written, resolved);
             }
-            if (!found)
+            if (!found) {
+                // No file by that name: a bare name may be a built-in module
+                // shipped with the runtime (e.g. "math").
+                if (const BuiltinModuleInfo* bm = findBuiltinModule(imp.written)) {
+                    size_t tidx = addBuiltinModule(*bm);
+                    mods[idx].importKeys[imp.written] = mods[tidx].key;
+                    mods[idx].importTargets[imp.written] = tidx;
+                    continue;
+                }
                 throw piskra::CompileError(imp.pos.str() + ": cannot find module '" + imp.written + "'", imp.pos);
+            }
             size_t tidx = addModule(resolved);
             mods[idx].importKeys[imp.written] = mods[tidx].key;
             mods[idx].importTargets[imp.written] = tidx;
@@ -587,9 +646,14 @@ std::string buildModuleGlue(const std::vector<ModuleInfo>& modules) {
     std::string glue = "export function $piskra_modules_register() {\n@start\n";
     for (size_t i = 0; i < modules.size(); ++i) {
         const ModuleInfo& mi = modules[i];
-        std::string target = mi.native ? "$" + mi.nativeSymbol : "$piskra_modinit_" + std::to_string(i) + "_";
+        if (mi.builtin) continue; // the runtime registers built-ins itself
         std::string csv;
         for (size_t k = 0; k < mi.exportOrder.size(); ++k) { if (k) csv += ","; csv += mi.exportOrder[k]; }
+        if (mi.shared) {
+            glue += "\tcall $p_module_register_shared(l " + gstr(mi.key) + ", l " + gstr(mi.display) + ", l " + gstr(mi.path) + ", l " + gstr(mi.nativeSymbol) + ", l " + gstr(csv) + ")\n";
+            continue;
+        }
+        std::string target = mi.native ? "$" + mi.nativeSymbol : "$piskra_modinit_" + std::to_string(i) + "_";
         glue += "\tcall $p_module_register(l " + gstr(mi.key) + ", l " + gstr(mi.display) + ", l " + target + ", l " + gstr(csv) + ", l " + (mi.native ? "1" : "0") + ")\n";
     }
     glue += "\tret\n}\n";
@@ -623,7 +687,7 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
     // Multi-module build: semantic-check each Piskra module, generate one
     // IL file per module, compile native modules, and link everything once.
     for (auto& mi : modules) {
-        if (mi.native) continue;
+        if (mi.native || mi.builtin) continue;
         try {
             piskra::checkProgram(mi.program);
         } catch (const piskra::CompileError& e) {
@@ -645,7 +709,9 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
     };
     for (size_t i = 0; i < modules.size(); ++i) {
         ModuleInfo& mi = modules[i];
+        if (mi.builtin) continue; // registered by the runtime itself (e.g. "math")
         if (mi.native) {
+            if (mi.shared) continue; // dlopen'ed at first require; nothing to compile or link
             std::string ext = pathExtOf(mi.path);
             if (ext == ".cpp" || ext == ".cc" || ext == ".c") {
                 std::string obj = "piskra_native_m" + std::to_string(i) + ".o";
@@ -704,6 +770,33 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
     for (const auto& f : asmFiles) linkCommand << " " << shellQuote(f);
     for (const auto& f : extraObjects) linkCommand << " " << shellQuote(f);
     linkCommand << " " << shellQuote(runtimeC) << " -o " << shellQuote(outBin) << " -lm";
+#if !defined(_WIN32)
+    linkCommand << " -ldl"; // dlopen for shared-library modules
+#endif
+    {
+#if !defined(_WIN32)
+        bool anyShared = false;
+        for (const auto& mi : modules) if (mi.shared) { anyShared = true; break; }
+#endif
+#if defined(_WIN32)
+        // Windows has no dlopen-against-the-exe: a module .dll imports the
+        // runtime API from the host program through an import library.
+        // Generate libpiskra.a next to every module-mode binary so module
+        // authors can link their .dll against it.
+        {
+            std::string implib = outBin;
+            size_t slash = implib.find_last_of("/\\");
+            implib = (slash == std::string::npos) ? "libpiskra.a" : implib.substr(0, slash + 1) + "libpiskra.a";
+            linkCommand << " " << shellQuote("-Wl,--export-all-symbols,--out-implib," + implib);
+        }
+#elif defined(__APPLE__)
+        if (anyShared) linkCommand << " -Wl,-export_dynamic";
+#else
+        // Shared-library modules resolve the runtime API (p_float, ...)
+        // against the host program, so its symbols must be exported.
+        if (anyShared) linkCommand << " -Wl,--export-dynamic";
+#endif
+    }
     std::ostringstream linkLog;
     if (runCommand(linkCommand.str(), linkLog) != 0)
         return failWith("native link failed\n" + linkLog.str());

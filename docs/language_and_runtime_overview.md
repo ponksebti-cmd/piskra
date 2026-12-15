@@ -32,7 +32,7 @@ greet("Piskra")
 - **Control flow:** `if`/`else`, `while`, `for`, `break`, and `continue`.
 - **Errors:** `try`/`catch`/`finally`, `throw`, and structured runtime errors.
 - **Concurrency:** `async` functions on a cooperative event loop, `thread` functions on OS threads, task creation with `spawn` or `parallel`, and `await`.
-- **Modules:** multi-file programs with `import`/`export` (named, namespace, and side-effect forms), load-once semantics with live bindings and circular-import support, and native C/C++ modules linked into the same binary (see the Modules section of `language.md`).
+- **Modules:** multi-file programs with `import`/`export` (named, namespace, and side-effect forms), load-once semantics with live bindings and circular-import support, native C/C++ modules linked into the same binary, shared-library modules (`.so`/`.dll`/`.dylib`) loaded at runtime through the same registration entry point, and a built-in `math` module (`math.sqrt`, `math.random(lo, hi)`, trig/log functions, constants; see the Modules section of `language.md`).
 - **Standard library:** functions for printing, conversion, collections, strings, maps, sorting, and runtime inspection.
 
 Type annotations do not convert Piskra into a statically typed language. They check values at runtime; unannotated code remains dynamically typed. Generic spellings such as `List<Int>` and `Map<String, Int>` are currently recognized primarily as container-kind annotations, not as full element-by-element static types.
@@ -92,7 +92,7 @@ These are microbenchmarks from the Arena sandbox, not universal performance guar
 
 ## Tests
 
-The regression suite currently passes **107/107**. Targeted ASan/UBSan runs were also performed for the memory stress case, map optimization fallbacks, string-builder success and alias fallback, and the allocation-free inlined-call loop. Leak detection was disabled for those sanitizer commands, so they test address/undefined behavior rather than process-exit leak totals.
+The regression suite currently passes **110/110**. Targeted ASan/UBSan runs were also performed for the memory stress case, map optimization fallbacks, string-builder success and alias fallback, and the allocation-free inlined-call loop. Leak detection was disabled for those sanitizer commands, so they test address/undefined behavior rather than process-exit leak totals.
 
 ## Current limitations
 

@@ -302,6 +302,9 @@ PValue *p_memory_stats(void);
    cells shared between the module env and the exports env, so named
    imports are live bindings. */
 void p_module_register(const char *key, const char *display, PFunction initFn, const char *exportsCsv, long isNative);
+/* Shared-library module: loaded on first require (dlopen/LoadLibrary);
+   `symbol` is the registration entry point inside it. */
+void p_module_register_shared(const char *key, const char *display, const char *path, const char *symbol, const char *exportsCsv);
 PValue *p_require(const char *key);
 PValue *p_module_run(const char *key); /* entry point: guarded load, returns init result */
 void p_module_bind(PValue *module, const char *origName, PEnv *env, const char *alias);

@@ -165,6 +165,36 @@ extern "C" PValue *piskra_register_fastvec(PEnv *env, long argc, PValue **argv) 
 
 Prebuilt `.o`/`.a` files can be imported the same way.
 
+An import whose path ends in `.so` (Linux), `.dll` (Windows), or `.dylib` (macOS) is a *shared-library* module: instead of being linked into your program, it is loaded the first time it is imported (`dlopen` / `LoadLibrary`) and stays loaded for the life of the process. It uses the same `piskra_register_<module name>` entry point and exports environment as a linked native module, so the same source works both ways:
+
+```sh
+c++ -shared -fPIC -O2 -I runtime -o fastvec.so fastvec.cpp
+```
+
+```pis
+import { vec_dot } from "./fastvec.so"
+print(vec_dot(1, 2, 3, 4))
+```
+
+The extension may be omitted (`"./fastvec"` also finds the shared library). Because the library resolves the runtime API (`p_float`, `p_env_define`, ...) against your program, the compiler exports those symbols automatically whenever a shared module is present. On Windows, link your `.dll` against `libpiskra.a`, the import library the driver writes next to your compiled program. If the library cannot be loaded or does not provide the entry point, the error names the missing piece; a missing export is reported at runtime with the list of available exports (native and shared modules declare their exports in code, so the compiler cannot check them ahead of time).
+
+### Built-in `math` module
+
+The runtime ships a `math` module, so no file is needed:
+
+```pis
+import math from "math"
+
+print(math.sqrt(25))      --> 5
+print(math.random(1, 20)) --> an integer between 1 and 20
+```
+
+If a file named `math.pis` (or `math.cpp`, `math.so`, ...) sits next to your program, the file wins over the built-in. The module exports the constants `PI`, `E`, and `TAU`; the functions `sqrt`, `pow`, `abs`, `floor`, `ceil`, `round`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `log`, `log10`, `min`, and `max` (the first group are the same functions also installed as globals); plus two random-number functions:
+
+- `math.random()` returns a float in `[0, 1)`.
+- `math.random(n)` returns an integer in `[1, n]`, and `math.random(lo, hi)` returns an integer in the inclusive range `[lo, hi]` — bounds must be whole numbers, with `n >= 1` and `lo <= hi`.
+- `math.randomseed(seed)` reseeds the generator: the same seed always produces the same sequence, which is handy for reproducible tests. Left unseeded, the generator is seeded from the clock and process id.
+
 ## Lists and maps
 
 - `[10, "Ali", nil]` creates a heterogeneous list. List indexes start at `1`; `insert(0, value)` inserts at the front.

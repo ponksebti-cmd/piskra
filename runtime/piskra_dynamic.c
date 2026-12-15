@@ -16,6 +16,9 @@
 #define NOMINMAX
 #include <windows.h>
 #endif
+#if !defined(_WIN32)
+#include <dlfcn.h> /* dlopen/dlsym for shared-library modules */
+#endif
 #if !defined(__x86_64__) && !defined(__aarch64__)
 #if defined(_WIN32)
 #error "piskra fibers require x86_64 or arm64 on Windows (no ucontext there)"
@@ -262,6 +265,10 @@ struct ModuleEntry {
     PFunction initFn;
     char *exportsCsv;
     int isNative;
+    int isShared;
+    char *sharedPath;
+    char *sharedSymbol;
+    void *sharedHandle;
     int state; /* 0 = new, 1 = loading, 2 = loaded */
     PEnv *moduleEnv;
     PEnv *exportsEnv;
@@ -4644,6 +4651,181 @@ PValue *p_own_cached(PValue *value) { return p_own_borrowed(value); }
 
 /* ============================ shutdown / init ============================ */
 
+
+/* ============================ built-in math module ============================ */
+/* Registered in p_init under the key "math", so `import math from "math"`
+   (and named imports from "math") resolve to it whenever the driver finds
+   no file by that name. The driver keeps its own copy of the export list
+   for compile-time checking — keep the two in sync. Several exports are
+   the very functions installed as globals (sqrt, pow, ...) so behavior
+   matches exactly; the rest are thin libm wrappers in the same style. */
+
+static uint64_t rngState[4];
+static int rngSeeded;
+
+static uint64_t rng_rotl(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
+
+static uint64_t rng_splitmix64(uint64_t *state) {
+    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static void rng_seed(uint64_t seed) {
+    uint64_t s = seed;
+    for (int i = 0; i < 4; i++) rngState[i] = rng_splitmix64(&s);
+    rngSeeded = 1;
+}
+
+static void rng_ensure_seeded(void) {
+    uint64_t s;
+    if (rngSeeded) return;
+    s = (uint64_t)time(NULL) * 0x9E3779B97F4A7C15ULL;
+#if defined(_WIN32)
+    s ^= (uint64_t)GetCurrentProcessId() << 32;
+#else
+    s ^= (uint64_t)getpid() << 32;
+#endif
+    s ^= (uint64_t)(uintptr_t)rngState;
+    s ^= (uint64_t)clock() << 17;
+    rng_seed(s ^ (uint64_t)time(NULL) * 2654435761ULL);
+}
+
+static uint64_t rng_next(void) {
+    /* xoshiro256** */
+    uint64_t *s = rngState;
+    uint64_t t = s[1] << 17;
+    uint64_t result = rng_rotl(s[1] * 5, 7) * 9;
+    s[2] ^= s[0];
+    s[3] ^= s[1];
+    s[1] ^= s[2];
+    s[0] ^= s[3];
+    s[2] ^= t;
+    s[3] = rng_rotl(s[3], 45);
+    return result;
+}
+
+static long long rng_int_range(long long lo, long long hi) {
+    /* Uniform in [lo, hi] inclusive (Lemire's method with rejection). */
+    uint64_t span = (uint64_t)hi - (uint64_t)lo + 1ULL;
+    uint64_t x, l;
+    __uint128_t m;
+    if (span == 0) return (long long)rng_next(); /* full-range wrap edge */
+    x = rng_next();
+    m = (__uint128_t)x * span;
+    l = (uint64_t)m;
+    if (l < span) {
+        uint64_t t = (0ULL - span) % span;
+        while (l < t) {
+            x = rng_next();
+            m = (__uint128_t)x * span;
+            l = (uint64_t)m;
+        }
+    }
+    return lo + (long long)(m >> 64);
+}
+
+static long long math_bound_int(PValue *v, const char *message) {
+    double d = number(p_deref(v));
+    if (!isfinite(d) || d != floor(d)) { raise_error(P_ERR_TYPE, message); return 0; }
+    if (d < -9.0e18 || d > 9.0e18) { raise_error(P_ERR_MATH, message); return 0; }
+    return (long long)d;
+}
+
+static PValue *bi_math_random(PEnv *e, long n, PValue **a) {
+    /* random() -> float in [0, 1); random(m) -> int in [1, m];
+       random(m, n) -> int in [m, n] (all bounds inclusive). */
+    long long lo = 1, hi = 0;
+    (void)e;
+    if (n > 2) { raise_error(P_ERR_TYPE, "math.random expects zero to two arguments"); return p_nil(); }
+    if (n == 1) {
+        hi = math_bound_int(a[0], "math.random upper bound must be an integer");
+        if (hi < 1) { raise_error(P_ERR_MATH, "math.random upper bound must be at least 1"); return p_nil(); }
+    } else if (n == 2) {
+        lo = math_bound_int(a[0], "math.random bounds must be integers");
+        hi = math_bound_int(a[1], "math.random bounds must be integers");
+        if (lo > hi) { raise_error(P_ERR_MATH, "math.random lower bound exceeds upper bound"); return p_nil(); }
+    }
+    P_LOCK(valueMutex);
+    rng_ensure_seeded();
+    if (n == 0) {
+        double d = (double)(rng_next() >> 11) * (1.0 / 9007199254740992.0);
+        P_UNLOCK(valueMutex);
+        return own(p_float(d));
+    }
+    {
+        long long r = rng_int_range(lo, hi);
+        P_UNLOCK(valueMutex);
+        return own(p_int(r));
+    }
+}
+
+static PValue *bi_math_randomseed(PEnv *e, long n, PValue **a) {
+    double d;
+    int64_t seed;
+    (void)e;
+    if (n < 1) { raise_error(P_ERR_TYPE, "math.randomseed expects a seed number"); return p_nil(); }
+    d = number(p_deref(a[0]));
+    if (!isfinite(d)) { raise_error(P_ERR_TYPE, "math.randomseed expects a finite number"); return p_nil(); }
+    seed = (d >= -9.0e18 && d <= 9.0e18) ? (int64_t)d : 0;
+    P_LOCK(valueMutex);
+    rng_seed((uint64_t)seed);
+    P_UNLOCK(valueMutex);
+    return p_nil();
+}
+
+#define MATH_UNARY(funcname, libm) \
+    static PValue *bi_math_##funcname(PEnv *e, long n, PValue **a) { \
+        (void)e; \
+        if (n < 1) { raise_error(P_ERR_TYPE, #funcname " expects a number"); return p_nil(); } \
+        return own(p_float(libm(number(p_deref(a[0]))))); \
+    }
+MATH_UNARY(sin, sin)
+MATH_UNARY(cos, cos)
+MATH_UNARY(tan, tan)
+MATH_UNARY(asin, asin)
+MATH_UNARY(acos, acos)
+MATH_UNARY(atan, atan)
+MATH_UNARY(exp, exp)
+MATH_UNARY(log, log)
+MATH_UNARY(log10, log10)
+#undef MATH_UNARY
+
+static PValue *bi_math_atan2(PEnv *e, long n, PValue **a) {
+    (void)e;
+    if (n < 2) { raise_error(P_ERR_TYPE, "atan2 expects two numbers"); return p_nil(); }
+    return own(p_float(atan2(number(p_deref(a[0])), number(p_deref(a[1])))));
+}
+
+static PValue *builtin_math_init(PEnv *env, long argc, PValue **argv) {
+    (void)argc; (void)argv;
+    p_env_define(env, "PI", p_float(3.14159265358979323846));
+    p_env_define(env, "E", p_float(2.71828182845904523536));
+    p_env_define(env, "TAU", p_float(6.28318530717958647692));
+    install(env, "sqrt", bi_sqrt, 1, "");
+    install(env, "pow", bi_pow, 2, "");
+    install(env, "abs", bi_abs, 1, "");
+    install(env, "floor", bi_floor, 1, "");
+    install(env, "ceil", bi_ceil, 1, "");
+    install(env, "round", bi_round, 1, "");
+    install(env, "min", bi_min, 1, "");
+    install(env, "max", bi_max, 1, "");
+    install(env, "sin", bi_math_sin, 1, "");
+    install(env, "cos", bi_math_cos, 1, "");
+    install(env, "tan", bi_math_tan, 1, "");
+    install(env, "asin", bi_math_asin, 1, "");
+    install(env, "acos", bi_math_acos, 1, "");
+    install(env, "atan", bi_math_atan, 1, "");
+    install(env, "atan2", bi_math_atan2, 2, "");
+    install(env, "exp", bi_math_exp, 1, "");
+    install(env, "log", bi_math_log, 1, "");
+    install(env, "log10", bi_math_log10, 1, "");
+    install(env, "random", bi_math_random, 0, "");
+    install(env, "randomseed", bi_math_randomseed, 1, "");
+    return p_nil();
+}
+
 /* ============================ modules ============================ */
 /* Every module of the program (Piskra and native) is registered by
    generated glue before the entry module runs. A module has two
@@ -4787,7 +4969,41 @@ static PValue *module_load(ModuleEntry *entry, int guarded) {
     entry->value = new_value(V_MODULE);
     entry->value->as.module.exports = retain_env(entry->exportsEnv);
     entry->state = 1;
-    closure = p_function(entry->initFn, entry->isNative ? entry->exportsEnv : entry->moduleEnv, "", 0, 0, 0);
+    if (entry->isShared && !entry->initFn) {
+        /* First require of a shared-library module: load it now and take
+           its registration entry point. The handle stays open for the
+           process lifetime (module code may be called at any time). */
+        PFunction fn = NULL;
+        char buf[1024];
+#if defined(_WIN32)
+        HMODULE handle = LoadLibraryA(entry->sharedPath);
+        if (!handle) {
+            snprintf(buf, sizeof buf, "cannot load shared module '%s' from '%s' (system error %lu)",
+                     entry->display, entry->sharedPath, (unsigned long)GetLastError());
+            raise_error(P_ERR_IO, buf);
+        }
+        entry->sharedHandle = (void *)handle;
+        fn = (PFunction)(void *)GetProcAddress(handle, entry->sharedSymbol);
+#else
+        void *handle;
+        dlerror(); /* clear any stale error */
+        handle = dlopen(entry->sharedPath, RTLD_NOW | RTLD_LOCAL);
+        if (!handle) {
+            const char *err = dlerror();
+            snprintf(buf, sizeof buf, "cannot load shared module '%s' from '%s': %s",
+                     entry->display, entry->sharedPath, err ? err : "unknown error");
+            raise_error(P_ERR_IO, buf);
+        }
+        entry->sharedHandle = handle;
+        fn = (PFunction)(void *)dlsym(handle, entry->sharedSymbol);
+#endif
+        if (!fn) {
+            snprintf(buf, sizeof buf, "shared module '%s' does not export '%s'", entry->display, entry->sharedSymbol);
+            raise_error(P_ERR_IO, buf);
+        }
+        entry->initFn = fn;
+    }
+    closure = p_function(entry->initFn, entry->isNative || entry->isShared ? entry->exportsEnv : entry->moduleEnv, "", 0, 0, 0);
     if (guarded) {
         PValue *error = NULL;
         if (call_guarded(closure, 0, NULL, &result, &error)) {
@@ -4831,6 +5047,24 @@ void p_module_register(const char *key, const char *display, PFunction initFn, c
     entry->initFn = initFn;
     entry->exportsCsv = copy_cstr(exportsCsv ? exportsCsv : "");
     entry->isNative = isNative ? 1 : 0;
+    entry->next = moduleList;
+    moduleList = entry;
+    P_UNLOCK(valueMutex);
+}
+
+void p_module_register_shared(const char *key, const char *display, const char *path, const char *symbol, const char *exportsCsv) {
+    ModuleEntry *entry;
+    if (!key || !path || !symbol) return;
+    P_LOCK(valueMutex);
+    if (module_find(key)) { P_UNLOCK(valueMutex); return; }
+    entry = (ModuleEntry *)xmalloc(sizeof(ModuleEntry));
+    memset(entry, 0, sizeof(*entry));
+    entry->key = copy_cstr(key);
+    entry->display = copy_cstr(display && *display ? display : key);
+    entry->exportsCsv = copy_cstr(exportsCsv ? exportsCsv : "");
+    entry->isShared = 1;
+    entry->sharedPath = copy_cstr(path);
+    entry->sharedSymbol = copy_cstr(symbol);
     entry->next = moduleList;
     moduleList = entry;
     P_UNLOCK(valueMutex);
@@ -4881,6 +5115,8 @@ static void modules_shutdown(void) {
         free(e->key);
         free(e->display);
         free(e->exportsCsv);
+        free(e->sharedPath);
+        free(e->sharedSymbol);
         free(e);
     }
 }
@@ -4951,6 +5187,8 @@ void p_init(void) {
     init_recursive_mutex(&valueMutex);
     init_recursive_mutex(&envMutex);
     init_recursive_mutex(&gcMutex);
+    p_module_register("math", "math", builtin_math_init,
+                      "PI,E,TAU,sqrt,pow,abs,floor,ceil,round,sin,cos,tan,asin,acos,atan,atan2,exp,log,log10,min,max,random,randomseed", 1);
     const char *profile = getenv("PISKRA_PROFILE_RUNTIME");
     runtimeProfileEnabled = profile && profile[0] && strcmp(profile, "0") != 0;
     initRegistered = 1;
