@@ -422,9 +422,9 @@ void DynamicCodegen::emitGuardedIntListIndex(const std::string& out, const std::
     emitLabel(c3);
     {
         std::string addr = temp(), io = temp(), hasIo = temp();
-        emit(addr + " =l add " + obj + ", " + std::to_string((long long)offsetof(PValue, as.list.integerOnly)));
+        emit(addr + " =l add " + obj + ", " + std::to_string((long long)offsetof(PValue, as.list.storageKind)));
         emit(io + " =l loadw " + addr);
-        emit(hasIo + " =l cnel " + io + ", 0");
+        emit(hasIo + " =l ceql " + io + ", 1");
         emit("jnz " + hasIo + ", @" + c4 + ", @" + slow);
     }
     emitLabel(c4);
@@ -487,9 +487,9 @@ void DynamicCodegen::emitGuardedIntListPush(const std::string& out, const std::s
     emitLabel(c3);
     {
         std::string addr = temp(), io = temp(), hasIo = temp();
-        emit(addr + " =l add " + list + ", " + std::to_string((long long)offsetof(PValue, as.list.integerOnly)));
+        emit(addr + " =l add " + list + ", " + std::to_string((long long)offsetof(PValue, as.list.storageKind)));
         emit(io + " =l loadw " + addr);
-        emit(hasIo + " =l cnel " + io + ", 0");
+        emit(hasIo + " =l ceql " + io + ", 1");
         emit("jnz " + hasIo + ", @" + c4 + ", @" + slow);
     }
     emitLabel(c4);
@@ -556,9 +556,9 @@ void DynamicCodegen::emitGuardedIntListIndexSet(const std::string& obj, const st
     emitLabel(c3);
     {
         std::string addr = temp(), io = temp(), hasIo = temp();
-        emit(addr + " =l add " + obj + ", " + std::to_string((long long)offsetof(PValue, as.list.integerOnly)));
+        emit(addr + " =l add " + obj + ", " + std::to_string((long long)offsetof(PValue, as.list.storageKind)));
         emit(io + " =l loadw " + addr);
-        emit(hasIo + " =l cnel " + io + ", 0");
+        emit(hasIo + " =l ceql " + io + ", 1");
         emit("jnz " + hasIo + ", @" + c4 + ", @" + slow);
     }
     emitLabel(c4);
@@ -2002,7 +2002,7 @@ void DynamicCodegen::discoverSlotLocals(const FuncDef& fn) {
 /* ---------- fast for-loops ----------
    A single-target for-loop whose variable is never observed outside the body
    can keep its value in a guarded native slot: integer lists are read
-   unboxed (with a per-iteration integerOnly/bounds guard falling back to the
+   unboxed (with a per-iteration storageKind/bounds guard falling back to the
    boxed bind path), numeric-for values are always ints, and the iteration
    environment never needs a wipe because the body cannot introduce new
    environment entries. */
@@ -3381,9 +3381,9 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                     std::string tagw=temp(),isL=temp(),ioaddr=temp(),io=temp(),hasIo=temp(),ok=temp();
                     emit(tagw+" =l loadw "+seq);
                     emit(isL+" =l ceql "+tagw+", "+std::to_string((int)V_LIST));
-                    emit(ioaddr+" =l add "+seq+", "+std::to_string((long long)offsetof(PValue, as.list.integerOnly)));
+                    emit(ioaddr+" =l add "+seq+", "+std::to_string((long long)offsetof(PValue, as.list.storageKind)));
                     emit(io+" =l loadw "+ioaddr);
-                    emit(hasIo+" =l cnel "+io+", 0");
+                    emit(hasIo+" =l ceql "+io+", 1");
                     emit(ok+" =l and "+isL+", "+hasIo);
                     fastOkTemp_ = ok;
                 }
@@ -3406,9 +3406,9 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                     emit("jnz "+isL+", @"+k1+", @"+sx);
                     emitLabel(k1);
                     std::string ioaddr=temp(),io=temp(),hasIo=temp();
-                    emit(ioaddr+" =l add "+seq+", "+std::to_string((long long)offsetof(PValue, as.list.integerOnly)));
+                    emit(ioaddr+" =l add "+seq+", "+std::to_string((long long)offsetof(PValue, as.list.storageKind)));
                     emit(io+" =l loadw "+ioaddr);
-                    emit(hasIo+" =l cnel "+io+", 0");
+                    emit(hasIo+" =l ceql "+io+", 1");
                     emit("jnz "+hasIo+", @"+k2+", @"+sx);
                     emitLabel(k2);
                     std::string lenaddr=temp(),len=temp(),inb=temp();

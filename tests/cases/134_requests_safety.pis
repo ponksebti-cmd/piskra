@@ -1,0 +1,33 @@
+import requests from "requests"
+
+try {
+    requests.get("file:///etc/passwd")
+    print("scheme-missed")
+} catch e {
+    print("scheme-caught")
+}
+try {
+    requests.get("http://user:secret@example.com/")
+    print("userinfo-missed")
+} catch e {
+    print("userinfo-caught")
+}
+try {
+    requests.get("http://example.com/", {headers: {"X-Test": "ok\r\nInjected: yes"}})
+    print("header-missed")
+} catch e {
+    print("header-caught")
+}
+try {
+    requests.get("http://example.com/", {maxBytes: 0})
+    print("limit-missed")
+} catch e {
+    print("limit-caught")
+}
+try {
+    requests.request("BAD METHOD", "http://example.com/")
+    print("method-missed")
+} catch e {
+    print("method-caught")
+}
+print("requests-safety-ok")

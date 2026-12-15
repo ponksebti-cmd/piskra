@@ -257,6 +257,94 @@ function makeVec(x, y) {
 print(makeVec(1, 2) + makeVec(3, 4))   -- (4, 6)
 ```
 
+## HTTP requests: the `requests` module
+
+`import requests from "requests"` provides synchronous HTTP/HTTPS requests,
+backed by the host libcurl runtime. It is loaded dynamically only when a
+request is made; install a system libcurl runtime to enable network calls.
+The module buffers responses for straightforward text/JSON workflows and
+caps them at 16 MiB by default.
+
+- Convenience methods: `get`, `post`, `put`, `patch`, `delete`, `head`, and
+  `options`. Each takes a URL and optional options map. `request(method,
+  url[, options])` supports custom HTTP methods.
+- Request options: `headers`, `params` (map or list of key/value pairs),
+  `body`, `json`, `form`, `timeout` (default 30 seconds), `connectTimeout`
+  (default 10 seconds), `maxBytes` and `maxRequestBytes` (each default
+  16 MiB, maximum 1 GiB),
+  `followRedirects` (default true), `maxRedirects` (default 5), `verifyTLS`
+  (default true), `userAgent`, `proxy`, `auth: {username, password}`,
+  `bearer`, `cookies`, and `baseURL` for sessions. `json` encodes Piskra
+  data as JSON and selects the JSON content type unless overridden;
+  `form` URL-encodes a map.
+- The response map has `status`, `ok`, `url`, `redirected`, `redirectCount`,
+  `elapsed`, `bytesReceived`, `contentType`, `headers` (lowercase names),
+  `headerValues` (lists for repeated headers), `cookies`, and `body`. Methods
+  `text()`, `bytes()`, `json()`, `header(name[, default])`, and
+  `raiseForStatus()` provide common access patterns. HTTP error statuses are
+  returned normally; call `raiseForStatus()` to turn a 4xx/5xx response into
+  a catchable error.
+- `session([defaults])` creates a reusable client with connection reuse,
+  cookies, and default options such as `baseURL`, headers, timeout, and
+  proxy. It exposes the same HTTP methods, `request(...)`, `close()`, and
+  `isClosed()`.
+
+TLS verification is on by default. Only HTTP and HTTPS URLs are accepted;
+URLs with embedded credentials, invalid header names, and header line breaks
+are rejected. Redirects are followed manually with a finite limit, and
+`Authorization` and explicit `Cookie` headers are not forwarded to a
+redirected origin. Response headers are limited to 64 KiB. Timeouts and body
+limits apply to each transfer, including redirects.
+
+```pis
+response = requests.post("https://api.example.test/items", {
+    json: {name: "Ada"},
+    timeout: 8,
+    headers: {"authorization": "Bearer token"}
+})
+if response.ok {
+    print(response.json())
+}
+```
+
+## JSON: the `json` module
+
+`import json from "json"` provides fast JSON parsing and encoding. Its
+native core is the vendored, MIT-licensed [yyjson](https://github.com/ibireme/yyjson)
+parser/writer; it is compiled and linked only when a program imports `json`.
+JSON objects become maps with string keys, arrays become lists, JSON `null`
+becomes `nil`, and booleans and strings retain their types. Signed/unsigned
+integers fitting Piskra's integer range remain integers; larger integer
+values become floating point. Duplicate object keys use the last value.
+
+- `parse(text[, options])` converts JSON text to Piskra values. Parsing is
+  strict by default; an options map may set `allowComments: true`,
+  `allowTrailingCommas: true`, or `allowInfAndNan: true` (the latter is a
+  non-standard extension). Errors are catchable and include the byte offset.
+  Invalid UTF-8, malformed escapes, unpaired UTF-16 surrogates, and trailing
+  non-whitespace content are rejected.
+- `stringify(value[, options])` encodes supported values. A boolean `true`
+  enables two-space indentation, or pass an options map with `pretty`,
+  `escapeUnicode`, and/or `newline` set to `true`. Cycles, non-string map
+  keys, unsupported values, and structures deeper than 512 levels produce
+  catchable errors. Non-finite numbers encode as JSON `null`.
+- `validate(text)` returns a boolean for strict JSON validity without
+  constructing Piskra maps/lists.
+- `minify(text[, options])` parses and emits compact JSON; optional parse
+  options are the same as for `parse`.
+- `pretty(text)` parses and re-encodes JSON with two-space indentation.
+- `typeOf(value)` returns `"object"`, `"array"`, `"string"`, `"number"`,
+  `"boolean"`, or `"null"`; `isObject(value)` and `isArray(value)` are
+  convenience predicates.
+
+The module handles text independently of files, so it composes with `fs`
+while also working for strings from network or other sources:
+
+```pis
+config = json.parse(fs.readFile("settings.json"))
+text = json.stringify(config, {pretty: true, newline: true})
+```
+
 ## Files: the `fs` module
 
 The built-in `fs` module is the beginner-friendly, path-based way to work

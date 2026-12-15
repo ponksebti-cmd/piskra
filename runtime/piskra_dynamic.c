@@ -305,6 +305,8 @@ static PValue *copy_impl(PValue *value, CopyMemo *memo);
 static PValue *index_fresh(PValue *c, PValue *key);
 static PValue *list_get_fresh(PValue *l, long long i);
 static void list_promote(PValue *list);
+static long long list_load_int(PValue *list, size_t idx);
+static double list_load_float(PValue *list, size_t idx);
 static void list_remove_at(PValue *l, long long index);
 static Entry *map_find_key(PValue *m, PValue *key);
 static Entry *map_find_string(PValue *m, const char *key);
@@ -723,7 +725,7 @@ static void free_value_payload(PValue *v, DestroyWork *w) {
             free(v->as.string.data);
             break;
         case V_LIST:
-            if (v->as.list.integerOnly) {
+            if (v->as.list.storageKind) {
                 free(v->as.list.intItems);
             } else {
                 for (size_t i = 0; i < v->as.list.len; i++)
@@ -1248,7 +1250,7 @@ PValue *p_string_builder_value(PStringBuilder *b) {
 /* ============================ containers ============================ */
 PValue *raw_list(void) {
     PValue *v = new_value(V_LIST);
-    v->as.list.integerOnly = 1;
+    v->as.list.storageKind = 1;
     v->as.list.width = 0;
     return v;
 }
@@ -1452,6 +1454,22 @@ static int eq_int_vs_value(long long raw, PValue *v) {
     if (v->tag == V_FLOAT) return (double)raw == v->as.real;
     return 0;
 }
+static int eq_packed_value(PValue *list,size_t idx,PValue *v) {
+    v=eq_deref(v);
+    switch(list->as.list.storageKind) {
+        case P_LIST_INT:return eq_int_vs_value(list_load_int(list,idx),v);
+        case P_LIST_BOOL:return v->tag==V_BOOL&&v->as.boolean==(list_load_int(list,idx)!=0);
+        case P_LIST_FLOAT:return (v->tag==V_INT||v->tag==V_FLOAT)&&list_load_float(list,idx)==number(v);
+        default:return 0;
+    }
+}
+static int eq_packed_pair(PValue *a,size_t ai,PValue *b,size_t bi) {
+    int ak=a->as.list.storageKind,bk=b->as.list.storageKind;
+    if(ak==P_LIST_BOOL||bk==P_LIST_BOOL)return ak==P_LIST_BOOL&&bk==P_LIST_BOOL&&list_load_int(a,ai)==list_load_int(b,bi);
+    double av=ak==P_LIST_FLOAT?list_load_float(a,ai):(double)list_load_int(a,ai);
+    double bv=bk==P_LIST_FLOAT?list_load_float(b,bi):(double)list_load_int(b,bi);
+    return av==bv;
+}
 static int structural_equal(PValue *a, PValue *b) {
     EqWork w;
     memset(&w, 0, sizeof(w));
@@ -1478,22 +1496,12 @@ static int structural_equal(PValue *a, PValue *b) {
                 break;
             case V_LIST: {
                 if (x->as.list.len != y->as.list.len) { result = 0; break; }
-                if (x->as.list.integerOnly && y->as.list.integerOnly) {
-                    for (size_t i = 0; i < x->as.list.len; i++)
-                        if (list_load_int(x, i) != list_load_int(y, i)) { result = 0; break; }
-                    break;
-                }
                 for (size_t i = 0; i < x->as.list.len && result; i++) {
-                    int xRaw = x->as.list.integerOnly, yRaw = y->as.list.integerOnly;
-                    if (xRaw && yRaw) {
-                        if (list_load_int(x, i) != list_load_int(y, i)) result = 0;
-                    } else if (xRaw) {
-                        if (!eq_int_vs_value(list_load_int(x, i), y->as.list.items[i])) result = 0;
-                    } else if (yRaw) {
-                        if (!eq_int_vs_value(list_load_int(y, i), x->as.list.items[i])) result = 0;
-                    } else {
-                        eq_push(&w, x->as.list.items[i], y->as.list.items[i]);
-                    }
+                    int xPacked=x->as.list.storageKind, yPacked=y->as.list.storageKind;
+                    if(xPacked&&yPacked) { if(!eq_packed_pair(x,i,y,i))result=0; }
+                    else if(xPacked) { if(!eq_packed_value(x,i,y->as.list.items[i]))result=0; }
+                    else if(yPacked) { if(!eq_packed_value(y,i,x->as.list.items[i]))result=0; }
+                    else eq_push(&w,x->as.list.items[i],y->as.list.items[i]);
                 }
                 break;
             }
@@ -1980,9 +1988,14 @@ static unsigned long long value_hash(PValue *v, int depth) {
         case V_LIST: {
             unsigned long long h = hash_mix((unsigned long long)v->as.list.len ^ 0x1215ULL);
             if (depth <= 0) return h;
-            if (v->as.list.integerOnly) {
-                for (size_t i = 0; i < v->as.list.len; i++)
-                    h = hash_mix(h ^ hash_number_value((double)list_load_int(v, i)));
+            if (v->as.list.storageKind) {
+                for (size_t i = 0; i < v->as.list.len; i++) {
+                    unsigned long long eh;
+                    if(v->as.list.storageKind==P_LIST_BOOL)eh=hash_mix(list_load_int(v,i)?0xB001ULL:0xB002ULL);
+                    else if(v->as.list.storageKind==P_LIST_FLOAT)eh=hash_number_value(list_load_float(v,i));
+                    else eh=hash_number_value((double)list_load_int(v,i));
+                    h=hash_mix(h^eh);
+                }
             } else {
                 for (size_t i = 0; i < v->as.list.len; i++)
                     h = hash_mix(h ^ value_hash(v->as.list.items[i], depth - 1));
@@ -2200,17 +2213,33 @@ static void list_store_int(PValue *list, size_t idx, long long v) {
         default: ((int64_t *)list->as.list.intItems)[idx] = (int64_t)v; break;
     }
 }
-static void list_promote(PValue *list) {
-    if (!list->as.list.integerOnly) return;
-    PValue **items = list->as.list.cap ? (PValue **)xmalloc(list->as.list.cap * sizeof(PValue *)) : NULL;
-    for (size_t i = 0; i < list->as.list.len; ++i) {
-        PValue *v = raw_int(list_load_int(list, i));
-        items[i] = v; /* owned by the list */
+static double list_load_float(PValue *list, size_t idx) { return ((double *)list->as.list.intItems)[idx]; }
+static void list_store_float(PValue *list, size_t idx, double value) { ((double *)list->as.list.intItems)[idx] = value; }
+static PValue *list_packed_value(PValue *list, size_t idx) {
+    switch(list->as.list.storageKind) {
+        case P_LIST_INT: return raw_int(list_load_int(list, idx));
+        case P_LIST_BOOL: return p_bool(list_load_int(list, idx) != 0);
+        case P_LIST_FLOAT: return p_float(list_load_float(list, idx));
+        default: return p_nil();
     }
+}
+static void list_specialize_empty(PValue *list, int kind) {
+    if (list->as.list.len != 0) return;
+    free(list->as.list.intItems);
+    list->as.list.intItems = NULL;
+    list->as.list.cap = 0;
+    list->as.list.storageKind = kind;
+    list->as.list.width = kind == P_LIST_BOOL ? 1 : kind == P_LIST_FLOAT ? 8 : 0;
+}
+static void list_promote(PValue *list) {
+    if (!list->as.list.storageKind) return;
+    PValue **items = list->as.list.cap ? (PValue **)xmalloc(list->as.list.cap * sizeof(PValue *)) : NULL;
+    for (size_t i = 0; i < list->as.list.len; ++i)
+        items[i] = list_packed_value(list, i); /* owned by the list */
     free(list->as.list.intItems);
     list->as.list.intItems = NULL;
     list->as.list.items = items;
-    list->as.list.integerOnly = 0;
+    list->as.list.storageKind = 0;
     list->as.list.width = 0;
 }
 static void list_add_impl(PValue *list, PValue *value) {
@@ -2219,11 +2248,19 @@ static void list_add_impl(PValue *list, PValue *value) {
     if (value && value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
     value = value ? value : p_nil();
     P_LOCK(valueMutex);
-    if (list->as.list.integerOnly && value->tag == V_INT) {
+    if (list->as.list.storageKind == P_LIST_INT && list->as.list.len == 0 && value->tag == V_BOOL)
+        list_specialize_empty(list, P_LIST_BOOL);
+    else if (list->as.list.storageKind == P_LIST_INT && list->as.list.len == 0 && value->tag == V_FLOAT)
+        list_specialize_empty(list, P_LIST_FLOAT);
+    if (list->as.list.storageKind == P_LIST_INT && value->tag == V_INT) {
         list_ensure_width(list, value->as.integer);
         list_reserve_ints(list);
         list_store_int(list, list->as.list.len, value->as.integer);
         list->as.list.len++;
+    } else if(list->as.list.storageKind == P_LIST_BOOL && value->tag == V_BOOL) {
+        list_reserve_ints(list); list_store_int(list,list->as.list.len,value->as.boolean!=0); list->as.list.len++;
+    } else if(list->as.list.storageKind == P_LIST_FLOAT && value->tag == V_FLOAT) {
+        list_reserve_ints(list); list_store_float(list,list->as.list.len,value->as.real); list->as.list.len++;
     } else {
         list_promote(list);
         list_reserve_values(list);
@@ -2236,12 +2273,13 @@ static void list_add_long(PValue *list, long long v) {
     if (!list || list->tag != V_LIST) return;
     check_not_frozen(list);
     P_LOCK(valueMutex);
-    if (list->as.list.integerOnly) {
+    if (list->as.list.storageKind == P_LIST_INT) {
         list_ensure_width(list, v);
         list_reserve_ints(list);
         list_store_int(list, list->as.list.len, v);
         list->as.list.len++;
     } else {
+        list_promote(list);
         list_reserve_values(list);
         list->as.list.items[list->as.list.len++] = raw_int(v);
     }
@@ -2252,12 +2290,13 @@ PValue *p_list_push_int(PValue *list, long long value) {
     if (!list || list->tag != V_LIST) { raise_error(P_ERR_TYPE, "add expects a list"); return p_nil(); }
     check_not_frozen(list);
     P_LOCK(valueMutex);
-    if (list->as.list.integerOnly) {
+    if (list->as.list.storageKind == P_LIST_INT) {
         list_ensure_width(list, value);
         list_reserve_ints(list);
         list_store_int(list, list->as.list.len, value);
         list->as.list.len++;
     } else {
+        list_promote(list);
         list_reserve_values(list);
         list->as.list.items[list->as.list.len++] = raw_int(value);
     }
@@ -2270,10 +2309,10 @@ static PValue *list_get_fresh(PValue *l, long long i) {
     P_LOCK(valueMutex);
     if (i < 1 || (size_t)i > l->as.list.len) { P_UNLOCK(valueMutex); return p_nil(); }
     PValue *v;
-    if (l->as.list.integerOnly) {
-        long long raw = list_load_int(l, (size_t)i - 1);
+    if (l->as.list.storageKind) {
+        PValue *packed = list_packed_value(l, (size_t)i - 1);
         P_UNLOCK(valueMutex);
-        return raw_int(raw);
+        return packed;
     }
     v = l->as.list.items[i - 1];
     if (v) p_retain(v);
@@ -2286,11 +2325,11 @@ PValue *p_list_pop(PValue *list) {
     P_LOCK(valueMutex);
     if (!list->as.list.len) { P_UNLOCK(valueMutex); return p_nil(); }
     size_t last = list->as.list.len;
-    if (list->as.list.integerOnly) {
-        long long raw = list_load_int(list, last - 1);
+    if (list->as.list.storageKind) {
+        PValue *packed = list_packed_value(list, last - 1);
         list->as.list.len--;
         P_UNLOCK(valueMutex);
-        return own(raw_int(raw));
+        return own(packed);
     }
     PValue *v = list->as.list.items[last - 1];
     list->as.list.items[last - 1] = NULL;
@@ -2305,7 +2344,7 @@ static void list_remove_at(PValue *l, long long index) {
     P_LOCK(valueMutex);
     if (index < 1 || (size_t)index > l->as.list.len) { P_UNLOCK(valueMutex); return; }
     size_t at = (size_t)index - 1, n = l->as.list.len - 1;
-    if (l->as.list.integerOnly) {
+    if (l->as.list.storageKind) {
         int w = l->as.list.width;
         if (w && at < n)
             memmove((char *)l->as.list.intItems + at * (size_t)w,
@@ -2499,9 +2538,12 @@ void p_index_set(PValue *c, PValue *key, PValue *value) {
             raise_error(P_ERR_INDEX, "list index out of range");
             return;
         }
-        if (c->as.list.integerOnly && value->tag == V_INT) {
-            list_ensure_width(c, value->as.integer);
-            list_store_int(c, (size_t)i - 1, value->as.integer);
+        if ((c->as.list.storageKind == P_LIST_INT && value->tag == V_INT) ||
+            (c->as.list.storageKind == P_LIST_BOOL && value->tag == V_BOOL) ||
+            (c->as.list.storageKind == P_LIST_FLOAT && value->tag == V_FLOAT)) {
+            if(c->as.list.storageKind==P_LIST_INT){list_ensure_width(c,value->as.integer);list_store_int(c,(size_t)i-1,value->as.integer);}
+            else if(c->as.list.storageKind==P_LIST_BOOL)list_store_int(c,(size_t)i-1,value->as.boolean!=0);
+            else list_store_float(c,(size_t)i-1,value->as.real);
             P_UNLOCK(valueMutex);
             return;
         }
@@ -2533,7 +2575,7 @@ void p_index_set_int(PValue *c, long long key, long long value) {
             raise_error(P_ERR_INDEX, "list index out of range");
             return;
         }
-        if (container->as.list.integerOnly) {
+        if (container->as.list.storageKind == P_LIST_INT) {
             list_ensure_width(container, value);
             list_store_int(container, (size_t)key - 1, value);
             P_UNLOCK(valueMutex);
@@ -2703,15 +2745,20 @@ PValue *p_method(PValue *r, const char *name, long argc, PValue **argv) {
                 PValue *v = p_deref(argv[1]);
                 v = v ? v : p_nil();
                 P_LOCK(valueMutex);
-                if (recv->as.list.integerOnly && v->tag == V_INT) {
-                    list_ensure_width(recv, v->as.integer);
+                if(recv->as.list.storageKind==P_LIST_INT&&recv->as.list.len==0&&v->tag==V_BOOL)list_specialize_empty(recv,P_LIST_BOOL);
+                else if(recv->as.list.storageKind==P_LIST_INT&&recv->as.list.len==0&&v->tag==V_FLOAT)list_specialize_empty(recv,P_LIST_FLOAT);
+                int packedMatch=(recv->as.list.storageKind==P_LIST_INT&&v->tag==V_INT)||(recv->as.list.storageKind==P_LIST_BOOL&&v->tag==V_BOOL)||(recv->as.list.storageKind==P_LIST_FLOAT&&v->tag==V_FLOAT);
+                if (packedMatch) {
+                    if(recv->as.list.storageKind==P_LIST_INT)list_ensure_width(recv,v->as.integer);
                     list_reserve_ints(recv);
                     size_t n = recv->as.list.len;
                     for (size_t j = n; j + 1 > (size_t)i; j--) {
-                        long long prev = list_load_int(recv, j - 1);
-                        list_store_int(recv, j, prev);
+                        if(recv->as.list.storageKind==P_LIST_FLOAT)list_store_float(recv,j,list_load_float(recv,j-1));
+                        else list_store_int(recv,j,list_load_int(recv,j-1));
                     }
-                    list_store_int(recv, (size_t)i - 1, v->as.integer);
+                    if(recv->as.list.storageKind==P_LIST_INT)list_store_int(recv,(size_t)i-1,v->as.integer);
+                    else if(recv->as.list.storageKind==P_LIST_BOOL)list_store_int(recv,(size_t)i-1,v->as.boolean!=0);
+                    else list_store_float(recv,(size_t)i-1,v->as.real);
                     recv->as.list.len = n + 1;
                 } else {
                     list_promote(recv);
@@ -2736,9 +2783,12 @@ PValue *p_method(PValue *r, const char *name, long argc, PValue **argv) {
                 P_LOCK(valueMutex);
                 for (size_t i = 0; i < recv->as.list.len; i++) {
                     int match;
-                    if (recv->as.list.integerOnly) {
-                        match = arg && (arg->tag == V_INT || arg->tag == V_FLOAT) &&
-                                ((double)list_load_int(recv, i) == number(arg));
+                    if (recv->as.list.storageKind == P_LIST_INT) {
+                        match = arg && (arg->tag == V_INT || arg->tag == V_FLOAT) && ((double)list_load_int(recv, i) == number(arg));
+                    } else if(recv->as.list.storageKind==P_LIST_BOOL) {
+                        match=arg&&arg->tag==V_BOOL&&arg->as.boolean==(list_load_int(recv,i)!=0);
+                    } else if(recv->as.list.storageKind==P_LIST_FLOAT) {
+                        match=arg&&(arg->tag==V_INT||arg->tag==V_FLOAT)&&list_load_float(recv,i)==number(arg);
                     } else match = equal(recv->as.list.items[i], arg);
                     if (match) { found = (long long)i + 1; break; }
                 }
@@ -3019,12 +3069,12 @@ PValue *p_contains(PValue *item, PValue *container) {
     if (c->tag == V_LIST) {
         P_LOCK(valueMutex);
         int found = 0;
-        if (c->as.list.integerOnly) {
-            if (k->tag == V_INT || k->tag == V_FLOAT) {
-                double d = number(k);
-                for (size_t i = 0; i < c->as.list.len; i++)
-                    if ((double)list_load_int(c, i) == d) { found = 1; break; }
-            }
+        if (c->as.list.storageKind==P_LIST_INT) {
+            if(k->tag==V_INT||k->tag==V_FLOAT){double d=number(k);for(size_t i=0;i<c->as.list.len;i++)if((double)list_load_int(c,i)==d){found=1;break;}}
+        } else if(c->as.list.storageKind==P_LIST_BOOL) {
+            if(k->tag==V_BOOL)for(size_t i=0;i<c->as.list.len;i++)if((list_load_int(c,i)!=0)==(k->as.boolean!=0)){found=1;break;}
+        } else if(c->as.list.storageKind==P_LIST_FLOAT) {
+            if(k->tag==V_INT||k->tag==V_FLOAT)for(size_t i=0;i<c->as.list.len;i++)if(list_load_float(c,i)==number(k)){found=1;break;}
         } else {
             for (size_t i = 0; i < c->as.list.len && !found; i++)
                 if (equal(c->as.list.items[i], k)) found = 1;
@@ -3234,11 +3284,10 @@ static PValue *copy_impl(PValue *value, CopyMemo *memo) {
     memo->to[memo->len++] = copy;
     if (value->tag == V_LIST) {
         size_t n = value->as.list.len;
-        if (value->as.list.integerOnly) {
-            for (size_t i = 0; i < n; i++) {
-                long long raw = list_load_int(value, i);
-                list_add_long(copy, raw);
-            }
+        if (value->as.list.storageKind==P_LIST_INT) {
+            for (size_t i = 0; i < n; i++) list_add_long(copy,list_load_int(value,i));
+        } else if(value->as.list.storageKind) {
+            for(size_t i=0;i<n;i++){PValue*item=list_packed_value(value,i);list_add_impl(copy,item);if(item&&item->rc>=0)p_release(item);}
         } else {
             for (size_t i = 0; i < n; i++) {
                 PValue *el = copy_impl(value->as.list.items[i], memo);
@@ -4185,7 +4234,7 @@ static void gc_mark_all(MarkStack *ms) {
             PValue *v = ms->values[--ms->vlen];
             switch (v->tag) {
                 case V_LIST:
-                    if (!v->as.list.integerOnly)
+                    if (!v->as.list.storageKind)
                         for (size_t i = 0; i < v->as.list.len; i++) ms_value(ms, v->as.list.items[i]);
                     break;
                 case V_MAP:
@@ -4222,7 +4271,7 @@ static void gc_mark_all(MarkStack *ms) {
 static void gc_sever_value(PValue *v) {
     switch (v->tag) {
         case V_LIST:
-            if (!v->as.list.integerOnly && v->as.list.items) {
+            if (!v->as.list.storageKind && v->as.list.items) {
                 for (size_t i = 0; i < v->as.list.len; i++) {
                     PValue *item = v->as.list.items[i];
                     if (item && !item->gcGone && item->rc >= 0) continue;
@@ -4449,7 +4498,7 @@ void p_freeze(PValue *value) {
         if (v->tag == V_REF) continue;
         v->frozen = 1;
         if (v->tag == V_LIST) {
-            if (!v->as.list.integerOnly) {
+            if (!v->as.list.storageKind) {
                 for (size_t i = 0; i < v->as.list.len; i++) {
                     if (len == cap) { cap = cap ? cap * 2 : 64; stack = (PValue **)xrealloc(stack, cap * sizeof(PValue *)); }
                     stack[len++] = v->as.list.items[i];
@@ -4644,7 +4693,7 @@ static void list_append_all(PValue *out, PValue *src) {
 }
 static long long list_index_of(PValue *list, PValue *needle) {
     needle = p_deref(needle);
-    if (list->as.list.integerOnly && needle && needle->tag == V_INT) {
+                if (list->as.list.storageKind == P_LIST_INT && needle && needle->tag == V_INT) {
         long long want = needle->as.integer, n = p_count(list);
         for (long long i = 0; i < n; i++) if (list_load_int(list, (size_t)i) == want) return i + 1;
         return 0;
@@ -4664,7 +4713,7 @@ static PValue *bi_sort(PEnv *e, long n, PValue **a) {
     if (!src) return p_nil();
     PValue *out = raw_list();
     long long len = p_count(src);
-    if (src->as.list.integerOnly) {
+    if (src->as.list.storageKind == P_LIST_INT) {
         long long *tmp = len ? (long long *)xmalloc((size_t)len * sizeof(long long)) : NULL;
         for (long long i = 0; i < len; i++) tmp[i] = list_load_int(src, (size_t)i);
         psort_longs(tmp, (long)len);
@@ -4877,7 +4926,7 @@ static PValue *bi_sum(PEnv *e, long n, PValue **a) {
     PValue *src = require_list(a[0], "sum");
     if (!src) return p_nil();
     long long len = p_count(src);
-    if (src->as.list.integerOnly) {
+    if (src->as.list.storageKind == P_LIST_INT) {
         unsigned long long s = 0;
         for (long long i = 0; i < len; i++) s += (unsigned long long)list_load_int(src, (size_t)i);
         return own(raw_int((long long)s));
@@ -5979,6 +6028,12 @@ extern void piskra_register_raw_builtin(void);
 #ifdef PISKRA_FS_MODULE
 extern void piskra_register_fs_builtin(void);
 #endif
+#ifdef PISKRA_JSON_MODULE
+extern void piskra_register_json_builtin(void);
+#endif
+#ifdef PISKRA_REQUESTS_MODULE
+extern void piskra_register_requests_builtin(void);
+#endif
 void p_init(void) {
     if (initRegistered) return;
     init_recursive_mutex(&valueMutex);
@@ -5994,6 +6049,12 @@ void p_init(void) {
 #endif
 #ifdef PISKRA_FS_MODULE
     piskra_register_fs_builtin();
+#endif
+#ifdef PISKRA_JSON_MODULE
+    piskra_register_json_builtin();
+#endif
+#ifdef PISKRA_REQUESTS_MODULE
+    piskra_register_requests_builtin();
 #endif
     const char *profile = getenv("PISKRA_PROFILE_RUNTIME");
     runtimeProfileEnabled = profile && profile[0] && strcmp(profile, "0") != 0;

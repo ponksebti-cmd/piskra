@@ -1041,10 +1041,14 @@ bool jsonWrite(PValue *value, std::string &out, bool pretty, int depth) {
             for (size_t i = 0; i < len; i++) {
                 if (i) out.push_back(',');
                 if (pretty) { out.push_back('\n'); out.append((size_t)(depth + 1) * 2, ' '); }
-                if (v->as.list.integerOnly) {
+                if (v->as.list.storageKind==P_LIST_INT) {
                     char num[32];
                     std::snprintf(num, sizeof num, "%lld", v->as.list.intItems[i]);
                     out += num;
+                } else if(v->as.list.storageKind==P_LIST_BOOL) {
+                    out += ((int8_t*)v->as.list.intItems)[i] ? "true" : "false";
+                } else if(v->as.list.storageKind==P_LIST_FLOAT) {
+                    out += formatDouble(((double*)v->as.list.intItems)[i]);
                 } else if (!jsonWrite(v->as.list.items[i], out, pretty, depth + 1)) {
                     return false;
                 }

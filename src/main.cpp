@@ -521,6 +521,8 @@ static const BuiltinModuleInfo kBuiltinModules[] = {
     {"math", "PI,E,TAU,sqrt,pow,abs,floor,ceil,round,sin,cos,tan,asin,acos,atan,atan2,exp,log,log10,min,max,random,randomseed"},
     {"raw", "memory,os,fs,ffi,net,sync"},
     {"fs", "readFile,writeFile,appendFile,readLines,writeLines,readJson,writeJson,open,exists,isDir,isFile,stat,size,list,cwd,chdir,home,mkdir,removeFile,removeDir,removeAll,move,rename,copy,tempDir,tempFile,join,basename,dirname,ext,norm,abs,SEEK_SET,SEEK_CUR,SEEK_END"},
+    {"json", "parse,stringify,validate,minify,pretty,typeOf,isObject,isArray"},
+    {"requests", "request,get,post,put,patch,delete,head,options,session"},
 };
 
 const BuiltinModuleInfo* findBuiltinModule(const std::string& name) {
@@ -776,11 +778,16 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
     // next to the runtime): compile and link it only when imported.
     bool wantRaw = false;
     bool wantFs = false;
+    bool wantJson = false;
+    bool wantRequests = false;
     for (const auto& mi : modules) {
         if (mi.builtin && mi.key == "raw") wantRaw = true;
         if (mi.builtin && mi.key == "fs") wantFs = true;
+        if (mi.builtin && mi.key == "json") wantJson = true;
+        if (mi.builtin && mi.key == "requests") wantRequests = true;
     }
-    bool wantCxx = wantRaw || wantFs;
+    bool wantJsonCore = wantJson || wantRequests;
+    bool wantCxx = wantRaw || wantFs || wantJsonCore;
     if (wantCxx) {
         std::ostringstream log;
         static const char *rawSources[] = {"raw_memory", "raw_os", "raw_fs", "raw_sync", "raw_net", "raw_ffi"};
@@ -802,12 +809,38 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
             extraObjects.push_back(fsObj);
             cleanup.push_back(fsObj);
         }
+        if (wantJsonCore) {
+            std::string yyObj = "piskra_yyjson.o";
+            std::string yyCmd = shellQuote(cCompiler()) + " -O3 -DNDEBUG -Iruntime/vendor/yyjson -c " + shellQuote(runtimeDir + "/vendor/yyjson/yyjson.c") + " -o " + shellQuote(yyObj);
+            if (runCommand(yyCmd, log) != 0)
+                return failWith("failed to compile yyjson parser\n" + log.str());
+            extraObjects.push_back(yyObj);
+            cleanup.push_back(yyObj);
+        }
+        if (wantJson) {
+            std::string jsonObj = "piskra_json_module.o";
+            std::string jsonCmd = shellQuote(cxxCompiler()) + " -O3 -DNDEBUG -c " + shellQuote(runtimeDir + "/json_module.cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(jsonObj);
+            if (runCommand(jsonCmd, log) != 0)
+                return failWith("failed to compile built-in json module\n" + log.str());
+            extraObjects.push_back(jsonObj);
+            cleanup.push_back(jsonObj);
+        }
+        if (wantRequests) {
+            std::string reqObj = "piskra_requests_module.o";
+            std::string reqCmd = shellQuote(cxxCompiler()) + " -O3 -DNDEBUG -c " + shellQuote(runtimeDir + "/requests_module.cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(reqObj);
+            if (runCommand(reqCmd, log) != 0)
+                return failWith("failed to compile built-in requests module\n" + log.str());
+            extraObjects.push_back(reqObj);
+            cleanup.push_back(reqObj);
+        }
         // The final link runs under c++ (for raw_memory.o), which would
         // compile piskra_dynamic.c as C++; precompile it as C instead.
         std::string runtimeObj = "piskra_runtime.o";
         std::string builtinDefs;
         if (wantRaw) builtinDefs += " -DPISKRA_RAW_MEMORY";
         if (wantFs) builtinDefs += " -DPISKRA_FS_MODULE";
+        if (wantJson) builtinDefs += " -DPISKRA_JSON_MODULE";
+        if (wantRequests) builtinDefs += " -DPISKRA_REQUESTS_MODULE";
         std::string cmd2 = shellQuote(cCompiler()) + " -O2" + builtinDefs + " -c " + shellQuote(runtimeC) + " -o " + shellQuote(runtimeObj);
         if (runCommand(cmd2, log) != 0)
             return failWith("failed to compile runtime for raw module\n" + log.str());

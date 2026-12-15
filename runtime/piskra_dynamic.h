@@ -74,6 +74,8 @@ struct PEnv {
     PEnv *gcPrev, *gcNext;
 };
 
+enum PListStorageKind { P_LIST_GENERIC = 0, P_LIST_INT = 1, P_LIST_BOOL = 2, P_LIST_FLOAT = 3 };
+
 struct PValue {
     VTag tag;
     long rc; /* < 0 => immortal singleton */
@@ -92,7 +94,7 @@ struct PValue {
             long long *intItems;
             size_t len;
             size_t cap;
-            int integerOnly;
+            int storageKind;
             int width;
         } list;
         struct {
