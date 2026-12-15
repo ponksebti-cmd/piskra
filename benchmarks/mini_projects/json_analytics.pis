@@ -1,0 +1,13 @@
+import fs from "fs"
+import json from "json"
+
+rows = json.parse(fs.readFile("@@DATA_PATH@@"))
+amount = 0
+active = 0
+for row in rows {
+    amount += row.amount
+    if row.active {
+        active += 1
+    }
+}
+print(len(rows), amount, active)

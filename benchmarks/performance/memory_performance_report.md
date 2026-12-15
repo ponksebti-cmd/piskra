@@ -65,3 +65,55 @@ A second backend-only optimization directly calls a top-level function when whol
 Added opt-in `PISKRA_PROFILE_RUNTIME=1` counters for the runtime allocation wrappers and public PValue retain/release calls. This first profile is intentionally low-overhead when disabled and is diagnostic (allocation bytes are requested bytes, including realloc requests; it does not count direct libc allocations). On the corrected dynamic workload before the constant-key update fast path, it reported **3,000,112 allocation calls**, **433,598,045 requested bytes**, **3,200,082 retains**, and **2,999,560 releases**.
 
 The hot `state["sum"] += delta` code had been boxing the constant string key on both read and write. Added backend lowering to `p_index_string` and `p_index_set_string` for literal-string indexed compound assignments, with the generic path preserved for nonliteral keys and non-map containers. Existing map entries update under the runtime lock and retain/release their value exactly as before; missing keys and globals-view maps use normal insertion/storage behavior. The benchmark output remains `533331`; tests pass **69/69**. The runtime profile now reports **2,200,112 allocation calls** and **391,998,045 requested bytes** (about 800,000 fewer allocation calls in this workload). A 15-run median is **158.5 ms** (range **155.3–209.0 ms**) versus the preceding 197.5 ms median; treat this sequential comparison as preliminary because of run variability. This is a substantial targeted improvement while retaining pointer-based PValue semantics; it is not yet the proposed by-value hybrid ABI.
+
+### Allocation treadmill and slot-based codegen (2026-12-14, continued)
+
+Profiling still showed roughly eleven allocations per iteration in the dynamic workload: a fresh cell/entry for the loop variable, a frame environment plus two parameter cells per `consume` call, boxed integer arguments, and a heap allocation for the reference-count destruction work queue on most releases to zero. Individual optimizations landed one at a time, each interleaved-benchmarked against the previous build (output `533331`):
+
+- `DestroyWork` inlining: items now start in a 32-slot inline buffer, eliminating the common heap allocation (`~116` → `~110 ms`).
+- Thread-local object pools for `PValue`, `PEnv`, `PCell`, and `EnvEntry` (cap 512 each; entries are GC-unlinked and zeroed on return and drained at thread teardown): allocation calls fell from 1,600,139 to 290 (`~110` → `~90 ms`).
+- SSA slots mirroring environment values for parameters, loop locals, and uniquely-written top-level locals, so hot reads/writes avoid `p_env_get` while environment cells remain authoritative for ownership/GC (`~90` → `~64 ms`).
+- Loop-env entries kept across iterations for slotted locals, avoiding cell release/reallocation per iteration (`~64` → `~33 ms`).
+- Env-less never-assigned parameters rooted borrowed via `p_own_borrowed`, and frameless functions that reuse the captured environment when every binding is slotted or native, with no closures, try arms, or risky root writes (`~33` → `~25 ms`).
+- A fused `p_index_add_string` for constant-key indexed compound assignment: when the map entry is a sole-owned integer (`rc == 1`, plain map, no locks held) the entry is updated in place under the map lock, preserving `globals()`-view and aliasing semantics otherwise (`~25` → `~16 ms`).
+- Micro-trims: parameter slots skip nil initialization, `p_env_root` is skipped when a body has no direct stable call, loop-environment reset is skipped when every body write targets a kept/outside binding, and proven native-integer list indices use `p_index_int` (`~16` → `~14.5 ms`).
+
+Verifications: the full regression suite passes **73/73** (69 original plus new cases 60–63 covering slotted parameters/locals, fused-update aliasing, loop reset semantics, and spawn through a slotted callee), an AddressSanitizer/UndefinedBehaviorSanitizer run of the suite passes 73/73, and a 44-case differential hazard suite against the pre-optimization compiler reported zero mismatches. The five other serial workloads (scalar, calls, list, map, string) show no regression, and on this sandbox the dynamic benchmark measures about **14.5 ms** versus about **116 ms** for the pre-optimization build (interleaved 21-run medians, output `533331` in both).
+
+### Two-mode integer lists: packed storage and guarded inline access (2026-12-14, continued)
+
+The runtime list already had the two-mode shape the plan called for, in a more compact form than a plain `int64_t` buffer: `integerOnly` lists keep elements in a packed `intItems` buffer with element width 1, 2, 4 or 8 chosen from the values stored, and `list_promote()` boxes those elements and switches to the generic `PValue*` array the first time a non-integer is stored. Empty and integer-only literals start in integer mode, no per-element refcounting or cycle tracing happens while in that mode, and helpers such as `sort`/`sum`/`indexOf` read the packed buffer directly. What was missing was compiler-side inline access and loop-mark elision for the push/index/store forms.
+
+Added guarded QBE fast paths for proven-integer `push(list, v)`, `list[i]` reads and `list[i] = v` writes: when the container is a non-null integer-only list, the index is in bounds, a push has spare capacity, and the value fits the packed width (tested arithmetically by sign-extension), the packed buffer is accessed directly; every other case falls back to the runtime (`p_list_push_int`, `p_index_int`, or the new `p_index_set_int`, which preserves append-at-`len+1`, widening, promotion and out-of-range errors without boxing). Inline sequences are only emitted for programs with no concurrency. Loop bodies whose list operations are all of this register-free form (slot-loaded list, proven-integer operands) no longer take a per-iteration resource mark.
+
+Interleaved measurements on this sandbox (identical outputs): the `list` workload median fell from about **1.60 ms to 1.37 ms** (31 runs), and a 600,000-element variant fell from about **6.69 ms to 3.90 ms** (15 runs); the dynamic benchmark is unchanged at about **14.6 ms**. Regression case 64 covers promotion mid-loop (by indexed assignment and by push), aliasing across promotion, width widening, out-of-bounds reads/writes, `sort`/`sum`/`indexOf` on integer lists, deep-copy isolation, and `memoryStats()`. The full suite passes **74/74**, including under ASan/UBSan, and the differential hazard suite still reports zero mismatches.
+
+### Dynamic benchmark: remaining hot-path trims (2026-12-14, continued)
+
+Re-profiling the dynamic workload at about **14.6 ms** (runtime profile still 278 allocation calls, but 1,100,370 retains / 999,992 releases over 200,000 iterations) and ablating with the current compiler — inlined body 6.3 ms, call-only 8.5 ms, type-check-only call 10.6 ms, index-only loop 3.6 ms — showed the remaining cost is call-frame and bookkeeping traffic rather than allocation. Four register-free cuts were taken:
+
+- `type(x) == "lit"` used as an `if`/`while` condition now jumps on the raw `p_type_matches` result instead of boxing through `p_bool` + `p_truthy` (two runtime calls per iteration in this workload).
+- Per-statement resource marks are skipped for `Return` statements (they exit through `p_exit` to the function mark, so the statement pop was unreachable) and for `if` statements whose condition registers nothing and whose branches create no child environment.
+- `container[key] += len(x)` has a fused runtime form (`p_index_add_string_len`) that adds the raw length to a sole-owned integer entry without boxing the length temporary.
+- Loop-slot locals whose loop body contains no `try` skip the per-iteration environment store: discovery already proves the slot is written before any read each iteration and never read outside the loop, captured, or exposed, so the slot is the only reader. (Bodies containing `try` keep the store, since a catch block could otherwise observe a stale slot after a throwing right-hand side.)
+
+Interleaved 31-run medians on this sandbox: **14.77 → 12.27 ms** (output `533331`), with retains/releases falling by exactly 200,000 each. The other five serial workloads are unchanged. Regression case 65 covers the new paths (type-test conditions in `if`/`while`, fused len-add with a shared entry fallback, loop slot with `try` in the body). Suite passes **75/75** including ASan/UBSan; differential hazards report zero mismatches. The remaining gap to the inlined-body ablation is the call frame itself (argument rooting/registration, return-value registration); closing it would need general function inlining or a discard-result direct-call entry, neither of which is a mechanical trim.
+
+## Round 3: hash maps, structural equality, const folding
+
+Maps moved from linear linked-list lookup to an insertion-ordered hash
+table (power-of-two buckets, entries still chained in insertion order);
+`==` on lists/maps is now structural (iterative, cycle-safe); `const`
+bindings and provably-never-mutated literals fold integer fields,
+elements, and lengths to compile-time constants.
+
+Many-key workload (200k string-key inserts + lookups is now bounded by a
+pre-existing codegen limitation — `alloc8` slots inside loop bodies grow
+the stack per iteration and overflow near ~180k iterations of that shape;
+confirmed present in the pre-change compiler too, unrelated to this round):
+
+- 100k inserts + 100k lookups: ~0.15s (was quadratic; 20k alone took
+  ~6.6s in the previous compiler, implying minutes at 100k).
+
+Existing benchmarks unchanged in output; medians vs the pre-change
+compiler were within noise (map/list/string/calls/scalar parity).

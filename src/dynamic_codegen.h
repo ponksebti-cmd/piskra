@@ -10,10 +10,25 @@ class DynamicCodegen {
 public:
     explicit DynamicCodegen(Program& program) : program_(program) {}
     std::string emitProgram();
+    /* Module mode: this program is one module of a multi-file build.
+       symPrefix (e.g. "2_") namespaces every emitted QBE symbol so several
+       modules link into one binary; importKeys maps each import path as
+       written in this file to its registry key; emitMain/entryKey select
+       the entry module whose $main boots the runtime and runs the graph. */
+    void setModuleMode(const std::string& symPrefix, const std::map<std::string, std::string>& importKeys, bool emitMain, const std::string& entryKey);
 private:
     struct Loop { std::string cont; std::string end; std::string mark; };
     Program& program_;
     std::map<const FuncDef*, int> functionIds_;
+    std::string symPrefix_;
+    bool moduleMode_ = false;
+    bool emitMain_ = false;
+    std::string entryKey_;
+    std::map<std::string, std::string> importKeys_;
+    std::set<std::string> exportedNames_;
+    std::set<std::string> importedNames_;
+    std::string fnName(int id) const { return "$piskra_fn_" + symPrefix_ + std::to_string(id); }
+    std::string dispatchName(int id) const { return "$piskra_dispatch_" + symPrefix_ + std::to_string(id); }
     std::set<const FuncDef*> integerSpecializations_;
     bool emitIntegerSpecialization_ = false;
     std::map<std::string, int> strings_;
@@ -25,6 +40,12 @@ private:
     std::set<std::string> nativeIntVars_;
     std::map<std::string, std::string> nativeIntSlots_;
     std::set<std::string> nativeValueVars_;
+    std::set<std::string> paramSlotVars_; /* params mirrored into QBE slots (env cell still owns the value) */
+    std::set<std::string> paramNoEnvVars_; /* slotted params never assigned in the body: no env cell is created (rooted via p_own_borrowed) */
+    bool frameless_ = false; /* current function needs no frame environment at all */
+    std::set<std::string> loopSlotVars_;  /* while-body locals mirrored into QBE slots (env cell still owns the value) */
+    std::set<std::string> loopSlotBareVars_; /* loop slots whose loop body has no try: env store may be skipped (slot is the only reader) */
+    std::set<std::string> rootSlotVars_;  /* root-assigned locals mirrored into QBE slots (env cell still owns the value) */
     std::set<std::string> nativeMapVars_;
     std::map<std::string, std::map<std::string, long long>> staticMapIntFields_;
     std::map<std::string, std::string> nativeValueSlots_;
@@ -55,7 +76,17 @@ private:
     int stringCounter_ = 0;
     std::string fnMark_;
     bool armFlow_ = false;       /* resource-stack mark at the current function entry */
-    std::string fnReturnType_; /* type annotation on the current function ("" = none) */
+    std::string fnReturnType_; /* return annotation descriptor of the current function ("" = none) */
+    /* Compile-time literal facts for the function being emitted: value of a
+       `const` (or provably never-mutated) integer binding, integer fields of
+       an immutable map literal, elements of an immutable integer list
+       literal, and lengths of immutable list/map/string literals. Reads of
+       these facts fold to constants, the same treatment struct fields used
+       to get. */
+    std::map<std::string, long long> constIntValues_;
+    std::map<std::string, std::map<std::string, long long>> literalMapIntFields_;
+    std::map<std::string, std::vector<long long>> literalListIntValues_;
+    std::map<std::string, long long> literalLengths_;
 
     void collectFunctions();
     void prepareInlineIntFunctions();
@@ -63,10 +94,13 @@ private:
     void collectExpr(const Expr& expr);
     void collectStmts(const std::vector<StmtPtr>& stmts);
     std::string emitFunction(const FuncDef& fn);
+    void discoverLiteralFacts(const FuncDef& fn);
+    bool constIntExprValue(const Expr& e, long long& out) const;
     void discoverNativeIntLocals(const FuncDef& fn);
     void discoverNativeValueLocals(const FuncDef& fn);
     void discoverStringBuilders(const FuncDef& fn);
     void discoverGuardedIntLocals(const FuncDef& fn);
+    void discoverSlotLocals(const FuncDef& fn);
     void discoverFastForLoops(const FuncDef& fn);
     bool fastForEligible(const FuncDef& fn, const Stmt& loop);
     bool stmtMayAllocate(const Stmt& s);
@@ -76,8 +110,16 @@ private:
     bool spawnArgUsesName(const std::vector<StmtPtr>& body, const std::string& name);
     void emitHoistedGuards(const std::vector<StmtPtr>& body, const std::string& loopVar, bool numericLoop, bool eligible, const std::string& env);
     bool loopBodyPureForHoist(const std::vector<StmtPtr>& body, const std::set<std::string>& sources, const Stmt* compound, const std::string& target);
+    bool matchTypeTest(const Expr& e, const Expr*& call, const Expr*& lit) const;
+    bool emitTypeTestTruth(const Expr& e, const std::string& env, std::string& truth);
     std::string icDataSlot();
     void emitICRead(const std::string& out, const std::string& obj, const std::string& key, bool field);
+    void emitPackedIntLoad(const std::string& out, const std::string& items, const std::string& index, const std::string& width);
+    void emitPackedIntStore(const std::string& items, const std::string& index, const std::string& value, const std::string& width);
+    void emitIntWidthFitGuard(const std::string& value, const std::string& width, const std::string& successLabel, const std::string& failLabel);
+    void emitGuardedIntListIndex(const std::string& out, const std::string& obj, const std::string& rawIndex);
+    void emitGuardedIntListPush(const std::string& out, const std::string& list, const std::string& value);
+    void emitGuardedIntListIndexSet(const std::string& obj, const std::string& rawIndex, const std::string& rawValue);
     std::string emitConstDivMod(const std::string& x, long long d, bool wantRem);
     std::string emitGuardedConstDivMod(const std::string& left, long long d, bool isMod);
     void emitDivZeroGuard(const std::string& divisor, bool isMod);
@@ -89,6 +131,7 @@ private:
     bool needsChildEnvironment(const std::vector<StmtPtr>& stmts) const;
     bool canReuseIterationEnvironment(const std::vector<StmtPtr>& stmts, const std::string& first, const std::string& second) const;
     void emitTypeCheck(const std::string& value, const std::string& descriptor);
+    void emitStmtTypeCheck(const Stmt& stmt, const std::string& value);
     void releaseStringBuilders();
     std::string expr(const Expr& expr, const std::string& env);
     std::string comprehension(const Expr& expr, const std::string& env);

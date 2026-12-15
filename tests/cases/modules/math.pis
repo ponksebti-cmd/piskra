@@ -1,0 +1,20 @@
+export const PI = 3.25
+
+export function hypot(a, b) {
+    return pow(a * a + b * b, 0.5)
+}
+
+export function clamp(x, lo, hi) {
+    if (x < lo) { return lo }
+    if (x > hi) { return hi }
+    return x
+}
+
+export counter = 0
+
+export function bump() {
+    counter += 1
+    return counter
+}
+
+secretHelper = 42

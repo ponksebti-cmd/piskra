@@ -1,0 +1,34 @@
+import raw from "raw"
+ffi = raw.ffi
+mem = raw.memory
+lib = ffi.load()
+print(lib)
+strlenAddr = ffi.sym(lib, "strlen")
+s = mem.allocStr("hello")
+print(ffi.call(strlenAddr, "L(p)", mem.addrOf(s)))
+absFn = ffi.func(lib, "abs", "i(i)")
+print(absFn(-7))
+print(absFn(3))
+buf = mem.alloc(64)
+snprintfAddr = ffi.sym(lib, "snprintf")
+ffi.call(snprintfAddr, "i(p,L,p,...)", mem.addrOf(buf), 64, "n=%d", 42)
+print(mem.readStr(buf, 0))
+arr = mem.alloc(20)
+vals = [5, 2, 9, 1, 7]
+for i = 1, 5 { mem.writeI32(arr, (i - 1) * 4, vals[i]) }
+qsortAddr = ffi.sym(lib, "qsort")
+cmp = ffi.callback("i(p,p)", (a, b) => { return mem.peekI32(a) - mem.peekI32(b) })
+ffi.call(qsortAddr, "v(p,L,L,p)", mem.addrOf(arr), 5, 4, cmp)
+for i = 0, 4 { print(mem.readI32(arr, i * 4)) }
+ffi.releaseCallback(cmp)
+bad = ffi.callback("i(p,p)", (a, b) => { return error("boom") })
+try {
+    ffi.call(qsortAddr, "v(p,L,L,p)", mem.addrOf(arr), 5, 4, bad)
+    print("no-error")
+} catch e {
+    print("caught")
+}
+ffi.releaseCallback(bad)
+print(len(ffi.strerror(2)) > 0)
+print(ffi.errno() >= 0)
+print("ffi-ok")

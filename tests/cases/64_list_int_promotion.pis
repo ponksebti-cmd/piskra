@@ -1,0 +1,59 @@
+xs = []
+i = 0
+while i < 5 {
+    push(xs, i * 1000)
+    i += 1
+}
+print(xs[1], xs[5], xs.count)
+
+alias = xs
+j = 1
+while j <= 5 {
+    xs[j] = j * 10
+    j += 1
+}
+print(alias[1], alias[5])
+
+push(alias, 60000)
+xs[6] = 2000000000
+print(xs[1], xs[6], xs[7], xs.count)
+
+xs[1] = "promoted"
+print(xs[1], xs[2], xs[7])
+
+push(xs, 70)
+print(xs[8], type(xs[8]))
+print(xs[99])
+
+try {
+    xs[99] = 1
+} catch e {
+    print(e.type, e.message)
+}
+try {
+    xs[0] = 1
+} catch e {
+    print(e.type, e.message)
+}
+
+ys = [3, 1, 2]
+print(join(sort(ys), ","), join(ys, ","))
+print(sum(ys), indexOf(ys, 1), has(ys, 9))
+
+copy = xs.copy()
+copy[1] = "changed"
+print(xs[1], copy[1], copy.count)
+
+ints = []
+k = 0
+while k < 3 {
+    push(ints, k + 5)
+    k += 1
+}
+print(sum(ints), ints[3])
+for v in ints {
+    print(v)
+}
+
+stats = memoryStats()
+print(stats.liveObjects >= 0, stats.collections >= 0)

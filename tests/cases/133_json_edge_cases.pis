@@ -1,0 +1,44 @@
+import json from "json"
+
+print(json.parse("-0"))
+print(json.parse("18446744073709551615") > 9000000000000000000)
+print(json.parse("1e-300") > 0)
+print(json.parse("1.0") == 1)
+print(json.stringify(json.parse("\"\\u0000x\"")))
+try {
+    json.parse("\"\\uD800\"")
+    print("surrogate-missed")
+} catch e {
+    print("high-surrogate-caught")
+}
+try {
+    json.parse("\"\\uDC00\"")
+    print("surrogate-missed")
+} catch e {
+    print("low-surrogate-caught")
+}
+print(json.validate("true false"))
+print(json.validate("01"))
+print(json.validate("[1,,2]"))
+print(json.validate("\"raw\nnewline\""))
+print(json.validate("\"\\q\""))
+print(json.validate("[1,2]"))
+print(json.stringify({}))
+print(json.stringify([]))
+print(json.minify("[true, false, null]"))
+print(json.typeOf(1))
+print(json.typeOf(false))
+print(json.typeOf("x"))
+print(json.typeOf(nil))
+
+nested = "0"
+for i in range(520) {
+    nested = "[" .. nested .. "]"
+}
+try {
+    json.parse(nested)
+    print("depth-missed")
+} catch e {
+    print("depth-caught")
+}
+print("json-edges-ok")

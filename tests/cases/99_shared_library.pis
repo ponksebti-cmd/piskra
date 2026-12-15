@@ -1,0 +1,7 @@
+import { vec_dot } from "./modules/fastvec.so"
+import fastvec from "./modules/fastvec.so"
+
+print(vec_dot(1, 2, 3, 4))
+print(fastvec.vec_len(3, 4))
+print(fastvec)
+print(type(fastvec))

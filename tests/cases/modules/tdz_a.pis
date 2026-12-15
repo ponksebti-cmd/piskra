@@ -1,0 +1,4 @@
+import b from "./tdz_b.pis"
+export const aval = 42
+export function getB() { return b.bval }
+print("a done")

@@ -10,27 +10,29 @@ function maybe(n: Int): String? {
     return nil
 }
 print(add(2, 5), maybe(1), maybe(0))
-function fail(x: Int) {
-    return x
+function id(v) {
+    return v
 }
 try {
-    fail("oops")
+    n: Int = id("oops")
+    print("unreachable")
 } catch e {
     print("type error", e.type)
 }
 try {
-    bad: Float = "not a float"
+    bad: Float = id("not a float")
     print("unreachable")
 } catch e {
     print("annotation", e.type)
 }
 m: Map<String, Int> = {"a": 1}
 print(m["a"])
-function wrong(): Int {
+function wrong() {
     return "str"
 }
 try {
-    wrong()
+    r: Int = wrong()
+    print("unreachable")
 } catch e {
     print("return check", e.type, e.message)
 }

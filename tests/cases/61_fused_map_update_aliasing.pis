@@ -1,0 +1,35 @@
+m = {"x": 1000}
+a = m["x"]
+m["x"] += 1
+print(a, m["x"])
+
+b = {}
+b["y"] = a
+m["x"] += 7
+print(b["y"], m["x"])
+b["y"] += 1
+print(b["y"], m["x"])
+
+xs = [m["x"]]
+m["x"] += 3
+print(xs[1], m["x"])
+
+m["x"] += m["x"]
+print(m["x"])
+m["x"] -= m["x"]
+print(m["x"])
+
+fresh = {}
+fresh["a"] += 5
+fresh["b"] -= 3
+fresh["c"] += "z"
+fresh["f"] = 1.5
+fresh["f"] += 2
+fresh["s"] = "hi"
+fresh["s"] += "!"
+print(fresh["a"], fresh["b"], fresh["c"], fresh["f"], fresh["s"])
+
+small = {"x": 3}
+small["x"] += 1
+small["x"] += 1
+print(small["x"])

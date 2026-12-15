@@ -8,6 +8,10 @@ Piskra is a brace-block scripting language that compiles to QBE IL and links aga
 
 The parser accepts both top-level script statements and named functions. Top-level statements are wrapped in a generated `main`. Blocks use `{}`. Comments begin with `--` or `#`.
 
+## Platforms
+
+Piskra targets the three mainstream desktop operating systems. On Linux it uses the SysV ABI (x86-64 or arm64); on macOS, the System V (x86-64) or arm64 Darwin ABIs; on Windows, the Microsoft x64 or arm64 Windows ABIs. The compiler driver and the runtime contain the corresponding `_WIN32`/`__APPLE__` branches (executable location, QBE target selection, shell quoting, recursive-mutex and aligned-slab setup, and the fiber context switch, which saves the extra callee-saved registers of the Microsoft ABI). Windows builds use MinGW-w64 (the runtime needs pthreads via winpthreads) and produce `.exe` binaries. Fibers on Windows require x86-64 or arm64.
+
 ```pis
 x = 10
 x = "now a string"
@@ -23,11 +27,12 @@ greet("Piskra")
 
 - **Dynamic values:** numbers, booleans, strings, nil, lists, maps, functions, tasks, and references.
 - **Functions and closures:** named and anonymous functions, parameters, return values, and captured environments.
-- **Optional annotations:** variable, parameter, return, and struct-field annotations. Examples include `count: Int = 0`, `function add(a: Int, b: Int): Int { ... }`, and `function add(a: Int): Int { ... }`. Annotations are runtime-checked; the exact `Int` annotation is also used as an optimization fact when the compiler can prove the optimized path safe.
+- **Optional annotations:** variable, parameter, and return annotations, including `List<T>`, `Map<K, V>`, unions (`Int|String?`), and `function(...)` signatures. A semantic checker validates annotation syntax and rejects provable mismatches at compile time (annotated bindings, arguments and returns of known functions, writes into annotated containers); runtime checks remain for unprovable flows. The exact `Int` annotation is also used as an optimization fact when the compiler can prove the optimized path safe.
 - **Lists and maps:** `[]` list literals, `{}` map literals, indexing, iteration, and built-in collection operations. Lists and maps are shared references; use `copy()` when a deep copy is required.
 - **Control flow:** `if`/`else`, `while`, `for`, `break`, and `continue`.
 - **Errors:** `try`/`catch`/`finally`, `throw`, and structured runtime errors.
-- **Concurrency:** task creation with `spawn` or `parallel`, and `await`.
+- **Concurrency:** `async` functions on a cooperative event loop, `thread` functions on OS threads, task creation with `spawn` or `parallel`, and `await`.
+- **Modules:** multi-file programs with `import`/`export` (named, namespace, and side-effect forms), load-once semantics with live bindings and circular-import support, native C/C++ modules linked into the same binary, shared-library modules (`.so`/`.dll`/`.dylib`) loaded at runtime through the same registration entry point, and a built-in `math` module (`math.sqrt`, `math.random(lo, hi)`, trig/log functions, constants; see the Modules section of `language.md`).
 - **Standard library:** functions for printing, conversion, collections, strings, maps, sorting, and runtime inspection.
 
 Type annotations do not convert Piskra into a statically typed language. They check values at runtime; unannotated code remains dynamically typed. Generic spellings such as `List<Int>` and `Map<String, Int>` are currently recognized primarily as container-kind annotations, not as full element-by-element static types.
@@ -87,10 +92,10 @@ These are microbenchmarks from the Arena sandbox, not universal performance guar
 
 ## Tests
 
-The regression suite currently passes **67/67**. Targeted ASan/UBSan runs were also performed for the memory stress case, map optimization fallbacks, string-builder success and alias fallback, and the allocation-free inlined-call loop. Leak detection was disabled for those sanitizer commands, so they test address/undefined behavior rather than process-exit leak totals.
+The regression suite currently passes **110/110**. Targeted ASan/UBSan runs were also performed for the memory stress case, map optimization fallbacks, string-builder success and alias fallback, and the allocation-free inlined-call loop. Leak detection was disabled for those sanitizer commands, so they test address/undefined behavior rather than process-exit leak totals.
 
 ## Current limitations
 
-- Default parameter values, `const` bindings, union element constraints, non-nil list constraints, and list-capacity hints are not currently implemented.
-- Generic collection annotations do not yet enforce every key/value or element type at each mutation.
+- Default parameter values, non-nil list constraints, and list-capacity hints are not currently implemented.
+- Generic collection annotations enforce element/key/value types for provably annotated containers; flows through unannotated functions or aliases are checked only by the shallow runtime descriptor check.
 - The collector and dynamic runtime still use boxed/tagged `PValue` objects; static optimization only bypasses that representation in carefully proven paths.

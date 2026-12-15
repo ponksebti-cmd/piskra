@@ -1,0 +1,4 @@
+read-error-caught
+mode-error-caught
+json-error-caught
+fs-errors-ok

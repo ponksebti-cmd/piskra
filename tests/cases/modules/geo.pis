@@ -1,0 +1,9 @@
+import math from "math"
+
+export function area_of_circle(r) {
+    return math.PI * r * r
+}
+
+export function hypot2(a, b) {
+    return math.hypot(a, b)
+}

@@ -1,0 +1,3 @@
+linux function f() { return 1 }
+windows linux function f() { return 2 }
+print(f())

@@ -9,6 +9,25 @@
 #include <limits.h>
 #include <setjmp.h>
 #include <pthread.h>
+#include <time.h>
+#include <errno.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
+#if !defined(_WIN32)
+#include <dlfcn.h> /* dlopen/dlsym for shared-library modules */
+#endif
+#if !defined(__x86_64__) && !defined(__aarch64__)
+#if defined(_WIN32)
+#error "piskra fibers require x86_64 or arm64 on Windows (no ucontext there)"
+#endif
+#include <ucontext.h>
+#endif
+#if defined(_WIN32)
+#include <malloc.h> /* _aligned_malloc / _aligned_free */
+#endif
 
 /* ===========================================================================
    Piskra runtime.
@@ -45,17 +64,21 @@ typedef struct Extension {
     struct Extension *next;
 } Extension;
 
+struct Fiber;
 struct PTask {
     pthread_t thread;
     pthread_mutex_t mutex;
     pthread_cond_t completed;
-    int finished, joining, joined, parallel, failed;
+    int finished, joining, joined, parallel, failed, isAsync, isPooled;
     PValue *result;   /* owned */
     PValue *error;    /* owned */
     PValue *function; /* owned */
     PValue **args;    /* owned refs */
     long argc;
-    struct PTask *next;
+    struct Fiber *fiber;    /* async tasks only; owned by the event loop */
+    struct Fiber *waiters;  /* fibers suspended awaiting this task */
+    struct PTask *next;     /* global task list (shutdown/GC) */
+    struct PTask *qnext;    /* pool work queue */
 };
 
 typedef struct PExcFrame {
@@ -77,20 +100,77 @@ typedef struct ThreadState {
     PExcFrame *excTop;
     int flowKind;      /* 0 none, 1 return, 2 break, 3 continue */
     PValue *flowValue; /* owned */
+    PValue *metaGuardMaps[32];   /* maps whose self-referential hooks are firing */
+    unsigned metaGuardMasks[32]; /* active-hook bitmask per guard slot */
+    int metaGuardLen;
     struct ThreadState *next;
 } ThreadState;
 
+/* Fibers: lightweight cooperative tasks driven by a single event-loop
+   thread. Each fiber has its own stack and its own ThreadState
+   (temporaries, exception frames, flow slot), so suspending a fiber never
+   disturbs another fiber's bookkeeping on the shared loop thread. */
+typedef struct FiberCtx {
+#if defined(_WIN32) && defined(__x86_64__)
+    /* Microsoft x64 ABI: rdi/rsi are callee-saved (caller-saved on SysV). */
+    void *sp, *rbx, *rbp, *rdi, *rsi, *r12, *r13, *r14, *r15, *arg;
+#elif defined(__x86_64__)
+    void *sp, *rbx, *rbp, *r12, *r13, *r14, *r15, *arg;
+#elif defined(__aarch64__)
+    void *x19, *x20, *x21, *x22, *x23, *x24, *x25, *x26, *x27, *x28, *fp, *lr, *sp, *arg;
+#else
+    ucontext_t uc;
+#endif
+} FiberCtx;
+struct Fiber {
+    FiberCtx ctx;
+    void *stack;          /* malloc'd stack; NULL until first dispatch */
+    ThreadState state;    /* this fiber's private thread state */
+    PTask *task;          /* owning task */
+    int done;
+    struct Fiber *next;     /* event-loop ready queue */
+    struct Fiber *waitNext; /* waiter chain inside a PTask */
+    struct Fiber *timerNext; /* timer queue (wait() sleeps) */
+    struct timespec deadline; /* when this fiber's wait() expires */
+};
+typedef struct Fiber Fiber;
+
 typedef struct DestroyItem { int kind; void *ptr; } DestroyItem; /* 0 value, 1 env, 2 cell */
-typedef struct DestroyWork { DestroyItem *items; size_t len, cap; } DestroyWork;
+/* The destruction cascade almost always holds only a handful of pending
+   objects (a single value, an environment plus its cells). Keep a small
+   inline buffer so the common release-to-zero path performs no heap
+   allocation at all; the buffer grows to the heap only for large cascades
+   (freeing a big list/map). `items` points at `inlineItems` until growth. */
+#define DESTROY_INLINE_ITEMS 32
+typedef struct DestroyWork {
+    DestroyItem *items;
+    size_t len, cap;
+    DestroyItem inlineItems[DESTROY_INLINE_ITEMS];
+} DestroyWork;
+static void work_init(DestroyWork *w) {
+    w->items = w->inlineItems;
+    w->len = 0;
+    w->cap = DESTROY_INLINE_ITEMS;
+}
+static void work_dispose(DestroyWork *w) {
+    if (w->items && w->items != w->inlineItems) free(w->items);
+    w->items = NULL;
+    w->len = w->cap = 0;
+}
 
 volatile int p_locks_active = 0;
 
-static pthread_mutex_t valueMutex = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-static pthread_mutex_t envMutex = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+/* Recursive mutexes are (re)created with a recursive attr in p_init,
+   before first use (P_LOCK is a no-op until the first spawn sets
+   p_locks_active). PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP is glibc-only,
+   and winpthreads has no static recursive initializer, so plain static
+   initializers + p_init init keeps Linux, macOS and Windows working. */
+static pthread_mutex_t valueMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t envMutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t printMutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t taskMutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t extensionMutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t gcMutex = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+static pthread_mutex_t gcMutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t threadMutex = PTHREAD_MUTEX_INITIALIZER;
 #define P_LOCK(m) do { if (p_locks_active) pthread_mutex_lock(&(m)); } while (0)
 #define P_UNLOCK(m) do { if (p_locks_active) pthread_mutex_unlock(&(m)); } while (0)
@@ -105,14 +185,14 @@ static ThreadState *threadStates;
 static ThreadState mainThreadState;
 static _Thread_local ThreadState *t_state;
 static _Thread_local int insideTask;
-static long activeTasks; /* worker threads not yet exited */
+static long activeTasks; /* tasks submitted but not yet finished */
 
 /* ---------- GC state ---------- */
 static PValue *gcValues;
 static PEnv *gcEnvs;
 static PCell *gcCells;
 static long gcAllocSinceCollect;
-static long gcThreshold = 400000;
+static long gcTracked; /* live GC-tracked objects; sweep pacing heuristic only */
 static int gcCollecting;
 static long gcCollections;
 static long gcCollectedValues, gcCollectedEnvs, gcCollectedCells;
@@ -151,7 +231,7 @@ static char *copy_cstr(const char *s) {
 static int value_is_gc(PValue *v) {
     if (!v) return 0;
     switch (v->tag) {
-        case V_LIST: case V_MAP: case V_FUNCTION: case V_TASK: case V_REF: return 1;
+        case V_LIST: case V_MAP: case V_FUNCTION: case V_TASK: case V_REF: case V_MODULE: return 1;
         default: return 0;
     }
 }
@@ -165,10 +245,25 @@ static void gc_maybe(void);
 static void gc_collect(int all);
 static PValue *own(PValue *v);
 static PValue *env_get_borrowed(PEnv *env, const char *name);
+/* Metatable hooks (implementation in the metatables section below): */
+struct PMeta {
+    PValue *hooks[P_META_COUNT];
+    int inString; /* reentrancy guard for the onString hook */
+};
+static PValue *meta_hook_of(PValue *v, int hook);
+static PValue *meta_invoke(PValue *hook, PValue **argv, long argc);
+static PValue *meta_string_or_null(PValue *v);
+static PValue *meta_invoke_guarded(PValue *map, int hook, PValue **argv, long argc);
+static int meta_registrar_id(const char *name);
+static PValue *meta_make_registrar(PValue *map, int hook);
+static int meta_has_write_hooks(PValue *v);
+static void meta_map_set(PValue *c, PValue *key, PValue *value);
+static PValue *map_delete_entry(PValue *m, PValue *key);
 static PValue *cell_get_borrowed(PCell *cell);
 static void map_set_value(PValue *m, PValue *key, PValue *value);
 static void raise_value_owned(PValue *error);
 static void raise_error(long type, const char *message);
+static void check_not_frozen(PValue *v);
 static void string_append_raw(PValue *s, const char *data, long len);
 static long string_size(PValue *v);
 static const char *string_data(PValue *v);
@@ -177,7 +272,32 @@ static PValue *raw_string_len(const char *s, long len);
 static PValue *raw_string(const char *s);
 static PValue *raw_list(void);
 static PValue *raw_map(void);
-static PValue *raw_function(PFunction fn, PEnv *env, const char *referenceFlags, long paramCount);
+static PValue *raw_function(PFunction fn, PEnv *env, const char *referenceFlags, long paramCount, long kind);
+static PValue *module_get_fresh(PValue *c, const char *key);
+static PValue *module_find_borrowed(PValue *c, const char *key);
+static void module_set(PValue *c, const char *key, PValue *value);
+static PValue *module_no_export(PValue *c, const char *key);
+static const char *module_display_name(PValue *v);
+typedef struct ModuleEntry ModuleEntry;
+struct ModuleEntry {
+    char *key;
+    char *display;
+    PFunction initFn;
+    char *exportsCsv;
+    int isNative;
+    int isShared;
+    char *sharedPath;
+    char *sharedSymbol;
+    void *sharedHandle;
+    int state; /* 0 = new, 1 = loading, 2 = loaded */
+    PEnv *moduleEnv;
+    PEnv *exportsEnv;
+    PValue *value;
+    PValue *initResult;
+    ModuleEntry *next;
+};
+static ModuleEntry *moduleList;
+static pthread_mutex_t moduleMutex = PTHREAD_MUTEX_INITIALIZER; /* serializes module_load */
 typedef struct CopyMemo CopyMemo;
 struct PStringBuilder;
 extern void p_string_builder_free(struct PStringBuilder *b);
@@ -185,6 +305,8 @@ static PValue *copy_impl(PValue *value, CopyMemo *memo);
 static PValue *index_fresh(PValue *c, PValue *key);
 static PValue *list_get_fresh(PValue *l, long long i);
 static void list_promote(PValue *list);
+static long long list_load_int(PValue *list, size_t idx);
+static double list_load_float(PValue *list, size_t idx);
 static void list_remove_at(PValue *l, long long index);
 static Entry *map_find_key(PValue *m, PValue *key);
 static Entry *map_find_string(PValue *m, const char *key);
@@ -237,7 +359,9 @@ static void thread_state_register_worker(ThreadState *st) {
     threadStates = st;
     pthread_mutex_unlock(&threadMutex);
 }
+static void pools_drain(void); /* defined with the object pools below */
 static void thread_state_unregister(ThreadState *st) {
+    pools_drain(); /* worker-local pooled objects die with the thread */
     pthread_mutex_lock(&threadMutex);
     ThreadState **link = &threadStates;
     while (*link && *link != st) link = &(*link)->next;
@@ -299,56 +423,230 @@ void p_pop(long mark) { pop_to(mark, 1); }
 /* ---------- GC bookkeeping ---------- */
 static void gc_link_value(PValue *v) {
     if (!value_is_gc(v)) return;
+    P_LOCK(gcMutex);
     v->gcTracked = 1;
     v->gcPrev = NULL;
     v->gcNext = gcValues;
     if (gcValues) gcValues->gcPrev = v;
     gcValues = v;
+    gcTracked++;
     gcAllocSinceCollect++;
+    P_UNLOCK(gcMutex);
 }
 static void gc_unlink_value(PValue *v) {
     if (!v->gcTracked) return;
+    P_LOCK(gcMutex);
     if (v->gcPrev) v->gcPrev->gcNext = v->gcNext;
     else if (gcValues == v) gcValues = v->gcNext;
     if (v->gcNext) v->gcNext->gcPrev = v->gcPrev;
     v->gcPrev = v->gcNext = NULL;
     v->gcTracked = 0;
+    gcTracked--;
+    P_UNLOCK(gcMutex);
 }
 static void gc_link_env(PEnv *e) {
+    P_LOCK(gcMutex);
     e->gcTracked = 1;
     e->gcPrev = NULL;
     e->gcNext = gcEnvs;
     if (gcEnvs) gcEnvs->gcPrev = e;
     gcEnvs = e;
+    gcTracked++;
     gcAllocSinceCollect++;
+    P_UNLOCK(gcMutex);
 }
 static void gc_unlink_env(PEnv *e) {
     if (!e->gcTracked) return;
+    P_LOCK(gcMutex);
     if (e->gcPrev) e->gcPrev->gcNext = e->gcNext;
     else if (gcEnvs == e) gcEnvs = e->gcNext;
     if (e->gcNext) e->gcNext->gcPrev = e->gcPrev;
     e->gcPrev = e->gcNext = NULL;
     e->gcTracked = 0;
+    gcTracked--;
+    P_UNLOCK(gcMutex);
 }
 static void gc_link_cell(PCell *c) {
+    P_LOCK(gcMutex);
     c->gcTracked = 1;
     c->gcPrev = NULL;
     c->gcNext = gcCells;
     if (gcCells) gcCells->gcPrev = c;
     gcCells = c;
+    gcTracked++;
     gcAllocSinceCollect++;
+    P_UNLOCK(gcMutex);
 }
 static void gc_unlink_cell(PCell *c) {
     if (!c->gcTracked) return;
+    P_LOCK(gcMutex);
     if (c->gcPrev) c->gcPrev->gcNext = c->gcNext;
     else if (gcCells == c) gcCells = c->gcNext;
     if (c->gcNext) c->gcNext->gcPrev = c->gcPrev;
     c->gcPrev = c->gcNext = NULL;
     c->gcTracked = 0;
+    gcTracked--;
+    P_UNLOCK(gcMutex);
+}
+
+/* ---------- fixed-size object pools (slabs) ----------
+   Frame churn (a PEnv plus binding cells/entries per call, a boxed PValue
+   per arithmetic result, an Entry per map insertion) otherwise pays a
+   malloc/free pair for every short-lived object. Objects are carved from
+   32 KiB slabs (one header + fixed-size slots) on the thread that needs
+   them and recycled through thread-local freelists, zeroed on return,
+   re-linked/populated exactly like fresh calloc memory on reuse. A slab
+   is released wholesale when every slot is back on its owner thread's
+   freelist; frees by other threads go to the slab's atomic return stack
+   and are drained by the owner. Slabs still live at thread exit move to
+   a global orphan list freed at shutdown. Pool links reuse the gcNext
+   (values/envs/cells) or next (entries) field, dead once unlinked. */
+/* Slab allocations need 32 KiB alignment; posix_memalign is unavailable
+   in the Windows CRT, where _aligned_malloc/_aligned_free are used. */
+static void *piskra_aligned_alloc(size_t alignment, size_t size) {
+#if defined(_WIN32)
+    return _aligned_malloc(size, alignment);
+#else
+    void *p = NULL;
+    if (posix_memalign(&p, alignment, size) != 0) return NULL;
+    return p;
+#endif
+}
+static void piskra_aligned_free(void *p) {
+#if defined(_WIN32)
+    _aligned_free(p);
+#else
+    free(p);
+#endif
+}
+typedef struct SlabHdr {
+    long onFree;               /* slots currently on the owner's freelist */
+    void *owner;               /* owning ThreadState*, NULL once orphaned */
+    void *retHead;             /* atomic return stack for foreign frees */
+    struct SlabHdr *next;      /* owner registry / orphan list link */
+} SlabHdr;
+#define SLAB_BYTES 32768
+static pthread_mutex_t slabOrphanMutex = PTHREAD_MUTEX_INITIALIZER;
+#define SLAB_OF(ptr) ((SlabHdr *)((uintptr_t)(ptr) & ~(uintptr_t)(SLAB_BYTES - 1)))
+#define DEFINE_SLAB_POOL(TYPE, LINK, SING, PLUR, POISON) \
+    static _Thread_local TYPE *pool##PLUR; \
+    static _Thread_local long pool##PLUR##N; \
+    static _Thread_local SlabHdr *slab##PLUR; \
+    static SlabHdr *orphan##PLUR; \
+    enum { SLAB_SLOTS_##PLUR = (SLAB_BYTES - (int)sizeof(SlabHdr)) / (int)sizeof(TYPE) }; \
+    static void slab_release_##PLUR(SlabHdr *h) { \
+        TYPE **link = &pool##PLUR; \
+        while (*link) { \
+            TYPE *cur = *link; \
+            if ((uintptr_t)cur >= (uintptr_t)h && (uintptr_t)cur < (uintptr_t)h + SLAB_BYTES) { *link = cur->LINK; pool##PLUR##N--; } \
+            else link = &cur->LINK; \
+        } \
+        SlabHdr **reg = &slab##PLUR; \
+        while (*reg && *reg != h) reg = &(*reg)->next; \
+        if (*reg) *reg = h->next; \
+        piskra_aligned_free(h); \
+    } \
+    static int slab_drain_##PLUR(SlabHdr *h) { \
+        TYPE *chain = (TYPE *)__atomic_exchange_n((TYPE **)&h->retHead, NULL, __ATOMIC_ACQ_REL); \
+        if (!chain) return 0; \
+        long n = 0; \
+        TYPE *tail = chain; \
+        for (TYPE *c = chain; c; c = c->LINK) { n++; tail = c; } \
+        h->onFree += n; \
+        if (h->onFree >= SLAB_SLOTS_##PLUR) { slab_release_##PLUR(h); return 1; } \
+        tail->LINK = pool##PLUR; \
+        pool##PLUR = chain; \
+        pool##PLUR##N += n; \
+        return 0; \
+    } \
+    static TYPE *pool_get_##SING(void) { \
+        TYPE *v = pool##PLUR; \
+        if (!v) { \
+            for (SlabHdr *h = slab##PLUR; h && !v;) { SlabHdr *next = h->next; slab_drain_##PLUR(h); h = next; } \
+            v = pool##PLUR; \
+        } \
+        if (!v) { \
+            void *base = NULL; \
+            base = piskra_aligned_alloc(SLAB_BYTES, SLAB_BYTES); \
+            if (!base) { \
+                fprintf(stderr, "piskra: Memory: out of memory\n"); fflush(stderr); _exit(1); \
+            } \
+            memset(base, 0, SLAB_BYTES); \
+            SlabHdr *h = (SlabHdr *)base; \
+            h->onFree = 0; \
+            h->owner = thread_state(); \
+            h->retHead = NULL; \
+            h->next = slab##PLUR; \
+            slab##PLUR = h; \
+            TYPE *objs = (TYPE *)((char *)base + sizeof(SlabHdr)); \
+            for (long i = 0; i < SLAB_SLOTS_##PLUR; i++) { objs[i].LINK = pool##PLUR; pool##PLUR = &objs[i]; pool##PLUR##N++; } \
+            profile_add(&profAllocCalls, 1); profile_add(&profAllocBytes, SLAB_BYTES); \
+            v = pool##PLUR; \
+        } \
+        pool##PLUR = v->LINK; \
+        pool##PLUR##N--; \
+        SLAB_OF(v)->onFree--; \
+        return v; \
+    } \
+    static void pool_put_##SING(TYPE *v) { \
+        SlabHdr *h = SLAB_OF(v); \
+        memset(v, 0, sizeof(TYPE)); \
+        POISON; \
+        if (h->owner != thread_state()) { \
+            TYPE *head; \
+            do { head = (TYPE *)h->retHead; v->LINK = head; } \
+            while (!__atomic_compare_exchange_n((TYPE **)&h->retHead, &head, v, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)); \
+            return; \
+        } \
+        v->LINK = pool##PLUR; \
+        pool##PLUR = v; \
+        pool##PLUR##N++; \
+        if (++h->onFree >= SLAB_SLOTS_##PLUR) slab_release_##PLUR(h); \
+    } \
+    static void pool_drain_##PLUR(void) { \
+        pool##PLUR = NULL; \
+        pool##PLUR##N = 0; \
+        SlabHdr *h = slab##PLUR; \
+        slab##PLUR = NULL; \
+        while (h) { \
+            SlabHdr *next = h->next; \
+            if (!slab_drain_##PLUR(h)) { \
+                h->owner = NULL; \
+                pthread_mutex_lock(&slabOrphanMutex); \
+                h->next = orphan##PLUR; \
+                orphan##PLUR = h; \
+                pthread_mutex_unlock(&slabOrphanMutex); \
+            } \
+            h = next; \
+        } \
+    } \
+    static void slab_free_orphans_##PLUR(void) { \
+        SlabHdr *h = orphan##PLUR; \
+        orphan##PLUR = NULL; \
+        while (h) { SlabHdr *next = h->next; piskra_aligned_free(h); h = next; } \
+    }
+DEFINE_SLAB_POOL(PValue, gcNext, value, Values, v->rc = -999)
+DEFINE_SLAB_POOL(PEnv, gcNext, env, Envs, v->rc = -999)
+DEFINE_SLAB_POOL(PCell, gcNext, cell, Cells, v->rc = -999)
+DEFINE_SLAB_POOL(EnvEntry, next, entry, Entries, (void)0)
+DEFINE_SLAB_POOL(Entry, next, mapentry, MapEntries, (void)0)
+static void pools_drain(void) {
+    pool_drain_Values();
+    pool_drain_Envs();
+    pool_drain_Cells();
+    pool_drain_Entries();
+    pool_drain_MapEntries();
+}
+static void slabs_free_orphans(void) {
+    slab_free_orphans_Values();
+    slab_free_orphans_Envs();
+    slab_free_orphans_Cells();
+    slab_free_orphans_Entries();
+    slab_free_orphans_MapEntries();
 }
 
 static PValue *new_value(VTag tag) {
-    PValue *v = (PValue *)xcalloc(1, sizeof(PValue));
+    PValue *v = pool_get_value();
     v->tag = tag;
     v->rc = 1;
     gc_link_value(v);
@@ -362,13 +660,13 @@ PValue *p_retain(PValue *value) {
     return value;
 }
 static PEnv *retain_env(PEnv *env) {
-    if (!env) return env;
+    if (!env || env->rc < 0) return env;
     if (p_locks_active) __atomic_add_fetch(&env->rc, 1, __ATOMIC_RELAXED);
     else env->rc++;
     return env;
 }
 static PCell *retain_cell(PCell *cell) {
-    if (!cell) return cell;
+    if (!cell || cell->rc < 0) return cell;
     if (p_locks_active) __atomic_add_fetch(&cell->rc, 1, __ATOMIC_RELAXED);
     else cell->rc++;
     return cell;
@@ -376,8 +674,15 @@ static PCell *retain_cell(PCell *cell) {
 
 static void work_push(DestroyWork *w, int kind, void *ptr) {
     if (w->len == w->cap) {
-        w->cap = w->cap ? w->cap * 2 : 32;
-        w->items = (DestroyItem *)xrealloc(w->items, w->cap * sizeof(DestroyItem));
+        size_t newCap = w->cap ? w->cap * 2 : DESTROY_INLINE_ITEMS;
+        if (w->items == w->inlineItems) {
+            DestroyItem *grown = (DestroyItem *)xmalloc(newCap * sizeof(DestroyItem));
+            if (w->len) memcpy(grown, w->items, w->len * sizeof(DestroyItem));
+            w->items = grown;
+        } else {
+            w->items = (DestroyItem *)xrealloc(w->items, newCap * sizeof(DestroyItem));
+        }
+        w->cap = newCap;
     }
     w->items[w->len].kind = kind;
     w->items[w->len].ptr = ptr;
@@ -392,7 +697,7 @@ static void release_value_into(PValue *v, DestroyWork *w) {
     else if (old < 0) { fprintf(stderr, "piskra: Memory: reference count underflow\n"); abort(); }
 }
 static void release_env_into(PEnv *env, DestroyWork *w) {
-    if (!env || env->gcGone) return;
+    if (!env || env->rc < 0 || env->gcGone) return;
     long old;
     if (p_locks_active) old = __atomic_sub_fetch(&env->rc, 1, __ATOMIC_ACQ_REL);
     else old = --env->rc;
@@ -400,7 +705,7 @@ static void release_env_into(PEnv *env, DestroyWork *w) {
     else if (old < 0) { fprintf(stderr, "piskra: Memory: environment reference underflow\n"); abort(); }
 }
 static void release_cell_into(PCell *cell, DestroyWork *w) {
-    if (!cell || cell->gcGone) return;
+    if (!cell || cell->rc < 0 || cell->gcGone) return;
     long old;
     if (p_locks_active) old = __atomic_sub_fetch(&cell->rc, 1, __ATOMIC_ACQ_REL);
     else old = --cell->rc;
@@ -409,12 +714,18 @@ static void release_cell_into(PCell *cell, DestroyWork *w) {
 }
 
 static void free_value_payload(PValue *v, DestroyWork *w) {
+    if (v->meta) {
+        for (int i = 0; i < P_META_COUNT; i++)
+            if (v->meta->hooks[i]) release_value_into(v->meta->hooks[i], w);
+        free(v->meta);
+        v->meta = NULL;
+    }
     switch (v->tag) {
         case V_STRING:
             free(v->as.string.data);
             break;
         case V_LIST:
-            if (v->as.list.integerOnly) {
+            if (v->as.list.storageKind) {
                 free(v->as.list.intItems);
             } else {
                 for (size_t i = 0; i < v->as.list.len; i++)
@@ -428,14 +739,20 @@ static void free_value_payload(PValue *v, DestroyWork *w) {
                 Entry *next = e->next;
                 release_value_into(e->keyValue, w);
                 release_value_into(e->value, w);
-                free(e);
+                pool_put_mapentry(e);
                 e = next;
             }
+            free(v->mapBuckets);
+            v->mapBuckets = NULL;
+            v->mapBucketCount = 0;
             if (v->as.map.viewEnv) release_env_into(v->as.map.viewEnv, w);
             break;
         }
         case V_FUNCTION:
             release_env_into(v->as.function.env, w);
+            break;
+        case V_MODULE:
+            release_env_into(v->as.module.exports, w);
             break;
         case V_REF:
             release_cell_into(v->as.reference.cell, w);
@@ -449,12 +766,15 @@ static void free_env_payload(PEnv *env, DestroyWork *w) {
         EnvEntry *next = e->next;
         if (e->ownsKey) free(e->key);
         release_cell_into(e->cell, w);
-        free(e);
+        pool_put_entry(e);
         e = next;
     }
     release_env_into(env->parent, w);
 }
 static void free_cell_payload(PCell *cell, DestroyWork *w) {
+    free(cell->initName);
+    cell->initName = NULL;
+    cell->initPending = 0;
     release_value_into(cell->value, w);
 }
 static void process_destroy_work(DestroyWork *w) {
@@ -464,17 +784,17 @@ static void process_destroy_work(DestroyWork *w) {
             PValue *v = (PValue *)item.ptr;
             gc_unlink_value(v);
             free_value_payload(v, w);
-            free(v);
+            pool_put_value(v);
         } else if (item.kind == 1) {
             PEnv *env = (PEnv *)item.ptr;
             gc_unlink_env(env);
             free_env_payload(env, w);
-            free(env);
+            pool_put_env(env);
         } else {
             PCell *cell = (PCell *)item.ptr;
             gc_unlink_cell(cell);
             free_cell_payload(cell, w);
-            free(cell);
+            pool_put_cell(cell);
         }
     }
 }
@@ -488,13 +808,13 @@ void p_release(PValue *value) {
         if (old < 0) { fprintf(stderr, "piskra: Memory: reference count underflow\n"); abort(); }
         return;
     }
-    DestroyWork w = {0};
+    DestroyWork w; work_init(&w);
     work_push(&w, 0, value);
     process_destroy_work(&w);
-    free(w.items);
+    work_dispose(&w);
 }
 static void release_env_impl(PEnv *env) {
-    if (!env || env->gcGone) return;
+    if (!env || env->rc < 0 || env->gcGone) return;
     long old;
     if (p_locks_active) old = __atomic_sub_fetch(&env->rc, 1, __ATOMIC_ACQ_REL);
     else old = --env->rc;
@@ -502,13 +822,13 @@ static void release_env_impl(PEnv *env) {
         if (old < 0) { fprintf(stderr, "piskra: Memory: environment reference underflow\n"); abort(); }
         return;
     }
-    DestroyWork w = {0};
+    DestroyWork w; work_init(&w);
     work_push(&w, 1, env);
     process_destroy_work(&w);
-    free(w.items);
+    work_dispose(&w);
 }
 static void release_cell_impl(PCell *cell) {
-    if (!cell || cell->gcGone) return;
+    if (!cell || cell->rc < 0 || cell->gcGone) return;
     long old;
     if (p_locks_active) old = __atomic_sub_fetch(&cell->rc, 1, __ATOMIC_ACQ_REL);
     else old = --cell->rc;
@@ -516,15 +836,15 @@ static void release_cell_impl(PCell *cell) {
         if (old < 0) { fprintf(stderr, "piskra: Memory: cell reference underflow\n"); abort(); }
         return;
     }
-    DestroyWork w = {0};
+    DestroyWork w; work_init(&w);
     work_push(&w, 2, cell);
     process_destroy_work(&w);
-    free(w.items);
+    work_dispose(&w);
 }
 
 /* ============================ cells ============================ */
 static PCell *make_cell_untracked(void) {
-    PCell *c = (PCell *)xcalloc(1, sizeof(PCell));
+    PCell *c = pool_get_cell();
     c->rc = 1;
     c->value = p_nil();
     gc_link_cell(c);
@@ -537,11 +857,18 @@ PCell *p_cell_new(void) {
 }
 static PValue *cell_get_borrowed(PCell *cell) {
     if (!cell) return p_nil();
+    if (cell->initPending) {
+        char buf[1024];
+        snprintf(buf, sizeof buf, "binding '%s' accessed before initialization (cyclic import)",
+                 cell->initName ? cell->initName : "?");
+        raise_error(P_ERR_TYPE, buf);
+    }
     return cell->value ? cell->value : p_nil();
 }
 PValue *p_cell_get(PCell *cell) { return own(p_retain(cell_get_borrowed(cell))); }
 void p_cell_set(PCell *cell, PValue *value) {
     if (!cell) return;
+    if (cell->initPending) { cell->initPending = 0; free(cell->initName); cell->initName = NULL; }
     value = value ? value : p_nil();
     if (value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
     value = value ? value : p_nil();
@@ -565,7 +892,7 @@ static EnvEntry *env_find_local(PEnv *env, const char *name) {
     return NULL;
 }
 static EnvEntry *env_add(PEnv *env, const char *name, int ownsKey, PCell *cell) {
-    EnvEntry *e = (EnvEntry *)xcalloc(1, sizeof(EnvEntry));
+    EnvEntry *e = pool_get_entry();
     e->key = ownsKey ? copy_cstr(name) : (char *)name;
     e->ownsKey = ownsKey;
     e->cell = cell;
@@ -578,7 +905,7 @@ PEnv *p_env_root(PEnv *env) {
     return env;
 }
 PEnv *p_env_new(PEnv *parent) {
-    PEnv *env = (PEnv *)xcalloc(1, sizeof(PEnv));
+    PEnv *env = pool_get_env();
     env->rc = 1;
     env->parent = retain_env(parent);
     gc_link_env(env);
@@ -597,7 +924,7 @@ void p_env_reset_iteration(PEnv *env, const char *keepFirst, const char *keepSec
         *link = item->next;
         if (item->ownsKey) free(item->key);
         release_cell_impl(item->cell);
-        free(item);
+        pool_put_entry(item);
     }
     P_UNLOCK(envMutex);
 }
@@ -620,7 +947,7 @@ void p_env_bind_iter(PEnv *env, PValue *sequence, long long index, const char *f
         *link = item->next;
         if (item->ownsKey) free(item->key);
         release_cell_impl(item->cell);
-        free(item);
+        pool_put_entry(item);
     }
     const char *names[2] = { first, second };
     PValue *values[2] = { firstValue, secondValue };
@@ -864,6 +1191,7 @@ static void string_append_raw(PValue *s, const char *data, long len) {
    the shared string object, so every alias observes the same content. */
 void p_string_append_inplace(PValue *s, PValue *text) {
     if (!s || s->tag != V_STRING) return;
+    check_not_frozen(s);
     PValue *t = text && text->tag == V_REF ? cell_get_borrowed(text->as.reference.cell) : text;
     if (t == s) return;
     PValue *piece = to_string_fresh(t);
@@ -922,25 +1250,26 @@ PValue *p_string_builder_value(PStringBuilder *b) {
 /* ============================ containers ============================ */
 PValue *raw_list(void) {
     PValue *v = new_value(V_LIST);
-    v->as.list.integerOnly = 1;
+    v->as.list.storageKind = 1;
     v->as.list.width = 0;
     return v;
 }
 PValue *raw_map(void) { return new_value(V_MAP); }
 PValue *p_list(void) { return own(raw_list()); }
 PValue *p_map(void) { return own(raw_map()); }
-PValue *raw_function(PFunction fn, PEnv *env, const char *referenceFlags, long paramCount) {
+PValue *raw_function(PFunction fn, PEnv *env, const char *referenceFlags, long paramCount, long kind) {
     PValue *v = new_value(V_FUNCTION);
     v->as.function.call = fn;
     v->as.function.env = retain_env(env);
     v->as.function.referenceFlags = referenceFlags;
     v->as.function.paramCount = paramCount;
     v->as.function.copyArgs = 0; /* arguments are shared references; no implicit copy */
+    v->as.function.kind = (int)kind;
     return v;
 }
-PValue *p_function(PFunction fn, PEnv *env, const char *referenceFlags, long paramCount, long copyArgs) {
+PValue *p_function(PFunction fn, PEnv *env, const char *referenceFlags, long paramCount, long copyArgs, long kind) {
     (void)copyArgs;
-    return own(raw_function(fn, env, referenceFlags, paramCount));
+    return own(raw_function(fn, env, referenceFlags, paramCount, kind));
 }
 
 /* ============================ conversion helpers ============================ */
@@ -986,9 +1315,17 @@ static PValue *to_string_fresh(PValue *v) {
         case V_FLOAT: snprintf(buf, sizeof buf, "%.15g", v->as.real); return raw_string(buf);
         case V_BOOL: return raw_string(v->as.boolean ? "true" : "false");
         case V_LIST: return raw_string("<list>");
-        case V_MAP: return raw_string("<map>");
+        case V_MAP: {
+            PValue *s = meta_string_or_null(v);
+            return s ? s : raw_string("<map>");
+        }
         case V_FUNCTION: return raw_string("<function>");
         case V_TASK: return raw_string("<task>");
+        case V_MODULE: {
+            const char *disp = module_display_name(v);
+            if (disp && *disp) { snprintf(buf, sizeof buf, "<module %s>", disp); return raw_string(buf); }
+            return raw_string("<module>");
+        }
         case V_REF: return to_string_fresh(cell_get_borrowed(v->as.reference.cell));
         default: return raw_string("nil");
     }
@@ -1017,22 +1354,43 @@ static PValue *add_impl(PValue *a, PValue *b) {
     if ((a && a->tag == V_FLOAT) || (b && b->tag == V_FLOAT)) return p_float(number(a) + number(b));
     return raw_int(integer(a) + integer(b));
 }
-PValue *p_add(PValue *a, PValue *b) { return own(add_impl(a, b)); }
+/* Binary-operator hook: left operand's hook wins, then the right's (with
+   self always the hooked map). Returns an owned result or NULL. */
+static PValue *meta_arith(int hook, PValue *a, PValue *b) {
+    PValue *x = a ? p_deref(a) : NULL, *y = b ? p_deref(b) : NULL;
+    PValue *h = meta_hook_of(x, hook);
+    if (h) { PValue *args[2] = {x, y}; return own(meta_invoke(h, args, 2)); }
+    h = meta_hook_of(y, hook);
+    if (h) { PValue *args[2] = {y, x}; return own(meta_invoke(h, args, 2)); }
+    return NULL;
+}
+PValue *p_add(PValue *a, PValue *b) {
+    PValue *r = meta_arith(P_META_ADD, a, b);
+    return r ? r : own(add_impl(a, b));
+}
 PValue *p_sub(PValue *a, PValue *b) {
+    PValue *r = meta_arith(P_META_SUBTRACT, a, b);
+    if (r) return r;
     if ((a && a->tag == V_FLOAT) || (b && b->tag == V_FLOAT)) return p_float(number(a) - number(b));
     return own(raw_int(integer(a) - integer(b)));
 }
 PValue *p_mul(PValue *a, PValue *b) {
+    PValue *r = meta_arith(P_META_MULTIPLY, a, b);
+    if (r) return r;
     if ((a && a->tag == V_FLOAT) || (b && b->tag == V_FLOAT)) return p_float(number(a) * number(b));
     return own(raw_int(integer(a) * integer(b)));
 }
 PValue *p_div(PValue *a, PValue *b) {
+    PValue *r = meta_arith(P_META_DIVIDE, a, b);
+    if (r) return r;
     double d = number(b);
     if (d == 0) { raise_error(P_ERR_MATH, "division by zero"); return p_nil(); }
     if (a && b && a->tag == V_INT && b->tag == V_INT) return own(raw_int(a->as.integer / b->as.integer));
     return own(p_float(number(a) / d));
 }
 PValue *p_mod(PValue *a, PValue *b) {
+    PValue *r = meta_arith(P_META_MODULO, a, b);
+    if (r) return r;
     long long d = integer(b);
     if (!d) { raise_error(P_ERR_MATH, "modulo by zero"); return p_nil(); }
     return own(raw_int(integer(a) % d));
@@ -1059,11 +1417,149 @@ PValue *p_shift_right(PValue *a, PValue *b) {
     return own(raw_int(integer(a) >> n));
 }
 
+/* Structural equality for lists/maps, computed iteratively with an
+   explicit worklist. Pairs already being compared are remembered, so
+   cyclic structures terminate (coinductive semantics: a pair assumed equal
+   while its children are checked) and shared substructures are compared
+   only once. Scalars keep their fast paths in equal() below and never
+   reach this function. */
+typedef struct { PValue *a, *b; } EqPair;
+typedef struct {
+    EqPair *todo; size_t todoLen, todoCap;
+    EqPair *seen; size_t seenLen, seenCap;
+} EqWork;
+static void eq_push(EqWork *w, PValue *a, PValue *b) {
+    for (size_t i = 0; i < w->seenLen; i++)
+        if (w->seen[i].a == a && w->seen[i].b == b) return;
+    if (w->seenLen == w->seenCap) {
+        w->seenCap = w->seenCap ? w->seenCap * 2 : 16;
+        w->seen = (EqPair *)xrealloc(w->seen, w->seenCap * sizeof(EqPair));
+    }
+    w->seen[w->seenLen].a = a; w->seen[w->seenLen].b = b; w->seenLen++;
+    if (w->todoLen == w->todoCap) {
+        w->todoCap = w->todoCap ? w->todoCap * 2 : 16;
+        w->todo = (EqPair *)xrealloc(w->todo, w->todoCap * sizeof(EqPair));
+    }
+    w->todo[w->todoLen].a = a; w->todo[w->todoLen].b = b; w->todoLen++;
+}
+static PValue *eq_deref(PValue *v) {
+    if (v && v->tag == V_REF) v = cell_get_borrowed(v->as.reference.cell);
+    return v ? v : p_nil();
+}
+/* Compare a raw integer (from a packed integer-only list) with a boxed
+   value under the usual numeric equality rules. */
+static int eq_int_vs_value(long long raw, PValue *v) {
+    v = eq_deref(v);
+    if (v->tag == V_INT) return v->as.integer == raw;
+    if (v->tag == V_FLOAT) return (double)raw == v->as.real;
+    return 0;
+}
+static int eq_packed_value(PValue *list,size_t idx,PValue *v) {
+    v=eq_deref(v);
+    switch(list->as.list.storageKind) {
+        case P_LIST_INT:return eq_int_vs_value(list_load_int(list,idx),v);
+        case P_LIST_BOOL:return v->tag==V_BOOL&&v->as.boolean==(list_load_int(list,idx)!=0);
+        case P_LIST_FLOAT:return (v->tag==V_INT||v->tag==V_FLOAT)&&list_load_float(list,idx)==number(v);
+        default:return 0;
+    }
+}
+static int eq_packed_pair(PValue *a,size_t ai,PValue *b,size_t bi) {
+    int ak=a->as.list.storageKind,bk=b->as.list.storageKind;
+    if(ak==P_LIST_BOOL||bk==P_LIST_BOOL)return ak==P_LIST_BOOL&&bk==P_LIST_BOOL&&list_load_int(a,ai)==list_load_int(b,bi);
+    double av=ak==P_LIST_FLOAT?list_load_float(a,ai):(double)list_load_int(a,ai);
+    double bv=bk==P_LIST_FLOAT?list_load_float(b,bi):(double)list_load_int(b,bi);
+    return av==bv;
+}
+static int structural_equal(PValue *a, PValue *b) {
+    EqWork w;
+    memset(&w, 0, sizeof(w));
+    int result = 1;
+    eq_push(&w, a, b);
+    while (w.todoLen && result) {
+        EqPair cur = w.todo[--w.todoLen];
+        PValue *x = eq_deref(cur.a), *y = eq_deref(cur.b);
+        if (x == y) continue;
+        if ((x->tag == V_INT || x->tag == V_FLOAT) && (y->tag == V_INT || y->tag == V_FLOAT)) {
+            if (number(x) != number(y)) result = 0;
+            continue;
+        }
+        if (x->tag != y->tag) { result = 0; break; }
+        switch (x->tag) {
+            case V_STRING:
+                if (x->as.string.len != y->as.string.len ||
+                    memcmp(x->as.string.data, y->as.string.data, (size_t)x->as.string.len) != 0) result = 0;
+                break;
+            case V_BOOL:
+                if (x->as.boolean != y->as.boolean) result = 0;
+                break;
+            case V_NIL:
+                break;
+            case V_LIST: {
+                if (x->as.list.len != y->as.list.len) { result = 0; break; }
+                for (size_t i = 0; i < x->as.list.len && result; i++) {
+                    int xPacked=x->as.list.storageKind, yPacked=y->as.list.storageKind;
+                    if(xPacked&&yPacked) { if(!eq_packed_pair(x,i,y,i))result=0; }
+                    else if(xPacked) { if(!eq_packed_value(x,i,y->as.list.items[i]))result=0; }
+                    else if(yPacked) { if(!eq_packed_value(y,i,x->as.list.items[i]))result=0; }
+                    else eq_push(&w,x->as.list.items[i],y->as.list.items[i]);
+                }
+                break;
+            }
+            case V_MAP: {
+                long long nx = x->as.map.viewEnv ? env_visible_count(x->as.map.viewEnv)
+                                                  : (long long)x->as.map.len;
+                long long ny = y->as.map.viewEnv ? env_visible_count(y->as.map.viewEnv)
+                                                  : (long long)y->as.map.len;
+                if (nx != ny) { result = 0; break; }
+                if (!x->as.map.viewEnv && !y->as.map.viewEnv) {
+                    for (Entry *e = x->as.map.first; e && result; e = e->next) {
+                        Entry *f = map_find_key(y, e->keyValue);
+                        if (!f) result = 0;
+                        else eq_push(&w, e->value, f->value);
+                    }
+                } else if (!x->as.map.viewEnv) {
+                    /* Plain x against a globals view y: env keys are strings. */
+                    for (Entry *e = x->as.map.first; e && result; e = e->next) {
+                        PValue *kv = eq_deref(e->keyValue);
+                        if (kv->tag != V_STRING) { result = 0; break; }
+                        PValue *yv = env_get_borrowed(y->as.map.viewEnv, string_data(kv));
+                        if (!yv) result = 0;
+                        else eq_push(&w, e->value, yv);
+                    }
+                } else {
+                    for (long long i = 0; i < nx && result; i++) {
+                        EnvEntry *ee = env_visible_entry(x->as.map.viewEnv, i);
+                        if (!ee) continue;
+                        PValue *xv = env_get_borrowed(x->as.map.viewEnv, ee->key);
+                        PValue *yv;
+                        if (y->as.map.viewEnv) {
+                            yv = env_get_borrowed(y->as.map.viewEnv, ee->key);
+                        } else {
+                            Entry *f = map_find_string(y, ee->key);
+                            yv = f ? f->value : NULL;
+                        }
+                        if (!yv) result = 0;
+                        else eq_push(&w, xv, yv);
+                    }
+                }
+                break;
+            }
+            default:
+                result = 0; /* functions/tasks: identity only (handled above) */
+                break;
+        }
+    }
+    free(w.todo);
+    free(w.seen);
+    return result;
+}
 static int equal(PValue *a, PValue *b) {
     if (!a) a = p_nil();
     if (!b) b = p_nil();
     if (a->tag == V_REF) a = cell_get_borrowed(a->as.reference.cell);
     if (b->tag == V_REF) b = cell_get_borrowed(b->as.reference.cell);
+    if (!a) a = p_nil();
+    if (!b) b = p_nil();
     if (a == b) return 1;
     if ((a->tag == V_INT || a->tag == V_FLOAT) && (b->tag == V_INT || b->tag == V_FLOAT))
         return number(a) == number(b);
@@ -1073,9 +1569,54 @@ static int equal(PValue *a, PValue *b) {
         return memcmp(a->as.string.data, b->as.string.data, (size_t)a->as.string.len) == 0;
     }
     if (a->tag == V_BOOL) return a->as.boolean == b->as.boolean;
+    if (a->tag == V_LIST || a->tag == V_MAP) return structural_equal(a, b);
+    if (a->tag == V_NIL) return 1;
+    return 0;
+}
+/* onCompare: *out receives (a < b) when either operand carries the hook. */
+static int meta_try_lt(PValue *a, PValue *b, int *out) {
+    PValue *h = meta_hook_of(a, P_META_COMPARE);
+    if (h) {
+        PValue *args[2] = {a, b};
+        PValue *r = meta_invoke(h, args, 2);
+        *out = p_truthy(r);
+        if (r && r->rc >= 0) p_release(r);
+        return 1;
+    }
+    h = meta_hook_of(b, P_META_COMPARE);
+    if (h) {
+        PValue *args[2] = {b, a};
+        PValue *r = meta_invoke(h, args, 2);
+        int t = p_truthy(r);
+        if (r && r->rc >= 0) p_release(r);
+        *out = !t;
+        return 1;
+    }
     return 0;
 }
 PValue *p_cmp(PValue *a, PValue *b, long op) {
+    {
+        PValue *aa = a ? p_deref(a) : NULL, *bb = b ? p_deref(b) : NULL;
+        if (op == 0 || op == 1) {
+            PValue *h = meta_hook_of(aa, P_META_EQUAL);
+            PValue *self = aa, *other = bb;
+            if (!h) { h = meta_hook_of(bb, P_META_EQUAL); self = bb; other = aa; }
+            if (h) {
+                PValue *args[2] = {self, other};
+                PValue *r = meta_invoke(h, args, 2);
+                int t = p_truthy(r);
+                if (r && r->rc >= 0) p_release(r);
+                return p_bool(op == 0 ? t : !t);
+            }
+        } else {
+            int lt = 0, handled = 0;
+            if (op == 2) handled = meta_try_lt(aa, bb, &lt);
+            else if (op == 4) handled = meta_try_lt(bb, aa, &lt);
+            else if (op == 3) { handled = meta_try_lt(bb, aa, &lt); lt = !lt; }
+            else if (op == 5) { handled = meta_try_lt(aa, bb, &lt); lt = !lt; }
+            if (handled) return p_bool(lt);
+        }
+    }
     int c = 0;
     if (a && a->tag == V_STRING && b && b->tag == V_STRING) c = strcmp(a->as.string.data, b->as.string.data);
     else {
@@ -1198,6 +1739,20 @@ void p_flow_take(long *status, PValue **value) {
     st->flowValue = NULL;
 }
 
+/* Invoke a function body directly, bypassing async/thread dispatch.
+   Trampolines (workers, fibers, try arms) use this: the task already
+   decided how the body runs; dispatching again would re-spawn it. */
+static PValue *call_body(PValue *fnValue, long argc, PValue **argv) {
+    PValue *fn = p_deref(fnValue);
+    if (!fn || fn->tag != V_FUNCTION || !fn->as.function.call) {
+        raise_error(P_ERR_TYPE, "attempt to call a non-function");
+        return p_nil();
+    }
+    if (argc < 0) { raise_error(P_ERR_TYPE, "invalid argument count"); return p_nil(); }
+    PValue *result = fn->as.function.call(fn->as.function.env, argc, argv);
+    return result ? result : p_nil();
+}
+
 /* Execute a callable under a fresh exception frame with resource-stack
    unwinding. Returns 0 on normal completion, 1 if an exception escaped.
    `*outResult` (optional) receives an OWNED result on success; `*outError`
@@ -1214,7 +1769,7 @@ static int call_guarded(PValue *fn, long argc, PValue **argv, PValue **outResult
     P_UNLOCK(threadMutex);
     st->excTop = &frame;
     if (setjmp(frame.env) == 0) {
-        PValue *r = p_call(fn, argc, argv);
+        PValue *r = call_body(fn, argc, argv);
         st->excTop = frame.prev;
         P_LOCK(threadMutex);
         excFrames = frame.next;
@@ -1229,6 +1784,7 @@ static int call_guarded(PValue *fn, long argc, PValue **argv, PValue **outResult
     excFrames = frame.next;
     P_UNLOCK(threadMutex);
     pop_to(frame.resMark, 0); /* release temporaries created inside the unwound call */
+    st->metaGuardLen = 0; /* unwound hooks are gone; never leave a map muted */
     if (outError) *outError = frame.error;
     else if (frame.error && frame.error->rc >= 0) p_release(frame.error);
     if (outResult) *outResult = p_nil();
@@ -1388,16 +1944,145 @@ PValue *p_error_types(void) {
 /* ============================ maps ============================ */
 /* Internal helpers here always return OWNED, UNREGISTERED references (or
    immortal singletons). Exported p_* entry points wrap them with own(). */
+/* ============================ map hashing ============================ */
+/* Insertion-ordered hash map: entries are chained through Entry.next in
+   insertion order (the iteration order, unchanged) and simultaneously
+   through Entry.hashNext in a power-of-two bucket table. Lookups hash the
+   key and scan a single bucket. The one hard invariant: equal keys hash
+   equal. Numerics hash through their double value (matching equal()'s
+   number() comparison, with -0.0 normalized); containers hash
+   structurally with a depth cap, which terminates on cyclic keys and is
+   still a pure function of the (possibly infinite) unfolding, so
+   coinductively equal keys hash equal. */
+static unsigned long long hash_mix(unsigned long long x) {
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27; x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return x;
+}
+static unsigned long long hash_number_value(double d) {
+    if (d == 0) d = 0; /* normalize -0.0 */
+    unsigned long long bits;
+    memcpy(&bits, &d, sizeof(bits));
+    return hash_mix(bits ^ 0x4E554DULL);
+}
+static unsigned long long hash_bytes(const char *data, long len) {
+    unsigned long long h = 1469598103934665603ULL; /* FNV-1a offset basis */
+    for (long i = 0; i < len; i++) { h ^= (unsigned char)data[i]; h *= 1099511628211ULL; }
+    return h ^ hash_mix((unsigned long long)len + 0x9E3779B97F4A7C15ULL);
+}
+#define VALUE_HASH_MAX_DEPTH 64
+static unsigned long long value_hash(PValue *v, int depth) {
+    if (!v) v = p_nil();
+    if (v->tag == V_REF) v = cell_get_borrowed(v->as.reference.cell);
+    if (!v) v = p_nil();
+    switch (v->tag) {
+        case V_INT: case V_FLOAT:
+            return hash_number_value(number(v));
+        case V_STRING:
+            return hash_bytes(string_data(v), string_size(v)) ^ 0x535452ULL;
+        case V_BOOL:
+            return hash_mix(v->as.boolean ? 0xB001ULL : 0xB002ULL);
+        case V_NIL:
+            return 0x1111ULL;
+        case V_LIST: {
+            unsigned long long h = hash_mix((unsigned long long)v->as.list.len ^ 0x1215ULL);
+            if (depth <= 0) return h;
+            if (v->as.list.storageKind) {
+                for (size_t i = 0; i < v->as.list.len; i++) {
+                    unsigned long long eh;
+                    if(v->as.list.storageKind==P_LIST_BOOL)eh=hash_mix(list_load_int(v,i)?0xB001ULL:0xB002ULL);
+                    else if(v->as.list.storageKind==P_LIST_FLOAT)eh=hash_number_value(list_load_float(v,i));
+                    else eh=hash_number_value((double)list_load_int(v,i));
+                    h=hash_mix(h^eh);
+                }
+            } else {
+                for (size_t i = 0; i < v->as.list.len; i++)
+                    h = hash_mix(h ^ value_hash(v->as.list.items[i], depth - 1));
+            }
+            return h;
+        }
+        case V_MAP: {
+            unsigned long long h;
+            if (v->as.map.viewEnv) {
+                long long n = env_visible_count(v->as.map.viewEnv);
+                h = hash_mix((unsigned long long)n ^ 0x4D4150ULL);
+                if (depth <= 0) return h;
+                for (long long i = 0; i < n; i++) {
+                    EnvEntry *e = env_visible_entry(v->as.map.viewEnv, i);
+                    if (!e) continue;
+                    unsigned long long eh = hash_bytes(e->key, (long)strlen(e->key)) ^
+                        hash_mix(value_hash(env_get_borrowed(v->as.map.viewEnv, e->key), depth - 1));
+                    h += eh; /* commutative: map equality ignores order */
+                }
+                return h;
+            }
+            h = hash_mix((unsigned long long)v->as.map.len ^ 0x4D4150ULL);
+            if (depth <= 0) return h;
+            for (Entry *e = v->as.map.first; e; e = e->next) {
+                unsigned long long eh = value_hash(e->keyValue, depth - 1) ^
+                    hash_mix(value_hash(e->value, depth - 1) + 0x9E3779B97F4A7C15ULL);
+                h += eh; /* commutative: map equality ignores order */
+            }
+            return h;
+        }
+        default: /* functions, tasks: identity hash, matching identity equality */
+            return hash_mix((unsigned long long)(uintptr_t)v ^ 0xF0C7ULL);
+    }
+}
+static void map_bucket_insert(PValue *m, Entry *e) {
+    size_t idx = (size_t)e->hash & (m->mapBucketCount - 1);
+    e->hashNext = m->mapBuckets[idx];
+    m->mapBuckets[idx] = e;
+}
+static void map_bucket_remove(PValue *m, Entry *e) {
+    if (!m->mapBuckets) return;
+    size_t idx = (size_t)e->hash & (m->mapBucketCount - 1);
+    Entry **link = &m->mapBuckets[idx];
+    while (*link) {
+        if (*link == e) { *link = e->hashNext; return; }
+        link = &(*link)->hashNext;
+    }
+}
+static void map_buckets_grow(PValue *m) {
+    size_t nc = m->mapBucketCount ? m->mapBucketCount * 2 : 16;
+    Entry **nb = (Entry **)xcalloc(nc, sizeof(Entry *));
+    for (Entry *e = m->as.map.first; e; e = e->next) {
+        size_t idx = (size_t)e->hash & (nc - 1);
+        e->hashNext = nb[idx];
+        nb[idx] = e;
+    }
+    free(m->mapBuckets);
+    m->mapBuckets = nb;
+    m->mapBucketCount = nc;
+}
 static Entry *map_find_key(PValue *m, PValue *key) {
+    if (m->mapBuckets) {
+        unsigned long long h = value_hash(key, VALUE_HASH_MAX_DEPTH);
+        for (Entry *e = m->mapBuckets[h & (m->mapBucketCount - 1)]; e; e = e->hashNext)
+            if (e->hash == h && (e->keyValue == key || equal(e->keyValue, key))) return e;
+        return NULL;
+    }
     for (Entry *e = m->as.map.first; e; e = e->next)
         if (e->keyValue == key || equal(e->keyValue, key)) return e;
     return NULL;
 }
 static Entry *map_find_string(PValue *m, const char *key) {
+    long klen = (long)strlen(key);
+    if (m->mapBuckets) {
+        unsigned long long h = hash_bytes(key, klen) ^ 0x535452ULL;
+        for (Entry *e = m->mapBuckets[h & (m->mapBucketCount - 1)]; e; e = e->hashNext) {
+            PValue *kv = e->keyValue;
+            if (e->hash == h && kv && kv->tag == V_STRING && kv->as.string.len == klen &&
+                memcmp(kv->as.string.data, key, (size_t)klen) == 0)
+                return e;
+        }
+        return NULL;
+    }
     for (Entry *e = m->as.map.first; e; e = e->next) {
         PValue *kv = e->keyValue;
-        if (kv && kv->tag == V_STRING && kv->as.string.len == (long)strlen(key) &&
-            memcmp(kv->as.string.data, key, (size_t)kv->as.string.len) == 0)
+        if (kv && kv->tag == V_STRING && kv->as.string.len == klen &&
+            memcmp(kv->as.string.data, key, (size_t)klen) == 0)
             return e;
     }
     return NULL;
@@ -1409,6 +2094,7 @@ static void map_set_value(PValue *m, PValue *key, PValue *value) {
     if (key->tag == V_NIL) { raise_error(P_ERR_TYPE, "nil cannot be a map key"); return; }
     value = value ? value : p_nil();
     if (value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
+    check_not_frozen(m); /* before P_LOCK: raising must not strand the lock */
     P_LOCK(valueMutex);
     if (m->as.map.viewEnv) {
         if (key->tag != V_STRING) {
@@ -1431,21 +2117,36 @@ static void map_set_value(PValue *m, PValue *key, PValue *value) {
         if (old) p_release(old);
         return;
     }
-    e = (Entry *)xmalloc(sizeof(Entry));
+    e = pool_get_mapentry();
     e->keyValue = p_retain(key);
     e->value = p_retain(value);
     e->next = NULL;
+    e->hash = value_hash(key, VALUE_HASH_MAX_DEPTH);
+    /* Allocate the initial bucket table BEFORE linking e into the
+       insertion list: grow() rebuilds chains from that list, so linking
+       first would chain e twice (e->hashNext = e). */
+    if (!m->mapBuckets) map_buckets_grow(m);
     if (m->as.map.last) m->as.map.last->next = e;
     else m->as.map.first = e;
     m->as.map.last = e;
     m->as.map.len++;
     m->as.map.gen++;
+    map_bucket_insert(m, e);
+    if (m->as.map.len > m->mapBucketCount * 2) map_buckets_grow(m);
     P_UNLOCK(valueMutex);
 }
 static void map_set_string(PValue *m, const char *key, PValue *value) {
     PValue *k = raw_string(key);
     map_set_value(m, k, value);
     p_release(k);
+}
+
+/* Mutation guard for deep-frozen const values. Raises (never returns) so
+   callers can check before taking locks or touching storage. Fresh
+   internal containers are never frozen, so internal construction paths
+   (error maps, copies, merges, sort output) are unaffected. */
+static void check_not_frozen(PValue *v) {
+    if (v && v->frozen) raise_error(P_ERR_TYPE, "cannot mutate a const value");
 }
 
 /* ============================ lists ============================ */
@@ -1512,29 +2213,54 @@ static void list_store_int(PValue *list, size_t idx, long long v) {
         default: ((int64_t *)list->as.list.intItems)[idx] = (int64_t)v; break;
     }
 }
-static void list_promote(PValue *list) {
-    if (!list->as.list.integerOnly) return;
-    PValue **items = list->as.list.cap ? (PValue **)xmalloc(list->as.list.cap * sizeof(PValue *)) : NULL;
-    for (size_t i = 0; i < list->as.list.len; ++i) {
-        PValue *v = raw_int(list_load_int(list, i));
-        items[i] = v; /* owned by the list */
+static double list_load_float(PValue *list, size_t idx) { return ((double *)list->as.list.intItems)[idx]; }
+static void list_store_float(PValue *list, size_t idx, double value) { ((double *)list->as.list.intItems)[idx] = value; }
+static PValue *list_packed_value(PValue *list, size_t idx) {
+    switch(list->as.list.storageKind) {
+        case P_LIST_INT: return raw_int(list_load_int(list, idx));
+        case P_LIST_BOOL: return p_bool(list_load_int(list, idx) != 0);
+        case P_LIST_FLOAT: return p_float(list_load_float(list, idx));
+        default: return p_nil();
     }
+}
+static void list_specialize_empty(PValue *list, int kind) {
+    if (list->as.list.len != 0) return;
+    free(list->as.list.intItems);
+    list->as.list.intItems = NULL;
+    list->as.list.cap = 0;
+    list->as.list.storageKind = kind;
+    list->as.list.width = kind == P_LIST_BOOL ? 1 : kind == P_LIST_FLOAT ? 8 : 0;
+}
+static void list_promote(PValue *list) {
+    if (!list->as.list.storageKind) return;
+    PValue **items = list->as.list.cap ? (PValue **)xmalloc(list->as.list.cap * sizeof(PValue *)) : NULL;
+    for (size_t i = 0; i < list->as.list.len; ++i)
+        items[i] = list_packed_value(list, i); /* owned by the list */
     free(list->as.list.intItems);
     list->as.list.intItems = NULL;
     list->as.list.items = items;
-    list->as.list.integerOnly = 0;
+    list->as.list.storageKind = 0;
     list->as.list.width = 0;
 }
 static void list_add_impl(PValue *list, PValue *value) {
     if (!list || list->tag != V_LIST) { raise_error(P_ERR_TYPE, "add expects a list"); return; }
+    check_not_frozen(list);
     if (value && value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
     value = value ? value : p_nil();
     P_LOCK(valueMutex);
-    if (list->as.list.integerOnly && value->tag == V_INT) {
+    if (list->as.list.storageKind == P_LIST_INT && list->as.list.len == 0 && value->tag == V_BOOL)
+        list_specialize_empty(list, P_LIST_BOOL);
+    else if (list->as.list.storageKind == P_LIST_INT && list->as.list.len == 0 && value->tag == V_FLOAT)
+        list_specialize_empty(list, P_LIST_FLOAT);
+    if (list->as.list.storageKind == P_LIST_INT && value->tag == V_INT) {
         list_ensure_width(list, value->as.integer);
         list_reserve_ints(list);
         list_store_int(list, list->as.list.len, value->as.integer);
         list->as.list.len++;
+    } else if(list->as.list.storageKind == P_LIST_BOOL && value->tag == V_BOOL) {
+        list_reserve_ints(list); list_store_int(list,list->as.list.len,value->as.boolean!=0); list->as.list.len++;
+    } else if(list->as.list.storageKind == P_LIST_FLOAT && value->tag == V_FLOAT) {
+        list_reserve_ints(list); list_store_float(list,list->as.list.len,value->as.real); list->as.list.len++;
     } else {
         list_promote(list);
         list_reserve_values(list);
@@ -1545,13 +2271,15 @@ static void list_add_impl(PValue *list, PValue *value) {
 /* Append a raw integer element without boxing it. */
 static void list_add_long(PValue *list, long long v) {
     if (!list || list->tag != V_LIST) return;
+    check_not_frozen(list);
     P_LOCK(valueMutex);
-    if (list->as.list.integerOnly) {
+    if (list->as.list.storageKind == P_LIST_INT) {
         list_ensure_width(list, v);
         list_reserve_ints(list);
         list_store_int(list, list->as.list.len, v);
         list->as.list.len++;
     } else {
+        list_promote(list);
         list_reserve_values(list);
         list->as.list.items[list->as.list.len++] = raw_int(v);
     }
@@ -1560,13 +2288,15 @@ static void list_add_long(PValue *list, long long v) {
 void p_list_add(PValue *list, PValue *value) { list_add_impl(list, value); }
 PValue *p_list_push_int(PValue *list, long long value) {
     if (!list || list->tag != V_LIST) { raise_error(P_ERR_TYPE, "add expects a list"); return p_nil(); }
+    check_not_frozen(list);
     P_LOCK(valueMutex);
-    if (list->as.list.integerOnly) {
+    if (list->as.list.storageKind == P_LIST_INT) {
         list_ensure_width(list, value);
         list_reserve_ints(list);
         list_store_int(list, list->as.list.len, value);
         list->as.list.len++;
     } else {
+        list_promote(list);
         list_reserve_values(list);
         list->as.list.items[list->as.list.len++] = raw_int(value);
     }
@@ -1579,10 +2309,10 @@ static PValue *list_get_fresh(PValue *l, long long i) {
     P_LOCK(valueMutex);
     if (i < 1 || (size_t)i > l->as.list.len) { P_UNLOCK(valueMutex); return p_nil(); }
     PValue *v;
-    if (l->as.list.integerOnly) {
-        long long raw = list_load_int(l, (size_t)i - 1);
+    if (l->as.list.storageKind) {
+        PValue *packed = list_packed_value(l, (size_t)i - 1);
         P_UNLOCK(valueMutex);
-        return raw_int(raw);
+        return packed;
     }
     v = l->as.list.items[i - 1];
     if (v) p_retain(v);
@@ -1591,14 +2321,15 @@ static PValue *list_get_fresh(PValue *l, long long i) {
 }
 PValue *p_list_pop(PValue *list) {
     if (!list || list->tag != V_LIST) return p_nil();
+    check_not_frozen(list);
     P_LOCK(valueMutex);
     if (!list->as.list.len) { P_UNLOCK(valueMutex); return p_nil(); }
     size_t last = list->as.list.len;
-    if (list->as.list.integerOnly) {
-        long long raw = list_load_int(list, last - 1);
+    if (list->as.list.storageKind) {
+        PValue *packed = list_packed_value(list, last - 1);
         list->as.list.len--;
         P_UNLOCK(valueMutex);
-        return own(raw_int(raw));
+        return own(packed);
     }
     PValue *v = list->as.list.items[last - 1];
     list->as.list.items[last - 1] = NULL;
@@ -1609,10 +2340,11 @@ PValue *p_list_pop(PValue *list) {
 }
 static void list_remove_at(PValue *l, long long index) {
     if (!l || l->tag != V_LIST) return;
+    check_not_frozen(l);
     P_LOCK(valueMutex);
     if (index < 1 || (size_t)index > l->as.list.len) { P_UNLOCK(valueMutex); return; }
     size_t at = (size_t)index - 1, n = l->as.list.len - 1;
-    if (l->as.list.integerOnly) {
+    if (l->as.list.storageKind) {
         int w = l->as.list.width;
         if (w && at < n)
             memmove((char *)l->as.list.intItems + at * (size_t)w,
@@ -1648,9 +2380,19 @@ static PValue *index_fresh(PValue *c, PValue *key) {
             }
             P_LOCK(valueMutex);
             Entry *e = map_find_key(c, key);
-            PValue *v = e ? p_retain(e->value) : p_nil();
+            PValue *v = e ? p_retain(e->value) : NULL;
             P_UNLOCK(valueMutex);
-            return v;
+            if (v) return v;
+            if (key && key->tag == V_STRING) {
+                int id = meta_registrar_id(string_data(key));
+                if (id >= 0) return meta_make_registrar(c, id);
+            }
+            if (meta_hook_of(c, P_META_INDEX)) {
+                PValue *args[2] = {c, key};
+                PValue *r = meta_invoke_guarded(c, P_META_INDEX, args, 2);
+                return r ? r : p_nil();
+            }
+            return p_nil();
         }
         case V_STRING: {
             long long i = integer(key);
@@ -1659,20 +2401,47 @@ static PValue *index_fresh(PValue *c, PValue *key) {
             char b[2] = { c->as.string.data[i - 1], 0 };
             return raw_string_len(b, 1);
         }
+        case V_MODULE: {
+            if (!key || key->tag != V_STRING) { raise_error(P_ERR_TYPE, "module indices must be strings"); return p_nil(); }
+            return module_get_fresh(c, string_data(key));
+        }
         default: return p_nil();
     }
 }
 PValue *p_index(PValue *c, PValue *key) { return own(index_fresh(c, key)); }
+/* Same result as p_index(c, p_int(key)) without boxing the key on the list
+   path (the overwhelmingly common case for a proven-integer index). All
+   other containers keep the generic boxed-key semantics. */
+PValue *p_index_int(PValue *c, long long key) {
+    PValue *container = p_deref(c);
+    if (container && container->tag == V_LIST) return own(list_get_fresh(container, key));
+    PValue *boxed = raw_int(key);
+    PValue *result = index_fresh(c, boxed);
+    if (boxed->rc >= 0) p_release(boxed);
+    return own(result);
+}
 PValue *p_index_string(PValue *c, const char *key) {
     if (!c) return p_nil();
     if (c->tag == V_MAP) {
         if (c->as.map.viewEnv) return p_env_get(c->as.map.viewEnv, key);
         P_LOCK(valueMutex);
         Entry *e = map_find_string(c, key);
-        PValue *v = e ? p_retain(e->value) : p_nil();
+        PValue *v = e ? p_retain(e->value) : NULL;
         P_UNLOCK(valueMutex);
+        if (!v) {
+            int id = meta_registrar_id(key);
+            if (id >= 0) return own(meta_make_registrar(c, id));
+            if (meta_hook_of(c, P_META_INDEX)) {
+                PValue *boxed = own(raw_string(key ? key : ""));
+                PValue *args[2] = {c, boxed};
+                PValue *r = meta_invoke_guarded(c, P_META_INDEX, args, 2);
+                return r ? own(r) : p_nil();
+            }
+            return p_nil();
+        }
         return own(v);
     }
+    if (c->tag == V_MODULE) return own(module_get_fresh(c, key));
     if (c->tag == V_LIST) {
         long long i = (long long)strtod(key, NULL);
         return own(list_get_fresh(c, i));
@@ -1700,7 +2469,7 @@ static PValue *field_fresh(PValue *c, const char *key) {
     if (!strcmp(key, "count") && (c->tag == V_LIST || c->tag == V_MAP || c->tag == V_STRING)) {
         long long n = 0;
         if (c->tag == V_LIST) { P_LOCK(valueMutex); n = (long long)c->as.list.len; P_UNLOCK(valueMutex); }
-        else if (c->tag == V_MAP) { n = c->as.map.viewEnv ? env_visible_count(c->as.map.viewEnv) : (long long)c->as.map.len; }
+        else if (c->tag == V_MAP) { n = c->as.map.viewEnv ? env_visible_count(c->as.map.viewEnv) : p_count(c); }
         else n = string_size(c);
         return raw_int(n);
     }
@@ -1711,10 +2480,20 @@ static PValue *field_fresh(PValue *c, const char *key) {
         }
         P_LOCK(valueMutex);
         Entry *e = map_find_string(c, key);
-        PValue *v = e ? p_retain(e->value) : p_nil();
+        PValue *v = e ? p_retain(e->value) : NULL;
         P_UNLOCK(valueMutex);
-        return v;
+        if (v) return v;
+        int id = meta_registrar_id(key);
+        if (id >= 0) return meta_make_registrar(c, id);
+        if (meta_hook_of(c, P_META_INDEX)) {
+            PValue *boxed = own(raw_string(key ? key : ""));
+            PValue *args[2] = {c, boxed};
+            PValue *r = meta_invoke_guarded(c, P_META_INDEX, args, 2);
+            return r ? r : p_nil();
+        }
+        return p_nil();
     }
+    if (c->tag == V_MODULE) return module_get_fresh(c, key);
     return p_nil();
 }
 PValue *p_field(PValue *c, const char *key) { return own(field_fresh(c, key)); }
@@ -1723,7 +2502,17 @@ void p_index_set(PValue *c, PValue *key, PValue *value) {
     if (c->tag == V_REF) c = cell_get_borrowed(c->as.reference.cell);
     if (key && key->tag == V_REF) key = cell_get_borrowed(key->as.reference.cell);
     if (value && value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
-    if (c->tag == V_MAP) { map_set_value(c, key, value); return; }
+    if (c->tag == V_LIST || c->tag == V_MAP || c->tag == V_STRING) check_not_frozen(c);
+    if (c->tag == V_MODULE) {
+        if (!key || key->tag != V_STRING) { raise_error(P_ERR_TYPE, "module indices must be strings"); return; }
+        module_set(c, string_data(key), value);
+        return;
+    }
+    if (c->tag == V_MAP) {
+        if (meta_has_write_hooks(c)) { meta_map_set(c, key, value); return; }
+        map_set_value(c, key, value);
+        return;
+    }
     if (c->tag == V_STRING) {
         long long i = integer(key);
         PValue *ch = value ? to_string_fresh(value) : raw_string("");
@@ -1749,9 +2538,12 @@ void p_index_set(PValue *c, PValue *key, PValue *value) {
             raise_error(P_ERR_INDEX, "list index out of range");
             return;
         }
-        if (c->as.list.integerOnly && value->tag == V_INT) {
-            list_ensure_width(c, value->as.integer);
-            list_store_int(c, (size_t)i - 1, value->as.integer);
+        if ((c->as.list.storageKind == P_LIST_INT && value->tag == V_INT) ||
+            (c->as.list.storageKind == P_LIST_BOOL && value->tag == V_BOOL) ||
+            (c->as.list.storageKind == P_LIST_FLOAT && value->tag == V_FLOAT)) {
+            if(c->as.list.storageKind==P_LIST_INT){list_ensure_width(c,value->as.integer);list_store_int(c,(size_t)i-1,value->as.integer);}
+            else if(c->as.list.storageKind==P_LIST_BOOL)list_store_int(c,(size_t)i-1,value->as.boolean!=0);
+            else list_store_float(c,(size_t)i-1,value->as.real);
             P_UNLOCK(valueMutex);
             return;
         }
@@ -1764,12 +2556,56 @@ void p_index_set(PValue *c, PValue *key, PValue *value) {
     }
     raise_error(P_ERR_TYPE, "indexed assignment expects list, map or string");
 }
+/* Same semantics as p_index_set(c, p_int(key), p_int(value)) without boxing
+   either operand on the list path. Non-list containers keep the generic
+   boxed behaviour via p_index_set itself. */
+void p_index_set_int(PValue *c, long long key, long long value) {
+    if (!c) return;
+    PValue *container = p_deref(c);
+    if (container && container->tag == V_LIST) {
+        check_not_frozen(container);
+        P_LOCK(valueMutex);
+        if (key == (long long)container->as.list.len + 1) {
+            P_UNLOCK(valueMutex);
+            list_add_long(container, value);
+            return;
+        }
+        if (key < 1 || (size_t)key > container->as.list.len) {
+            P_UNLOCK(valueMutex);
+            raise_error(P_ERR_INDEX, "list index out of range");
+            return;
+        }
+        if (container->as.list.storageKind == P_LIST_INT) {
+            list_ensure_width(container, value);
+            list_store_int(container, (size_t)key - 1, value);
+            P_UNLOCK(valueMutex);
+            return;
+        }
+        PValue *boxed = raw_int(value);
+        PValue *old = container->as.list.items[key - 1];
+        container->as.list.items[key - 1] = boxed; /* owned by the list */
+        P_UNLOCK(valueMutex);
+        if (old) p_release(old);
+        return;
+    }
+    PValue *boxedKey = raw_int(key);
+    PValue *boxedValue = raw_int(value);
+    p_index_set(c, boxedKey, boxedValue);
+    if (boxedKey->rc >= 0) p_release(boxedKey);
+    if (boxedValue->rc >= 0) p_release(boxedValue);
+}
 void p_index_set_string(PValue *c, const char *key, PValue *value) {
     if (!c) return;
     if (c->tag == V_REF) c = cell_get_borrowed(c->as.reference.cell);
     if (value && value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
     if (c && c->tag == V_MAP && key) {
+        check_not_frozen(c);
         if (c->as.map.viewEnv) { env_store(c->as.map.viewEnv, key, value, 0, 1); return; }
+        if (meta_has_write_hooks(c)) {
+            PValue *boxedKey = own(raw_string(key ? key : ""));
+            p_index_set(c, boxedKey, value);
+            return;
+        }
         P_LOCK(valueMutex);
         Entry *entry = map_find_string(c, key);
         if (entry) {
@@ -1788,11 +2624,75 @@ void p_index_set_string(PValue *c, const char *key, PValue *value) {
     p_index_set(c, boxedKey, value);
     p_release(boxedKey);
 }
+void p_index_add_string(PValue *container, const char *key, PValue *delta, long subtract) {
+    if (!p_locks_active && container && key) {
+        PValue *c = p_deref(container);
+        PValue *d = p_deref(delta);
+        if (c && c->tag == V_MAP && !c->as.map.viewEnv && !c->frozen && !c->meta && d && d->tag == V_INT) {
+            P_LOCK(valueMutex);
+            Entry *entry = map_find_string(c, key);
+            /* rc == 1: the map entry is the sole owner of this integer
+               object, so updating it in place is unobservable — every
+               other alias (variable cell, container element, registered
+               temporary, task argument) holds its own retain and would
+               make rc > 1. The entry pointer and value pointer stay the
+               same, so inline caches keyed on (map, entry, gen) remain
+               valid and read the updated integer field. */
+            if (entry && entry->value && entry->value->tag == V_INT && entry->value->rc == 1 && !entry->value->frozen) {
+                unsigned long long result = (unsigned long long)entry->value->as.integer +
+                    (subtract ? 0ULL - (unsigned long long)d->as.integer
+                              : (unsigned long long)d->as.integer);
+                entry->value->as.integer = (long long)result;
+                P_UNLOCK(valueMutex);
+                return;
+            }
+            P_UNLOCK(valueMutex);
+        }
+    }
+    /* Generic fallback: exactly the sequence the compiler used to emit
+       (read, add/subtract, store), with temporaries registered on the
+       resource stack for the enclosing scope to release. */
+    PValue *old = p_index_string(container, key);
+    PValue *result = subtract ? p_sub(old, delta) : p_add(old, delta);
+    p_index_set_string(container, key, result);
+}
+void p_index_add_string_len(PValue *container, const char *key, PValue *value, long subtract) {
+    long long len = p_count(value);
+    if (!p_locks_active && container && key) {
+        PValue *c = p_deref(container);
+        if (c && c->tag == V_MAP && !c->as.map.viewEnv && !c->frozen && !c->meta) {
+            P_LOCK(valueMutex);
+            Entry *entry = map_find_string(c, key);
+            if (entry && entry->value && entry->value->tag == V_INT && entry->value->rc == 1 && !entry->value->frozen) {
+                unsigned long long result = (unsigned long long)entry->value->as.integer +
+                    (subtract ? 0ULL - (unsigned long long)len : (unsigned long long)len);
+                entry->value->as.integer = (long long)result;
+                P_UNLOCK(valueMutex);
+                return;
+            }
+            P_UNLOCK(valueMutex);
+        }
+    }
+    /* Generic fallback: same read-add-store sequence as the compiler's
+       len() + fused-add lowering, with the length boxed only here. */
+    PValue *boxedLen = raw_int(len);
+    PValue *old = p_index_string(container, key);
+    PValue *result = subtract ? p_sub(old, boxedLen) : p_add(old, boxedLen);
+    if (boxedLen->rc >= 0) p_release(boxedLen);
+    p_index_set_string(container, key, result);
+}
 void p_field_set(PValue *c, const char *key, PValue *value) {
     if (value && value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
+    if (c && c->tag == V_MODULE) { module_set(c, key, value); return; }
     if (!c || c->tag != V_MAP) { raise_error(P_ERR_TYPE, "field assignment expects a map"); return; }
+    check_not_frozen(c);
     if (c->as.map.viewEnv) {
         env_store(c->as.map.viewEnv, key, value, 0, 0);
+        return;
+    }
+    if (meta_has_write_hooks(c)) {
+        PValue *boxedKey = own(raw_string(key ? key : ""));
+        p_index_set(c, boxedKey, value);
         return;
     }
     map_set_string(c, key, value);
@@ -1802,6 +2702,17 @@ void p_field_set(PValue *c, const char *key, PValue *value) {
 PValue *p_method(PValue *r, const char *name, long argc, PValue **argv) {
     PValue *recv = p_deref(r);
     if (!recv) { raise_error(P_ERR_TYPE, "method on nil"); return p_nil(); }
+    if (recv->tag == V_MODULE) {
+        /* A module export with this name is callable through dot syntax. */
+        PValue *member = module_find_borrowed(recv, name);
+        if (member && member->tag == V_FUNCTION) return p_call(member, argc, argv);
+        if (!member && !strcmp(name, "copy")) return own(p_retain(recv));
+        if (!member) { module_no_export(recv, name); return p_nil(); }
+        char msg[256];
+        snprintf(msg, sizeof msg, "module export '%s' is not a function", name);
+        raise_error(P_ERR_TYPE, msg);
+        return p_nil();
+    }
     if (recv->tag == V_MAP && !recv->as.map.viewEnv) {
         /* A map entry with this name is callable through dot syntax before
            any built-in method is considered. */
@@ -1826,6 +2737,7 @@ PValue *p_method(PValue *r, const char *name, long argc, PValue **argv) {
             return own(p_retain(recv));
         }
         if (!strcmp(name, "insert")) {
+            check_not_frozen(recv);
             if (argc >= 2) {
                 long long i = integer(argv[0]);
                 if (i < 1) i = 1;
@@ -1833,15 +2745,20 @@ PValue *p_method(PValue *r, const char *name, long argc, PValue **argv) {
                 PValue *v = p_deref(argv[1]);
                 v = v ? v : p_nil();
                 P_LOCK(valueMutex);
-                if (recv->as.list.integerOnly && v->tag == V_INT) {
-                    list_ensure_width(recv, v->as.integer);
+                if(recv->as.list.storageKind==P_LIST_INT&&recv->as.list.len==0&&v->tag==V_BOOL)list_specialize_empty(recv,P_LIST_BOOL);
+                else if(recv->as.list.storageKind==P_LIST_INT&&recv->as.list.len==0&&v->tag==V_FLOAT)list_specialize_empty(recv,P_LIST_FLOAT);
+                int packedMatch=(recv->as.list.storageKind==P_LIST_INT&&v->tag==V_INT)||(recv->as.list.storageKind==P_LIST_BOOL&&v->tag==V_BOOL)||(recv->as.list.storageKind==P_LIST_FLOAT&&v->tag==V_FLOAT);
+                if (packedMatch) {
+                    if(recv->as.list.storageKind==P_LIST_INT)list_ensure_width(recv,v->as.integer);
                     list_reserve_ints(recv);
                     size_t n = recv->as.list.len;
                     for (size_t j = n; j + 1 > (size_t)i; j--) {
-                        long long prev = list_load_int(recv, j - 1);
-                        list_store_int(recv, j, prev);
+                        if(recv->as.list.storageKind==P_LIST_FLOAT)list_store_float(recv,j,list_load_float(recv,j-1));
+                        else list_store_int(recv,j,list_load_int(recv,j-1));
                     }
-                    list_store_int(recv, (size_t)i - 1, v->as.integer);
+                    if(recv->as.list.storageKind==P_LIST_INT)list_store_int(recv,(size_t)i-1,v->as.integer);
+                    else if(recv->as.list.storageKind==P_LIST_BOOL)list_store_int(recv,(size_t)i-1,v->as.boolean!=0);
+                    else list_store_float(recv,(size_t)i-1,v->as.real);
                     recv->as.list.len = n + 1;
                 } else {
                     list_promote(recv);
@@ -1866,9 +2783,12 @@ PValue *p_method(PValue *r, const char *name, long argc, PValue **argv) {
                 P_LOCK(valueMutex);
                 for (size_t i = 0; i < recv->as.list.len; i++) {
                     int match;
-                    if (recv->as.list.integerOnly) {
-                        match = arg && (arg->tag == V_INT || arg->tag == V_FLOAT) &&
-                                ((double)list_load_int(recv, i) == number(arg));
+                    if (recv->as.list.storageKind == P_LIST_INT) {
+                        match = arg && (arg->tag == V_INT || arg->tag == V_FLOAT) && ((double)list_load_int(recv, i) == number(arg));
+                    } else if(recv->as.list.storageKind==P_LIST_BOOL) {
+                        match=arg&&arg->tag==V_BOOL&&arg->as.boolean==(list_load_int(recv,i)!=0);
+                    } else if(recv->as.list.storageKind==P_LIST_FLOAT) {
+                        match=arg&&(arg->tag==V_INT||arg->tag==V_FLOAT)&&list_load_float(recv,i)==number(arg);
                     } else match = equal(recv->as.list.items[i], arg);
                     if (match) { found = (long long)i + 1; break; }
                 }
@@ -1879,28 +2799,11 @@ PValue *p_method(PValue *r, const char *name, long argc, PValue **argv) {
         }
     }
     if (recv->tag == V_MAP && !strcmp(name, "remove")) {
+        check_not_frozen(recv);
         if (argc > 0) {
             PValue *key = p_deref(argv[0]);
-            P_LOCK(valueMutex);
-            Entry **link = &recv->as.map.first;
-            Entry *prev = NULL;
-            while (*link) {
-                Entry *e = *link;
-                if (equal(e->keyValue, key)) {
-                    *link = e->next;
-                    if (recv->as.map.last == e) recv->as.map.last = prev;
-                    recv->as.map.len--;
-                    recv->as.map.gen++;
-                    P_UNLOCK(valueMutex);
-                    p_release(e->keyValue);
-                    p_release(e->value);
-                    free(e);
-                    return own(p_retain(recv));
-                }
-                prev = e;
-                link = &e->next;
-            }
-            P_UNLOCK(valueMutex);
+            PValue *removed = map_delete_entry(recv, key);
+            if (removed && removed->rc >= 0) p_release(removed);
         }
         return own(p_retain(recv));
     }
@@ -1908,8 +2811,293 @@ PValue *p_method(PValue *r, const char *name, long argc, PValue **argv) {
     return p_nil();
 }
 
+/* ============================ metatables (value hooks) ============================
+   A map may carry a PMeta: a fixed set of optional hook functions, bound
+   per value C++-operator style (user.onAdd(fn) installs the `+` behavior
+   for that one map). Operation funnels test for a hook with a single NULL
+   check on the value's meta pointer, so plain maps pay nothing. Hook
+   arguments are borrowed (self first); results cross the call-frame pop
+   via retained references (the p_mark/p_call/p_pop pattern of the list
+   builtins). Hooks fire only through the operator funnels: internal
+   structural equality (map keys, list membership scans) is unaffected. */
+
+static PValue *meta_hook_of(PValue *v, int hook) {
+    if (!v || v->tag != V_MAP || v->as.map.viewEnv || !v->meta) return NULL;
+    return v->meta->hooks[hook];
+}
+/* Owned, unregistered result (retained across the frame pop); the caller
+   releases it when its rc >= 0. */
+static PValue *meta_invoke(PValue *hook, PValue **argv, long argc) {
+    long m = p_mark();
+    PValue *r = p_call(hook, argc, argv);
+    PValue *out = p_retain(r ? r : p_nil());
+    p_pop(m);
+    return out;
+}
+static void meta_hook_release(PValue *r) { if (r && r->rc >= 0) p_release(r); }
+
+/* Reentrancy guard for the self-referential hooks (onIndex, onNewIndex,
+   onAssign, onDelete): while one is firing for a map, nested operations
+   on the same map skip it (the read/write still happens). This is the
+   escape hatch that lets a hook adjust its own map — e.g. an onAssign
+   counter — instead of recursing forever. State lives in the
+   ThreadState and resets when an exception unwinds through
+   call_guarded, so a raising hook cannot leave a map permanently muted.
+   Returns a NULL result when no hook exists or reentry is blocked. */
+static int meta_guard_enter(PValue *map, int hook) {
+    ThreadState *st = thread_state();
+    unsigned bit = 1u << hook;
+    for (int i = 0; i < st->metaGuardLen; i++) {
+        if (st->metaGuardMaps[i] == map) {
+            if (st->metaGuardMasks[i] & bit) return 0;
+            st->metaGuardMasks[i] |= bit;
+            return 1;
+        }
+    }
+    if (st->metaGuardLen >= 32) return 1; /* saturated: fire unguarded */
+    st->metaGuardMaps[st->metaGuardLen] = map;
+    st->metaGuardMasks[st->metaGuardLen] = bit;
+    st->metaGuardLen++;
+    return 1;
+}
+static void meta_guard_leave(PValue *map, int hook) {
+    ThreadState *st = thread_state();
+    unsigned bit = 1u << hook;
+    for (int i = 0; i < st->metaGuardLen; i++) {
+        if (st->metaGuardMaps[i] == map) {
+            st->metaGuardMasks[i] &= ~bit;
+            if (!st->metaGuardMasks[i]) {
+                st->metaGuardLen--;
+                st->metaGuardMaps[i] = st->metaGuardMaps[st->metaGuardLen];
+                st->metaGuardMasks[i] = st->metaGuardMasks[st->metaGuardLen];
+            }
+            return;
+        }
+    }
+}
+static PValue *meta_invoke_guarded(PValue *map, int hook, PValue **argv, long argc) {
+    PValue *h = meta_hook_of(map, hook);
+    if (!h) return NULL;
+    if (!meta_guard_enter(map, hook)) return NULL;
+    PValue *r = meta_invoke(h, argv, argc);
+    meta_guard_leave(map, hook);
+    return r;
+}
+
+static const char *const meta_hook_names[P_META_COUNT] = {
+    "onIndex", "onNewIndex", "onAssign", "onDelete", "onString",
+    "onAdd", "onSubtract", "onMultiply", "onDivide", "onModulo",
+    "onEqual", "onCompare", "onLength", "onIterate", "onContains", "onCall"
+};
+long p_meta_hook_id(const char *name) {
+    if (!name || name[0] != 'o' || name[1] != 'n') return -1;
+    for (int i = 0; i < P_META_COUNT; i++)
+        if (!strcmp(name, meta_hook_names[i])) return i;
+    return -1;
+}
+static int meta_registrar_id(const char *name) { return (int)p_meta_hook_id(name); }
+
+void p_meta_define(PValue *map, long hook, PValue *fn) {
+    PValue *m = map ? p_deref(map) : NULL;
+    PValue *f = fn ? p_deref(fn) : NULL;
+    if (!m || m->tag != V_MAP || m->as.map.viewEnv) {
+        raise_error(P_ERR_TYPE, "hooks can only be defined on maps");
+        return;
+    }
+    if (hook < 0 || hook >= P_META_COUNT) {
+        raise_error(P_ERR_TYPE, "unknown metatable hook");
+        return;
+    }
+    if (f && f->tag != V_NIL) {
+        if (f->tag != V_FUNCTION || f->as.function.kind != 0) {
+            char msg[160];
+            snprintf(msg, sizeof msg, "%s expects a plain function (or nil to clear)", meta_hook_names[hook]);
+            raise_error(P_ERR_TYPE, msg);
+            return;
+        }
+    } else f = NULL; /* nil clears the hook */
+    if (!m->meta) {
+        if (!f) return;
+        m->meta = (PMeta *)xmalloc(sizeof(PMeta));
+        memset(m->meta, 0, sizeof(PMeta));
+    }
+    PValue *old = m->meta->hooks[hook];
+    m->meta->hooks[hook] = f ? p_retain(f) : NULL;
+    if (old && old->rc >= 0) p_release(old);
+    if (!f) {
+        int any = 0;
+        for (int i = 0; i < P_META_COUNT; i++) if (m->meta->hooks[i]) { any = 1; break; }
+        if (!any) { free(m->meta); m->meta = NULL; }
+    }
+}
+static PMeta *meta_clone(PMeta *src) {
+    PMeta *copy = (PMeta *)xmalloc(sizeof(PMeta));
+    memset(copy, 0, sizeof(PMeta));
+    for (int i = 0; i < P_META_COUNT; i++)
+        if (src->hooks[i]) copy->hooks[i] = p_retain(src->hooks[i]);
+    return copy;
+}
+static int meta_has_write_hooks(PValue *v) {
+    return meta_hook_of(v, P_META_NEWINDEX) != NULL || meta_hook_of(v, P_META_ASSIGN) != NULL;
+}
+/* Hooked map store: onNewIndex runs before the write on every store
+   (new and existing keys alike; raising aborts it, so it serves as a
+   validation guard), onAssign is notified after every successful store. */
+static void meta_map_set(PValue *c, PValue *key, PValue *value) {
+    if (!key) key = p_nil();
+    if (!value) value = p_nil();
+    if (meta_hook_of(c, P_META_NEWINDEX)) {
+        PValue *args[3] = {c, key, value};
+        meta_hook_release(meta_invoke_guarded(c, P_META_NEWINDEX, args, 3));
+    }
+    map_set_value(c, key, value);
+    if (meta_hook_of(c, P_META_ASSIGN)) {
+        PValue *args[3] = {c, key, value};
+        meta_hook_release(meta_invoke_guarded(c, P_META_ASSIGN, args, 3));
+    }
+}
+/* Removes key from m; fires onDelete before unlinking an existing entry
+   (raising aborts the delete). Returns the removed value retained and
+   unregistered, or the nil singleton when the key was absent. The caller
+   performs the usual frozen/view checks first. */
+static PValue *map_delete_entry(PValue *m, PValue *key) {
+    P_LOCK(valueMutex);
+    Entry *e = map_find_key(m, key);
+    P_UNLOCK(valueMutex);
+    if (!e) return p_nil();
+    if (meta_hook_of(m, P_META_DELETE)) {
+        PValue *args[2] = {m, key};
+        meta_hook_release(meta_invoke_guarded(m, P_META_DELETE, args, 2));
+    }
+    P_LOCK(valueMutex);
+    Entry **link = &m->as.map.first;
+    Entry *prev = NULL;
+    Entry *cur = *link;
+    while (cur) {
+        if (equal(cur->keyValue, key)) {
+            *link = cur->next;
+            if (m->as.map.last == cur) m->as.map.last = prev;
+            m->as.map.len--;
+            m->as.map.gen++;
+            map_bucket_remove(m, cur);
+            PValue *removed = p_retain(cur->value);
+            P_UNLOCK(valueMutex);
+            p_release(cur->keyValue);
+            p_release(cur->value);
+            pool_put_mapentry(cur);
+            return removed;
+        }
+        prev = cur;
+        link = &cur->next;
+        cur = *link;
+    }
+    P_UNLOCK(valueMutex);
+    return p_nil();
+}
+/* `m.onAdd` when m has no such entry: a bound registrar function value.
+   Calling it installs (or with nil clears) the hook and returns m. */
+static PValue *bi_meta_registrar(PEnv *e, long n, PValue **a) {
+    PValue *self = p_deref(env_get_borrowed(e, "\001meta_self"));
+    PValue *idv = env_get_borrowed(e, "\001meta_hook");
+    long hook = (idv && idv->tag == V_INT) ? (long)idv->as.integer : -1;
+    const char *name = (hook >= 0 && hook < P_META_COUNT) ? meta_hook_names[hook] : "on?";
+    if (n < 1) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "%s expects a handler function", name);
+        raise_error(P_ERR_TYPE, msg);
+        return p_nil();
+    }
+    if (!self || self->tag != V_MAP || self->as.map.viewEnv) {
+        raise_error(P_ERR_TYPE, "hook registrar lost its map");
+        return p_nil();
+    }
+    p_meta_define(self, hook, a[0]);
+    return own(p_retain(self));
+}
+static PValue *meta_make_registrar(PValue *map, int hook) {
+    PEnv *e = p_env_new(NULL);
+    PValue *idv = raw_int(hook);
+    p_env_define(e, "\001meta_hook", idv);
+    if (idv->rc >= 0) p_release(idv);
+    p_env_define(e, "\001meta_self", map);
+    PValue *f = raw_function(bi_meta_registrar, e, "", 1, 0);
+    /* no release: p_env_new's resource-stack registration balances at the
+       scope pop, and the function's retain keeps the env alive beyond it */
+    return f;
+}
+/* onString conversion: owned, unregistered string, or NULL to use the
+   default "<map>" rendering (no hook, hook returned the map itself, or
+   the hook is already running for this map). */
+static PValue *meta_string_or_null(PValue *v) {
+    PValue *h = meta_hook_of(v, P_META_STRING);
+    if (!h || v->meta->inString) return NULL;
+    v->meta->inString = 1;
+    PValue *args[1] = {v};
+    PValue *r = meta_invoke(h, args, 1);
+    v->meta->inString = 0;
+    if (!r || r == v) { meta_hook_release(r); return NULL; }
+    if (r->tag == V_STRING) return r;
+    PValue *s = to_string_fresh(r);
+    meta_hook_release(r);
+    return s;
+}
+PValue *p_iter_resolve(PValue *value) {
+    PValue *c = value ? p_deref(value) : NULL;
+    PValue *h = meta_hook_of(c, P_META_ITERATE);
+    if (!h) return value;
+    PValue *args[1] = {c};
+    return own(meta_invoke(h, args, 1));
+}
+PValue *p_contains(PValue *item, PValue *container) {
+    PValue *c = container ? p_deref(container) : NULL;
+    PValue *k = item ? p_deref(item) : NULL;
+    if (!c || !k) return p_bool(0);
+    if (c->tag == V_MAP && !c->as.map.viewEnv) {
+        PValue *h = meta_hook_of(c, P_META_CONTAINS);
+        if (h) {
+            PValue *args[2] = {c, k};
+            PValue *r = meta_invoke(h, args, 2);
+            int t = p_truthy(r);
+            meta_hook_release(r);
+            return p_bool(t);
+        }
+        P_LOCK(valueMutex);
+        int found = map_find_key(c, k) != NULL;
+        P_UNLOCK(valueMutex);
+        return p_bool(found);
+    }
+    if (c->tag == V_LIST) {
+        P_LOCK(valueMutex);
+        int found = 0;
+        if (c->as.list.storageKind==P_LIST_INT) {
+            if(k->tag==V_INT||k->tag==V_FLOAT){double d=number(k);for(size_t i=0;i<c->as.list.len;i++)if((double)list_load_int(c,i)==d){found=1;break;}}
+        } else if(c->as.list.storageKind==P_LIST_BOOL) {
+            if(k->tag==V_BOOL)for(size_t i=0;i<c->as.list.len;i++)if((list_load_int(c,i)!=0)==(k->as.boolean!=0)){found=1;break;}
+        } else if(c->as.list.storageKind==P_LIST_FLOAT) {
+            if(k->tag==V_INT||k->tag==V_FLOAT)for(size_t i=0;i<c->as.list.len;i++)if(list_load_float(c,i)==number(k)){found=1;break;}
+        } else {
+            for (size_t i = 0; i < c->as.list.len && !found; i++)
+                if (equal(c->as.list.items[i], k)) found = 1;
+        }
+        P_UNLOCK(valueMutex);
+        return p_bool(found);
+    }
+    if (c->tag == V_STRING && k->tag == V_STRING) {
+        long n = string_size(c), m = string_size(k);
+        if (m == 0) return p_bool(1);
+        if (m > n) return p_bool(0);
+        const char *hay = string_data(c), *needle = string_data(k);
+        for (long i = 0; i + m <= n; i++)
+            if (!memcmp(hay + i, needle, (size_t)m)) return p_bool(1);
+        return p_bool(0);
+    }
+    if (c->tag == V_MODULE && k->tag == V_STRING)
+        return p_bool(module_find_borrowed(c, string_data(k)) != NULL);
+    return p_bool(0);
+}
+
 /* ============================ iteration ============================ */
-long long p_count(PValue *v) {
+static long long count_raw(PValue *v) {
     if (!v) return 0;
     if (v->tag == V_REF) v = cell_get_borrowed(v->as.reference.cell);
     if (v->tag == V_LIST) { P_LOCK(valueMutex); long long n = (long long)v->as.list.len; P_UNLOCK(valueMutex); return n; }
@@ -1918,9 +3106,32 @@ long long p_count(PValue *v) {
         P_LOCK(valueMutex); long long n = (long long)v->as.map.len; P_UNLOCK(valueMutex); return n;
     }
     if (v->tag == V_STRING) return string_size(v);
+    if (v->tag == V_MODULE) {
+        long long n = 0;
+        P_LOCK(envMutex);
+        for (EnvEntry *e = (EnvEntry *)v->as.module.exports->first; e; e = e->next) n++;
+        P_UNLOCK(envMutex);
+        return n;
+    }
     return 0;
 }
-long long p_iter_count(PValue *v) { return p_count(v); }
+long long p_count(PValue *v) {
+    if (!v) return 0;
+    PValue *c = p_deref(v);
+    PValue *h = meta_hook_of(c, P_META_LENGTH);
+    if (h) {
+        PValue *args[1] = {c};
+        PValue *r = meta_invoke(h, args, 1);
+        long long n = r ? integer(r) : 0;
+        if (r && r->rc >= 0) p_release(r);
+        return n;
+    }
+    return count_raw(v);
+}
+/* Iteration counts stay structural: p_iter_resolve substitutes an
+   onIterate map's effective iterable before counting, and onLength is a
+   len()/.count concern only. */
+long long p_iter_count(PValue *v) { return count_raw(v); }
 /* Owned, unregistered key/value for position `i` (0-based). */
 static PValue *iter_key_fresh(PValue *v, long long i) {
     if (!v) return p_nil();
@@ -1944,6 +3155,19 @@ static PValue *iter_key_fresh(PValue *v, long long i) {
         P_UNLOCK(valueMutex);
         return key ? key : p_nil();
     }
+    if (v->tag == V_MODULE) {
+        long long n = 0;
+        char *nameCopy = NULL;
+        P_LOCK(envMutex);
+        EnvEntry *e = (EnvEntry *)v->as.module.exports->first;
+        while (e && n < i) { e = e->next; n++; }
+        if (e) nameCopy = copy_cstr(e->key);
+        P_UNLOCK(envMutex);
+        if (!nameCopy) return p_nil();
+        PValue *key = raw_string(nameCopy);
+        free(nameCopy);
+        return key;
+    }
     return p_nil();
 }
 static PValue *iter_value_fresh(PValue *v, long long i) {
@@ -1965,6 +3189,16 @@ static PValue *iter_value_fresh(PValue *v, long long i) {
         P_UNLOCK(valueMutex);
         return val ? val : p_nil();
     }
+    if (v->tag == V_MODULE) {
+        long long n = 0;
+        PValue *val = NULL;
+        P_LOCK(envMutex);
+        EnvEntry *e = (EnvEntry *)v->as.module.exports->first;
+        while (e && n < i) { e = e->next; n++; }
+        if (e) val = p_retain(cell_get_borrowed(e->cell));
+        P_UNLOCK(envMutex);
+        return val ? val : p_nil();
+    }
     return p_nil();
 }
 PValue *p_iter_key(PValue *v, long long i) { return own(iter_key_fresh(v, i)); }
@@ -1972,7 +3206,7 @@ PValue *p_iter_value(PValue *v, long long i) { return own(iter_value_fresh(v, i)
 PValue *p_iter_unpack(PValue *v, long long i, long long target) {
     if (!v) return p_nil();
     if (v->tag == V_REF) v = cell_get_borrowed(v->as.reference.cell);
-    if (v->tag == V_MAP) return target == 0 ? p_iter_key(v, i) : target == 1 ? p_iter_value(v, i) : p_nil();
+    if (v->tag == V_MAP || v->tag == V_MODULE) return target == 0 ? p_iter_key(v, i) : target == 1 ? p_iter_value(v, i) : p_nil();
     if (v->tag == V_LIST) {
         PValue *item = iter_value_fresh(v, i);
         PValue *key = raw_int(target + 1);
@@ -1996,8 +3230,19 @@ PValue *p_print_values(long argc, PValue **argv) {
         else if (v->tag == V_FLOAT) printf("%.15g", v->as.real);
         else if (v->tag == V_BOOL) fputs(v->as.boolean ? "true" : "false", stdout);
         else if (v->tag == V_LIST) fputs("<list>", stdout);
-        else if (v->tag == V_MAP) fputs("<map>", stdout);
+        else if (v->tag == V_MAP) {
+            PValue *s = meta_string_or_null(v);
+            if (s) {
+                fwrite(string_data(s), 1, (size_t)string_size(s), stdout);
+                if (s->rc >= 0) p_release(s);
+            } else fputs("<map>", stdout);
+        }
         else if (v->tag == V_TASK) fputs("<task>", stdout);
+        else if (v->tag == V_MODULE) {
+            const char *disp = module_display_name(v);
+            if (disp && *disp) printf("<module %s>", disp);
+            else fputs("<module>", stdout);
+        }
         else fputs("<function>", stdout);
     }
     fputc('\n', stdout);
@@ -2039,11 +3284,10 @@ static PValue *copy_impl(PValue *value, CopyMemo *memo) {
     memo->to[memo->len++] = copy;
     if (value->tag == V_LIST) {
         size_t n = value->as.list.len;
-        if (value->as.list.integerOnly) {
-            for (size_t i = 0; i < n; i++) {
-                long long raw = list_load_int(value, i);
-                list_add_long(copy, raw);
-            }
+        if (value->as.list.storageKind==P_LIST_INT) {
+            for (size_t i = 0; i < n; i++) list_add_long(copy,list_load_int(value,i));
+        } else if(value->as.list.storageKind) {
+            for(size_t i=0;i<n;i++){PValue*item=list_packed_value(value,i);list_add_impl(copy,item);if(item&&item->rc>=0)p_release(item);}
         } else {
             for (size_t i = 0; i < n; i++) {
                 PValue *el = copy_impl(value->as.list.items[i], memo);
@@ -2073,6 +3317,7 @@ static PValue *copy_impl(PValue *value, CopyMemo *memo) {
             }
         }
     }
+    if (value->tag == V_MAP && value->meta) copy->meta = meta_clone(value->meta);
     return copy;
 }
 PValue *p_copy_value(PValue *value) { return own(copy_entry(value)); }
@@ -2105,13 +3350,27 @@ PValue *p_exit(PValue *result, long mark) {
     if (keep && keep->rc >= 0) res_push(thread_state(), RES_VALUE, keep);
     return keep;
 }
+static PValue *p_spawn_async(PValue *fnValue, long argc, PValue **argv);
 PValue *p_call(PValue *fnValue, long argc, PValue **argv) {
     PValue *fn = p_deref(fnValue);
+    if (argc < 0) { raise_error(P_ERR_TYPE, "invalid argument count"); return p_nil(); }
+    {
+        PValue *callHook = meta_hook_of(fn, P_META_CALL);
+        if (callHook) {
+            PValue **args2 = (PValue **)xmalloc(sizeof(PValue *) * (size_t)(argc + 1));
+            args2[0] = fn;
+            for (long i = 0; i < argc; i++) args2[i + 1] = argv[i];
+            PValue *r = meta_invoke(callHook, args2, argc + 1);
+            free(args2);
+            return own(r);
+        }
+    }
     if (!fn || fn->tag != V_FUNCTION || !fn->as.function.call) {
         raise_error(P_ERR_TYPE, "attempt to call a non-function");
         return p_nil();
     }
-    if (argc < 0) { raise_error(P_ERR_TYPE, "invalid argument count"); return p_nil(); }
+    if (fn->as.function.kind == 1) return p_spawn_async(fnValue, argc, argv);
+    if (fn->as.function.kind == 2) return p_spawn(fnValue, argc, argv, 1);
     PValue *result = fn->as.function.call(fn->as.function.env, argc, argv);
     return result ? result : p_nil();
 }
@@ -2136,10 +3395,11 @@ PValue *p_call_top(PValue *fn, long argc, PValue **argv) {
     exit(1);
 }
 
-static void *task_worker(void *opaque) {
-    PTask *task = (PTask *)opaque;
-    ThreadState state;
-    thread_state_register_worker(&state);
+static void wake_fibers(Fiber *list);
+static void event_loop_stop(void);
+static PValue *fiber_await(PValue *value);
+static PValue *await_finish(PTask *task);
+static void run_task_body(PTask *task) {
     PValue *result = NULL;
     PValue *error = NULL;
     int failed = call_guarded(task->function, task->argc, task->args, &result, &error);
@@ -2151,8 +3411,18 @@ static void *task_worker(void *opaque) {
         task->result = result ? p_retain(result) : p_nil();
     }
     task->finished = 1;
+    Fiber *waiters = task->waiters;
+    task->waiters = NULL;
     pthread_cond_broadcast(&task->completed);
     pthread_mutex_unlock(&task->mutex);
+    wake_fibers(waiters);
+}
+
+static void *task_worker(void *opaque) {
+    PTask *task = (PTask *)opaque;
+    ThreadState state;
+    thread_state_register_worker(&state);
+    run_task_body(task);
     state.gcDisabled++;
     pop_to(0, 0); /* release worker-local temporaries; task holds its own refs */
     state.gcDisabled--;
@@ -2160,6 +3430,599 @@ static void *task_worker(void *opaque) {
     __atomic_sub_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
     return NULL;
 }
+
+
+/* ============================ thread-task pool ============================
+   Thread tasks (`thread function`, `spawn`, `parallel`) normally run on a
+   small pool of persistent worker threads instead of creating (and tearing
+   down) an OS thread per task — creating a thread that runs a few
+   microseconds of work otherwise costs more than the work itself. Workers
+   are created lazily on the first thread spawn, sized to the hardware
+   concurrency; before that the runtime stays on its lock-free
+   single-threaded fast paths. Each worker owns one ThreadState and its TLS
+   slab pools for its whole lifetime; between jobs the resource stack and
+   flow state are reset exactly as a dedicated thread's exit did. If pool
+   creation fails entirely, spawns fall back to dedicated threads. */
+
+static pthread_mutex_t poolMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t poolCond = PTHREAD_COND_INITIALIZER;
+static PTask *poolHead, *poolTail;
+static pthread_t *poolThreads;
+static long poolCount;
+static int poolStarted; /* creation attempted (success makes poolCount > 0) */
+static int poolStop;    /* set at shutdown: workers exit once drained */
+
+static long cpu_count(void) {
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwNumberOfProcessors ? (long)si.dwNumberOfProcessors : 4;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? n : 4;
+#endif
+}
+
+static _Thread_local int inPoolWorker; /* 1 on pool worker threads */
+
+/* poolMutex must be held. */
+static PTask *pool_dequeue_locked(void) {
+    PTask *task = poolHead;
+    if (task) {
+        poolHead = task->qnext;
+        task->qnext = NULL;
+        if (!poolHead) poolTail = NULL;
+    }
+    return task;
+}
+
+static void *pool_worker_main(void *unused) {
+    (void)unused;
+    ThreadState state;
+    thread_state_register_worker(&state);
+    inPoolWorker = 1;
+    for (;;) {
+        PTask *task;
+        P_LOCK(poolMutex);
+        while (!poolHead && !poolStop) pthread_cond_wait(&poolCond, &poolMutex);
+        task = pool_dequeue_locked();
+        P_UNLOCK(poolMutex);
+        if (!task) break; /* stopped and drained */
+        run_task_body(task);
+        state.gcDisabled++;
+        pop_to(0, 0); /* release job temporaries; the task holds its own refs */
+        state.gcDisabled--;
+        if (state.flowValue) { p_release(state.flowValue); state.flowValue = NULL; }
+        state.flowKind = 0;
+        state.excTop = NULL;
+        __atomic_sub_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
+    }
+    inPoolWorker = 0;
+    thread_state_unregister(&state); /* drains the TLS slab pools */
+    return NULL;
+}
+
+/* Run one queued job inline on the calling pool worker. Used by
+   work-helping awaits (see join_task): a worker that must wait for a
+   pooled task runs queued jobs instead of blocking, so nested
+   spawn-and-await chains can never deadlock the pool. The caller's
+   resource-stack depth and flow state are restored afterwards. Returns
+   1 when a job ran. */
+static int pool_help_one(void) {
+    PTask *job;
+    ThreadState *st;
+    long savedLen;
+    int savedFlowKind;
+    PValue *savedFlow;
+    PExcFrame *savedExc;
+    P_LOCK(poolMutex);
+    job = pool_dequeue_locked();
+    P_UNLOCK(poolMutex);
+    if (!job) return 0;
+    st = thread_state();
+    savedLen = (long)st->len;
+    savedFlowKind = st->flowKind;
+    savedFlow = st->flowValue;
+    st->flowValue = NULL;
+    st->flowKind = 0;
+    savedExc = st->excTop;
+    run_task_body(job);
+    pop_to(savedLen, 0); /* release the helped job's temporaries */
+    if (st->flowValue) { p_release(st->flowValue); st->flowValue = NULL; }
+    st->flowKind = savedFlowKind;
+    st->flowValue = savedFlow;
+    st->excTop = savedExc;
+    __atomic_sub_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
+    return 1;
+}
+
+static int ensure_pool(void) {
+    P_LOCK(poolMutex);
+    if (poolStarted) {
+        int ok = poolCount > 0;
+        P_UNLOCK(poolMutex);
+        return ok;
+    }
+    poolStarted = 1;
+    {
+        long want = cpu_count();
+        long i;
+        if (want < 1) want = 1;
+        if (want > 64) want = 64;
+        poolThreads = (pthread_t *)xmalloc((size_t)want * sizeof(pthread_t));
+        poolCount = 0;
+        for (i = 0; i < want; i++) {
+            if (pthread_create(&poolThreads[poolCount], NULL, pool_worker_main, NULL) != 0) break;
+            poolCount++;
+        }
+    }
+    P_UNLOCK(poolMutex);
+    return poolCount > 0;
+}
+
+/* Queue a thread task on the pool. Returns 1 when queued, 0 when no pool
+   is available (caller falls back to a dedicated thread), and -1 when the
+   pool is stopping (shutdown in progress; caller must not touch the task,
+   which shutdown may already own). */
+static int pool_submit(PTask *task) {
+    if (!ensure_pool()) return 0;
+    P_LOCK(poolMutex);
+    if (poolStop) {
+        P_UNLOCK(poolMutex);
+        return -1;
+    }
+    task->isPooled = 1;
+    task->qnext = NULL;
+    if (poolTail) poolTail->qnext = task; else poolHead = task;
+    poolTail = task;
+    pthread_cond_signal(&poolCond);
+    P_UNLOCK(poolMutex);
+    return 1;
+}
+
+/* Begin stopping: workers finish queued jobs, then exit. Idempotent. */
+static void pool_stop_begin(void) {
+    P_LOCK(poolMutex);
+    if (!poolStop) {
+        poolStop = 1;
+        pthread_cond_broadcast(&poolCond);
+    }
+    P_UNLOCK(poolMutex);
+}
+
+/* Stop (idempotent) and join the workers. Call only after all tasks have
+   been joined, so the queue is drained and workers are parked or exiting. */
+static void pool_stop(void) {
+    long i;
+    pool_stop_begin();
+    for (i = 0; i < poolCount; i++) pthread_join(poolThreads[i], NULL);
+    free(poolThreads);
+    poolThreads = NULL;
+    poolCount = 0;
+}
+
+/* ============================ fibers (async tasks) ============================
+   An `async function` call never runs the body inline and never takes an
+   OS thread: it creates a fiber (own stack, own ThreadState) on a single
+   event-loop thread and returns a task handle immediately. Inside a
+   fiber, `await` on an unfinished task registers the fiber as a waiter
+   and switches back to the loop, so other fibers keep running. Thread
+   tasks (`thread function`, `spawn`, `parallel`) finish on their worker
+   threads and wake any waiting fibers via wake_fibers(). */
+
+#define FIBER_STACK_SIZE (8u << 20)
+#define FIBER_STACK_CACHE_MAX 32
+
+static _Thread_local Fiber *currentFiber;
+static FiberCtx loopCtx;
+static pthread_t loopThread;
+static int loopStarted, loopStop;
+static pthread_mutex_t loopMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t loopCond = PTHREAD_COND_INITIALIZER;
+static Fiber *readyHead, *readyTail;
+static Fiber *timerHead; /* fibers suspended in wait(), by deadline order of arrival */
+static void *fiberStackCache[FIBER_STACK_CACHE_MAX];
+static int fiberStackCacheN; /* loop thread only (freed after it joins) */
+#if !defined(__x86_64__) && !defined(__aarch64__)
+static ucontext_t loopUc;
+static _Thread_local Fiber *fiberStartArg;
+#endif
+
+#if defined(_WIN32) && defined(__x86_64__)
+__attribute__((naked)) static void fiber_ctx_switch(FiberCtx *from, FiberCtx *to) {
+    /* Microsoft x64 ABI: from=rcx, to=rdx; callee-saved rbx,rbp,rdi,rsi,r12-r15. */
+    __asm__ volatile(
+        "movq %rsp, 0(%rcx)\n\t"
+        "movq %rbx, 8(%rcx)\n\t"
+        "movq %rbp, 16(%rcx)\n\t"
+        "movq %rdi, 24(%rcx)\n\t"
+        "movq %rsi, 32(%rcx)\n\t"
+        "movq %r12, 40(%rcx)\n\t"
+        "movq %r13, 48(%rcx)\n\t"
+        "movq %r14, 56(%rcx)\n\t"
+        "movq %r15, 64(%rcx)\n\t"
+        "movq 0(%rdx), %rsp\n\t"
+        "movq 8(%rdx), %rbx\n\t"
+        "movq 16(%rdx), %rbp\n\t"
+        "movq 24(%rdx), %rdi\n\t"
+        "movq 32(%rdx), %rsi\n\t"
+        "movq 40(%rdx), %r12\n\t"
+        "movq 48(%rdx), %r13\n\t"
+        "movq 56(%rdx), %r14\n\t"
+        "movq 64(%rdx), %r15\n\t"
+        "movq 72(%rdx), %rcx\n\t"
+        "ret\n\t");
+}
+#elif defined(__x86_64__)
+__attribute__((naked)) static void fiber_ctx_switch(FiberCtx *from, FiberCtx *to) {
+    __asm__ volatile(
+        "movq %rsp, 0(%rdi)\n\t"
+        "movq %rbx, 8(%rdi)\n\t"
+        "movq %rbp, 16(%rdi)\n\t"
+        "movq %r12, 24(%rdi)\n\t"
+        "movq %r13, 32(%rdi)\n\t"
+        "movq %r14, 40(%rdi)\n\t"
+        "movq %r15, 48(%rdi)\n\t"
+        "movq 0(%rsi), %rsp\n\t"
+        "movq 8(%rsi), %rbx\n\t"
+        "movq 16(%rsi), %rbp\n\t"
+        "movq 24(%rsi), %r12\n\t"
+        "movq 32(%rsi), %r13\n\t"
+        "movq 40(%rsi), %r14\n\t"
+        "movq 48(%rsi), %r15\n\t"
+        "movq 56(%rsi), %rdi\n\t"
+        "ret\n\t");
+}
+#elif defined(__aarch64__)
+__attribute__((naked)) static void fiber_ctx_switch(FiberCtx *from, FiberCtx *to) {
+    __asm__ volatile(
+        "stp x19, x20, [x0]\n\t"
+        "stp x21, x22, [x0, 16]\n\t"
+        "stp x23, x24, [x0, 32]\n\t"
+        "stp x25, x26, [x0, 48]\n\t"
+        "stp x27, x28, [x0, 64]\n\t"
+        "stp x29, x30, [x0, 80]\n\t"
+        "str sp, [x0, 96]\n\t"
+        "ldp x19, x20, [x1]\n\t"
+        "ldp x21, x22, [x1, 16]\n\t"
+        "ldp x23, x24, [x1, 32]\n\t"
+        "ldp x25, x26, [x1, 48]\n\t"
+        "ldp x27, x28, [x1, 64]\n\t"
+        "ldp x29, x30, [x1, 80]\n\t"
+        "ldr x9, [x1, 96]\n\t"
+        "mov sp, x9\n\t"
+        "ldr x0, [x1, 104]\n\t"
+        "ret\n\t");
+}
+#endif
+
+static void fiber_trampoline(Fiber *f);
+#if !defined(__x86_64__) && !defined(__aarch64__)
+static void fiber_trampoline_entry(void) { fiber_trampoline(fiberStartArg); }
+#endif
+
+static void fiber_ctx_make(FiberCtx *ctx, void *base, size_t size, Fiber *arg) {
+#if defined(__x86_64__)
+    uintptr_t top = ((uintptr_t)base + size) & ~(uintptr_t)15;
+    memset(ctx, 0, sizeof *ctx);
+    void **slot = (void **)(top - 16);
+    *slot = (void *)fiber_trampoline;
+    ctx->sp = slot;
+    ctx->arg = arg;
+#elif defined(__aarch64__)
+    uintptr_t top = ((uintptr_t)base + size) & ~(uintptr_t)15;
+    memset(ctx, 0, sizeof *ctx);
+    ctx->lr = (void *)fiber_trampoline;
+    ctx->sp = (void *)top;
+    ctx->arg = arg;
+#else
+    (void)arg;
+    memset(ctx, 0, sizeof *ctx);
+    getcontext(&ctx->uc);
+    ctx->uc.uc_stack.ss_sp = base;
+    ctx->uc.uc_stack.ss_size = size;
+    ctx->uc.uc_link = &loopUc;
+    makecontext(&ctx->uc, fiber_trampoline_entry, 0);
+#endif
+}
+
+static void fiber_ctx_swap(FiberCtx *from, FiberCtx *to) {
+/* Returns when the counterpart context switches back to this one. */
+#if defined(__x86_64__) || defined(__aarch64__)
+    fiber_ctx_switch(from, to);
+#else
+    swapcontext(&from->uc, &to->uc);
+#endif
+}
+
+static void *fiber_stack_get(void) {
+    if (fiberStackCacheN > 0) return fiberStackCache[--fiberStackCacheN];
+    void *p = malloc(FIBER_STACK_SIZE);
+    if (!p) { fprintf(stderr, "piskra: Memory: out of memory\n"); fflush(stderr); _exit(1); }
+    return p;
+}
+static void fiber_stack_put(void *p) {
+    if (fiberStackCacheN < FIBER_STACK_CACHE_MAX) fiberStackCache[fiberStackCacheN++] = p;
+    else free(p);
+}
+
+static void enqueue_fiber(Fiber *f) {
+    pthread_mutex_lock(&loopMutex);
+    f->next = NULL;
+    if (readyTail) readyTail->next = f; else readyHead = f;
+    readyTail = f;
+    pthread_cond_signal(&loopCond);
+    pthread_mutex_unlock(&loopMutex);
+}
+
+static void wake_fibers(Fiber *list) {
+    if (!list) return;
+    Fiber *tail = list;
+    while (tail->waitNext) tail = tail->waitNext;
+    pthread_mutex_lock(&loopMutex);
+    for (Fiber *f = list; f;) {
+        Fiber *next = f->waitNext;
+        f->next = next;
+        f->waitNext = NULL;
+        f = next;
+    }
+    if (readyTail) readyTail->next = list; else readyHead = list;
+    readyTail = tail;
+    pthread_cond_signal(&loopCond);
+    pthread_mutex_unlock(&loopMutex);
+}
+
+static int ts_before(const struct timespec *a, const struct timespec *b) {
+    return a->tv_sec < b->tv_sec || (a->tv_sec == b->tv_sec && a->tv_nsec < b->tv_nsec);
+}
+/* Move every timer whose deadline has passed onto the ready tail.
+   loopMutex must be held. */
+static void timers_promote_locked(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    Fiber *expiredHead = NULL, *expiredTail = NULL;
+    Fiber **link = &timerHead;
+    while (*link) {
+        Fiber *f = *link;
+        if (!ts_before(&now, &f->deadline)) { /* deadline <= now: expired */
+            *link = f->timerNext;
+            f->timerNext = NULL;
+            f->next = NULL;
+            if (expiredTail) expiredTail->next = f; else expiredHead = f;
+            expiredTail = f;
+        } else link = &f->timerNext;
+    }
+    if (expiredHead) {
+        if (readyTail) readyTail->next = expiredHead; else readyHead = expiredHead;
+        readyTail = expiredTail;
+    }
+}
+static int timers_earliest_locked(struct timespec *out) {
+    Fiber *best = NULL;
+    for (Fiber *f = timerHead; f; f = f->timerNext)
+        if (!best || ts_before(&f->deadline, &best->deadline)) best = f;
+    if (!best) return 0;
+    *out = best->deadline;
+    return 1;
+}
+/* Suspend the current fiber until sec seconds pass. The event loop keeps
+   running other fibers meanwhile, waking this one when its deadline
+   passes (see event_loop_main). */
+static void p_fiber_sleep(double sec) {
+    Fiber *self = currentFiber;
+    struct timespec dl;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += (time_t)sec;
+    dl.tv_nsec += (long)((sec - (double)(time_t)sec) * 1000000000.0);
+    if (dl.tv_nsec >= 1000000000L) { dl.tv_nsec -= 1000000000L; dl.tv_sec++; }
+    pthread_mutex_lock(&loopMutex);
+    self->deadline = dl;
+    self->timerNext = timerHead;
+    timerHead = self;
+    pthread_mutex_unlock(&loopMutex);
+    fiber_ctx_swap(&self->ctx, &loopCtx);
+}
+/* Suspend the current fiber and requeue it at the ready tail, letting
+   every other ready fiber run first (wait(0) as a cooperative yield). */
+static void p_fiber_yield(void) {
+    Fiber *self = currentFiber;
+    enqueue_fiber(self);
+    fiber_ctx_swap(&self->ctx, &loopCtx);
+}
+/* Link/unlink a fiber's ThreadState without touching t_state (which the
+   spawner owns right now) and without draining pools (not thread exit). */
+static void fiber_state_link(ThreadState *st) {
+    memset(st, 0, sizeof *st);
+    pthread_mutex_lock(&threadMutex);
+    st->next = threadStates;
+    threadStates = st;
+    pthread_mutex_unlock(&threadMutex);
+}
+static void fiber_state_unlink(ThreadState *st) {
+    pthread_mutex_lock(&threadMutex);
+    ThreadState **link = &threadStates;
+    while (*link && *link != st) link = &(*link)->next;
+    if (*link) *link = st->next;
+    pthread_mutex_unlock(&threadMutex);
+    free(st->entries);
+    st->entries = NULL; st->len = st->cap = 0;
+}
+
+static void fiber_destroy(Fiber *f) {
+    fiber_state_unlink(&f->state);
+    if (f->stack) fiber_stack_put(f->stack);
+    free(f);
+}
+
+static void fiber_trampoline(Fiber *f) {
+    PTask *task = f->task;
+    PValue *result = NULL;
+    PValue *error = NULL;
+    int failed = call_guarded(task->function, task->argc, task->args, &result, &error);
+    pthread_mutex_lock(&task->mutex);
+    if (failed) {
+        task->failed = 1;
+        task->error = error; /* owned by task, unregistered */
+    } else {
+        task->result = result ? p_retain(result) : p_nil();
+    }
+    task->finished = 1;
+    Fiber *waiters = task->waiters;
+    task->waiters = NULL;
+    pthread_cond_broadcast(&task->completed);
+    pthread_mutex_unlock(&task->mutex);
+    f->state.gcDisabled++;
+    pop_to(0, 0); /* release fiber-local temporaries; the task holds its own refs */
+    f->state.gcDisabled--;
+    wake_fibers(waiters);
+    f->done = 1;
+    __atomic_sub_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
+    fiber_ctx_swap(&f->ctx, &loopCtx); /* never returns */
+    abort();
+}
+
+static ThreadState loopThreadState;
+static void *event_loop_main(void *unused) {
+    (void)unused;
+    thread_state_register_worker(&loopThreadState);
+    for (;;) {
+        pthread_mutex_lock(&loopMutex);
+        for (;;) {
+            timers_promote_locked();
+            if (readyHead || loopStop) break;
+            struct timespec dl;
+            if (timers_earliest_locked(&dl))
+                pthread_cond_timedwait(&loopCond, &loopMutex, &dl);
+            else
+                pthread_cond_wait(&loopCond, &loopMutex);
+        }
+        Fiber *f = readyHead;
+        if (!f) { pthread_mutex_unlock(&loopMutex); break; }
+        readyHead = f->next;
+        if (!readyHead) readyTail = NULL;
+        f->next = NULL;
+        pthread_mutex_unlock(&loopMutex);
+        if (!f->stack) {
+            f->stack = fiber_stack_get();
+            fiber_ctx_make(&f->ctx, f->stack, FIBER_STACK_SIZE, f);
+#if !defined(__x86_64__) && !defined(__aarch64__)
+            fiberStartArg = f;
+#endif
+        }
+        t_state = &f->state;
+        currentFiber = f;
+        fiber_ctx_swap(&loopCtx, &f->ctx);
+        currentFiber = NULL;
+        t_state = &loopThreadState;
+        if (f->done) fiber_destroy(f);
+    }
+    thread_state_unregister(&loopThreadState);
+    return NULL;
+}
+
+static int ensure_event_loop(void) {
+    pthread_mutex_lock(&loopMutex);
+    if (!loopStarted) {
+        loopStop = 0;
+        if (pthread_create(&loopThread, NULL, event_loop_main, NULL) != 0) {
+            pthread_mutex_unlock(&loopMutex);
+            return 0;
+        }
+        loopStarted = 1;
+    }
+    pthread_mutex_unlock(&loopMutex);
+    return 1;
+}
+
+static void event_loop_stop(void) {
+    pthread_mutex_lock(&loopMutex);
+    if (!loopStarted) { pthread_mutex_unlock(&loopMutex); return; }
+    loopStop = 1;
+    pthread_cond_broadcast(&loopCond);
+    pthread_mutex_unlock(&loopMutex);
+    pthread_join(loopThread, NULL);
+    loopStarted = 0;
+    loopStop = 0;
+    for (int i = 0; i < fiberStackCacheN; i++) free(fiberStackCache[i]);
+    fiberStackCacheN = 0;
+}
+
+/* `await` inside a fiber: suspend until the target task completes and the
+   loop re-dispatches this fiber. No locks are held across the suspension,
+   and the fiber's ThreadState/stack keep its temporaries intact. */
+static PValue *fiber_await(PValue *value) {
+    PValue *taskValue = p_deref(value);
+    if (!taskValue || taskValue->tag != V_TASK || !taskValue->as.task) {
+        raise_error(P_ERR_TYPE, "await expects a task");
+        return p_nil();
+    }
+    PTask *task = taskValue->as.task;
+    Fiber *self = currentFiber;
+    pthread_mutex_lock(&task->mutex);
+    if (!task->finished) {
+        self->waitNext = task->waiters;
+        task->waiters = self;
+        pthread_mutex_unlock(&task->mutex);
+        fiber_ctx_swap(&self->ctx, &loopCtx);
+    } else {
+        pthread_mutex_unlock(&task->mutex);
+    }
+    return await_finish(task);
+}
+
+static PValue *p_spawn_async(PValue *fnValue, long argc, PValue **argv) {
+    p_locks_active = 1;
+    PValue *fn = p_deref(fnValue);
+    if (!fn || fn->tag != V_FUNCTION || !fn->as.function.call) {
+        raise_error(P_ERR_TYPE, "spawn expects a function call");
+        return p_nil();
+    }
+    if (argc < 0) { raise_error(P_ERR_TYPE, "invalid async argument count"); return p_nil(); }
+    PValue **args = argc ? (PValue **)xmalloc((size_t)argc * sizeof(PValue *)) : NULL;
+    for (long i = 0; i < argc; i++) {
+        PValue *arg = argv ? p_deref(argv[i]) : p_nil();
+        args[i] = p_retain(arg);
+    }
+    PTask *task = (PTask *)xcalloc(1, sizeof(PTask));
+    pthread_mutex_init(&task->mutex, NULL);
+    pthread_cond_init(&task->completed, NULL);
+    task->function = p_retain(fn);
+    task->args = args;
+    task->argc = argc;
+    task->isAsync = 1;
+    Fiber *f = (Fiber *)xcalloc(1, sizeof(Fiber));
+    f->task = task;
+    task->fiber = f;
+    fiber_state_link(&f->state);
+    PValue *handle = new_value(V_TASK);
+    handle->as.task = task;
+    int refused = 0; /* 1 = shutting down, 2 = no event loop */
+    if (!ensure_event_loop()) refused = 2;
+    if (!refused) {
+        P_LOCK(taskMutex);
+        if (shuttingDown) refused = 1;
+        else { task->next = tasks; tasks = task; }
+        P_UNLOCK(taskMutex);
+    }
+    if (refused) {
+        fiber_state_unlink(&f->state);
+        free(f);
+        p_release(task->function);
+        for (long i = 0; i < argc; i++) p_release(task->args[i]);
+        free(task->args);
+        pthread_cond_destroy(&task->completed);
+        pthread_mutex_destroy(&task->mutex);
+        free(task);
+        p_release(handle);
+        raise_error(P_ERR_TYPE, refused == 2 ? "failed to create event loop" : "cannot spawn while shutting down");
+        return p_nil();
+    }
+    own(handle);
+    __atomic_add_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
+    enqueue_fiber(f);
+    return handle;
+}
+
 PValue *p_spawn(PValue *fnValue, long argc, PValue **argv, long parallel) {
     p_locks_active = 1;
     PValue *fn = p_deref(fnValue);
@@ -2168,6 +4031,7 @@ PValue *p_spawn(PValue *fnValue, long argc, PValue **argv, long parallel) {
         return p_nil();
     }
     if (argc < 0) { raise_error(P_ERR_TYPE, "invalid async argument count"); return p_nil(); }
+    if (fn->as.function.kind == 1) return p_spawn_async(fnValue, argc, argv);
     PValue **args = argc ? (PValue **)xmalloc((size_t)argc * sizeof(PValue *)) : NULL;
     for (long i = 0; i < argc; i++) {
         PValue *arg = argv ? p_deref(argv[i]) : p_nil();
@@ -2188,31 +4052,79 @@ PValue *p_spawn(PValue *fnValue, long argc, PValue **argv, long parallel) {
     P_UNLOCK(taskMutex);
     own(handle);
     __atomic_add_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
-    P_LOCK(taskMutex);
-    if (shuttingDown) {
-        P_UNLOCK(taskMutex);
-        __atomic_sub_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
-        raise_error(P_ERR_TYPE, "cannot spawn while shutting down");
-        return p_nil();
-    }
-    int status = pthread_create(&task->thread, NULL, task_worker, task);
-    P_UNLOCK(taskMutex);
-    if (status != 0) {
-        __atomic_sub_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
-        p_release(task->function);
-        for (long i = 0; i < argc; i++) p_release(task->args[i]);
-        free(task->args);
-        pthread_cond_destroy(&task->completed);
-        pthread_mutex_destroy(&task->mutex);
-        free(task);
-        raise_error(P_ERR_TYPE, "failed to create native task");
-        return p_nil();
+    {
+        int queued = pool_submit(task);
+        if (queued < 0) {
+            /* Shutdown owns the task now; do not touch its fields. */
+            __atomic_sub_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
+            raise_error(P_ERR_TYPE, "cannot spawn while shutting down");
+            return p_nil();
+        }
+        if (!queued) {
+            int status;
+            P_LOCK(taskMutex);
+            if (shuttingDown) {
+                P_UNLOCK(taskMutex);
+                __atomic_sub_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
+                raise_error(P_ERR_TYPE, "cannot spawn while shutting down");
+                return p_nil();
+            }
+            status = pthread_create(&task->thread, NULL, task_worker, task);
+            P_UNLOCK(taskMutex);
+            if (status != 0) {
+                __atomic_sub_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
+                p_release(task->function);
+                for (long i = 0; i < argc; i++) p_release(task->args[i]);
+                free(task->args);
+                pthread_cond_destroy(&task->completed);
+                pthread_mutex_destroy(&task->mutex);
+                free(task);
+                raise_error(P_ERR_TYPE, "failed to create native task");
+                return p_nil();
+            }
+        }
     }
     return handle;
 }
 static void join_task(PTask *task) {
     pthread_mutex_lock(&task->mutex);
     if (task->joined) { pthread_mutex_unlock(&task->mutex); return; }
+    if (task->isAsync || task->isPooled) {
+        /* No dedicated OS thread to join: a fiber finishes on the
+           event-loop thread and a pooled task on a pool worker; both
+           broadcast completion like a dedicated worker would. */
+        if (task->isPooled && inPoolWorker) {
+            /* Work-helping await: instead of blocking this worker while
+               the awaited task sits in the queue behind it, run queued
+               jobs inline until the task finishes. The task mutex is
+               dropped while helping (a helped job may await this task),
+               and polling waits are short. */
+            for (;;) {
+                if (task->finished) break;
+                pthread_mutex_unlock(&task->mutex);
+                if (!pool_help_one()) {
+#if defined(_WIN32)
+                    Sleep(1);
+                    pthread_mutex_lock(&task->mutex);
+#else
+                    struct timespec ts;
+                    clock_gettime(CLOCK_REALTIME, &ts);
+                    ts.tv_nsec += 1000000L;
+                    if (ts.tv_nsec >= 1000000000L) { ts.tv_nsec -= 1000000000L; ts.tv_sec++; }
+                    pthread_mutex_lock(&task->mutex);
+                    if (!task->finished) pthread_cond_timedwait(&task->completed, &task->mutex, &ts);
+#endif
+                } else {
+                    pthread_mutex_lock(&task->mutex);
+                }
+            }
+        } else {
+            while (!task->finished) pthread_cond_wait(&task->completed, &task->mutex);
+        }
+        task->joined = 1;
+        pthread_mutex_unlock(&task->mutex);
+        return;
+    }
     while (task->joining) pthread_cond_wait(&task->completed, &task->mutex);
     if (task->finished) { task->joined = 1; pthread_mutex_unlock(&task->mutex); return; }
     task->joining = 1;
@@ -2223,14 +4135,7 @@ static void join_task(PTask *task) {
     pthread_cond_broadcast(&task->completed);
     pthread_mutex_unlock(&task->mutex);
 }
-PValue *p_await(PValue *value) {
-    PValue *taskValue = p_deref(value);
-    if (!taskValue || taskValue->tag != V_TASK || !taskValue->as.task) {
-        raise_error(P_ERR_TYPE, "await expects a task");
-        return p_nil();
-    }
-    PTask *task = taskValue->as.task;
-    join_task(task);
+static PValue *await_finish(PTask *task) {
     pthread_mutex_lock(&task->mutex);
     int failed = task->failed;
     PValue *result = task->result;
@@ -2256,6 +4161,18 @@ PValue *p_await(PValue *value) {
         return p_nil();
     }
     return own(p_retain(result ? result : p_nil()));
+}
+
+PValue *p_await(PValue *value) {
+    if (currentFiber) return fiber_await(value);
+    PValue *taskValue = p_deref(value);
+    if (!taskValue || taskValue->tag != V_TASK || !taskValue->as.task) {
+        raise_error(P_ERR_TYPE, "await expects a task");
+        return p_nil();
+    }
+    PTask *task = taskValue->as.task;
+    join_task(task);
+    return await_finish(task);
 }
 
 /* ============================ garbage collection ============================ */
@@ -2295,6 +4212,12 @@ static void gc_mark_all(MarkStack *ms) {
     for (PExcFrame *f = excFrames; f; f = f->next) if (f->error) ms_value(ms, f->error);
     P_UNLOCK(threadMutex);
     ms_env(ms, globalEnv);
+    for (ModuleEntry *me = moduleList; me; me = me->next) {
+        if (me->value) ms_value(ms, me->value);
+        if (me->initResult) ms_value(ms, me->initResult);
+        if (me->moduleEnv) ms_env(ms, me->moduleEnv);
+        if (me->exportsEnv) ms_env(ms, me->exportsEnv);
+    }
     P_LOCK(extensionMutex);
     for (Extension *e = extensions; e; e = e->next) ms_value(ms, e->function);
     P_UNLOCK(extensionMutex);
@@ -2311,7 +4234,7 @@ static void gc_mark_all(MarkStack *ms) {
             PValue *v = ms->values[--ms->vlen];
             switch (v->tag) {
                 case V_LIST:
-                    if (!v->as.list.integerOnly)
+                    if (!v->as.list.storageKind)
                         for (size_t i = 0; i < v->as.list.len; i++) ms_value(ms, v->as.list.items[i]);
                     break;
                 case V_MAP:
@@ -2322,9 +4245,12 @@ static void gc_mark_all(MarkStack *ms) {
                     if (v->as.map.viewEnv) ms_env(ms, v->as.map.viewEnv);
                     break;
                 case V_FUNCTION: ms_env(ms, v->as.function.env); break;
+                case V_MODULE: ms_env(ms, v->as.module.exports); break;
                 case V_REF: ms_cell(ms, v->as.reference.cell); break;
                 default: break;
             }
+            if (v->meta)
+                for (int i = 0; i < P_META_COUNT; i++) ms_value(ms, v->meta->hooks[i]);
         }
         while (ms->elen) {
             PEnv *e = ms->envs[--ms->elen];
@@ -2345,39 +4271,48 @@ static void gc_mark_all(MarkStack *ms) {
 static void gc_sever_value(PValue *v) {
     switch (v->tag) {
         case V_LIST:
-            if (!v->as.list.integerOnly && v->as.list.items) {
+            if (!v->as.list.storageKind && v->as.list.items) {
                 for (size_t i = 0; i < v->as.list.len; i++) {
                     PValue *item = v->as.list.items[i];
                     if (item && !item->gcGone && item->rc >= 0) continue;
-                    if (item && item->gcGone) v->as.list.items[i] = NULL;
+                    if (item && (item->gcGone || item->rc < 0)) v->as.list.items[i] = NULL;
                 }
             }
             break;
         case V_MAP: {
             for (Entry *e = v->as.map.first; e; e = e->next) {
-                if (e->keyValue && e->keyValue->gcGone) e->keyValue = NULL;
-                if (e->value && e->value->gcGone) e->value = NULL;
+                if (e->keyValue && (e->keyValue->gcGone || e->keyValue->rc < 0)) e->keyValue = NULL;
+                if (e->value && (e->value->gcGone || e->value->rc < 0)) e->value = NULL;
             }
-            if (v->as.map.viewEnv && v->as.map.viewEnv->gcGone) v->as.map.viewEnv = NULL;
+            if (v->as.map.viewEnv && (v->as.map.viewEnv->gcGone || v->as.map.viewEnv->rc < 0)) v->as.map.viewEnv = NULL;
             break;
         }
         case V_FUNCTION:
-            if (v->as.function.env && v->as.function.env->gcGone) v->as.function.env = NULL;
+            if (v->as.function.env && (v->as.function.env->gcGone || v->as.function.env->rc < 0)) v->as.function.env = NULL;
+            break;
+        case V_MODULE:
+            if (v->as.module.exports && (v->as.module.exports->gcGone || v->as.module.exports->rc < 0)) v->as.module.exports = NULL;
             break;
         case V_REF:
-            if (v->as.reference.cell && v->as.reference.cell->gcGone) v->as.reference.cell = NULL;
+            if (v->as.reference.cell && (v->as.reference.cell->gcGone || v->as.reference.cell->rc < 0)) v->as.reference.cell = NULL;
             break;
         default: break;
+    }
+    if (v->meta) {
+        for (int i = 0; i < P_META_COUNT; i++) {
+            PValue *h = v->meta->hooks[i];
+            if (h && (h->gcGone || h->rc < 0)) v->meta->hooks[i] = NULL;
+        }
     }
 }
 static void gc_sever_env(PEnv *env) {
     for (EnvEntry *e = (EnvEntry *)env->first; e; e = e->next) {
-        if (e->cell && e->cell->gcGone) e->cell = NULL;
+        if (e->cell && (e->cell->gcGone || e->cell->rc < 0)) e->cell = NULL;
     }
-    if (env->parent && env->parent->gcGone) env->parent = NULL;
+    if (env->parent && (env->parent->gcGone || env->parent->rc < 0)) env->parent = NULL;
 }
 static void gc_sever_cell(PCell *cell) {
-    if (cell->value && cell->value->gcGone) cell->value = NULL;
+    if (cell->value && (cell->value->gcGone || cell->value->rc < 0)) cell->value = NULL;
 }
 
 static void gc_collect(int all) {
@@ -2436,22 +4371,22 @@ static void gc_collect(int all) {
     for (size_t i = 0; i < nDeadCells; i++) gc_sever_cell(deadCells[i]);
     /* Phase 2: destroy each queued object once. */
     for (size_t i = 0; i < nDeadValues; i++) {
-        DestroyWork w = {0};
+        DestroyWork w; work_init(&w);
         work_push(&w, 0, deadValues[i]);
         process_destroy_work(&w);
-        free(w.items);
+        work_dispose(&w);
     }
     for (size_t i = 0; i < nDeadEnvs; i++) {
-        DestroyWork w = {0};
+        DestroyWork w; work_init(&w);
         work_push(&w, 1, deadEnvs[i]);
         process_destroy_work(&w);
-        free(w.items);
+        work_dispose(&w);
     }
     for (size_t i = 0; i < nDeadCells; i++) {
-        DestroyWork w = {0};
+        DestroyWork w; work_init(&w);
         work_push(&w, 2, deadCells[i]);
         process_destroy_work(&w);
-        free(w.items);
+        work_dispose(&w);
     }
     free(deadValues); free(deadEnvs); free(deadCells);
     free(ms.values); free(ms.envs); free(ms.cells);
@@ -2461,7 +4396,12 @@ static void gc_collect(int all) {
 }
 static void gc_maybe(void) {
     if (gcCollecting) return;
-    if (gcAllocSinceCollect < gcThreshold) return;
+    /* Pace sweeps by tracked live set: cost per sweep is O(tracked), so
+       triggering after O(tracked) allocations keeps it amortized O(1) and
+       off allocation hot paths (bounded between 4k and 1M allocations). */
+    long thr = gcTracked + 4096;
+    if (thr > 1048576) thr = 1048576;
+    if (gcAllocSinceCollect < thr) return;
     if (insideTask) return;
     gcAllocSinceCollect = 0;
     gc_collect(0);
@@ -2476,6 +4416,7 @@ static PValue typeList = { .tag = V_STRING, .rc = -1, .as.string = { (char *)"li
 static PValue typeMap = { .tag = V_STRING, .rc = -1, .as.string = { (char *)"map", 3, 4 } };
 static PValue typeFunction = { .tag = V_STRING, .rc = -1, .as.string = { (char *)"function", 8, 9 } };
 static PValue typeTask = { .tag = V_STRING, .rc = -1, .as.string = { (char *)"task", 4, 5 } };
+static PValue typeModule = { .tag = V_STRING, .rc = -1, .as.string = { (char *)"Module", 6, 7 } };
 PValue *p_type_of(PValue *v) {
     v = p_deref(v);
     switch (v ? v->tag : V_NIL) {
@@ -2486,6 +4427,7 @@ PValue *p_type_of(PValue *v) {
         case V_MAP: return &typeMap;
         case V_FUNCTION: return &typeFunction;
         case V_TASK: return &typeTask;
+        case V_MODULE: return &typeModule;
         default: return &typeNil;
     }
 }
@@ -2501,6 +4443,7 @@ int p_type_matches(PValue *v, const char *name) {
         case V_MAP: return strcmp(name, "map") == 0;
         case V_FUNCTION: return strcmp(name, "function") == 0;
         case V_TASK: return strcmp(name, "task") == 0;
+        case V_MODULE: return strcmp(name, "module") == 0 || strcmp(name, "Module") == 0;
         default: return strcmp(name, "nil") == 0;
     }
 }
@@ -2520,6 +4463,8 @@ static void check_descriptor(PValue *value, const char *desc) {
         ok = value && value->tag == V_LIST;
     } else if (!strcmp(desc, "Map") || !strcmp(desc, "map") || !strncmp(desc, "Map<", 4)) {
         ok = value && value->tag == V_MAP;
+    } else if (!strcmp(desc, "Module") || !strcmp(desc, "module")) {
+        ok = value && value->tag == V_MODULE;
     } else if (!strcmp(desc, "Function") || !strcmp(desc, "function") || !strncmp(desc, "function(", 9) || !strncmp(desc, "Function(", 9)) {
         ok = value && value->tag == V_FUNCTION;
     } else {
@@ -2533,6 +4478,42 @@ static void check_descriptor(PValue *value, const char *desc) {
     }
 }
 void p_check_type(PValue *value, const char *descriptor) { check_descriptor(p_deref(value), descriptor); }
+
+/* Deep-freeze: mark `value` and every list/map/string reachable from it as
+   immutable. Iterative (explicit worklist) so deeply nested const values
+   cannot overflow the C stack; the frozen flag doubles as the visited
+   marker, so cyclic structures terminate. References are never followed:
+   freezing through a by-ref parameter would freeze the caller's variable.
+   Globals-view maps are flagged but not descended into (their entries are
+   live environment cells, not owned contents). */
+void p_freeze(PValue *value) {
+    if (!value || value->rc < 0) return; /* immortal singletons need no flag */
+    PValue **stack = NULL;
+    size_t len = 0, cap = 0;
+    if (len == cap) { cap = cap ? cap * 2 : 64; stack = (PValue **)xrealloc(stack, cap * sizeof(PValue *)); }
+    stack[len++] = value;
+    while (len) {
+        PValue *v = stack[--len];
+        if (!v || v->rc < 0 || v->frozen) continue;
+        if (v->tag == V_REF) continue;
+        v->frozen = 1;
+        if (v->tag == V_LIST) {
+            if (!v->as.list.storageKind) {
+                for (size_t i = 0; i < v->as.list.len; i++) {
+                    if (len == cap) { cap = cap ? cap * 2 : 64; stack = (PValue **)xrealloc(stack, cap * sizeof(PValue *)); }
+                    stack[len++] = v->as.list.items[i];
+                }
+            }
+        } else if (v->tag == V_MAP && !v->as.map.viewEnv) {
+            for (Entry *e = v->as.map.first; e; e = e->next) {
+                if (len + 2 > cap) { cap = cap ? cap * 2 : 64; while (len + 2 > cap) cap *= 2; stack = (PValue **)xrealloc(stack, cap * sizeof(PValue *)); }
+                stack[len++] = e->keyValue;
+                stack[len++] = e->value;
+            }
+        }
+    }
+    free(stack);
+}
 
 /* ---------- stdlib implementations ---------- */
 static PValue *bi_range(PEnv *e, long n, PValue **a) {
@@ -2551,6 +4532,67 @@ static PValue *bi_range(PEnv *e, long n, PValue **a) {
     return own(items);
 }
 static PValue *bi_print(PEnv *e, long n, PValue **a) { (void)e; return p_print_values(n, a); }
+static PValue *bi_wait(PEnv *e, long n, PValue **a) {
+    (void)e;
+    double sec = n ? number(p_deref(a[0])) : 1.0;
+    if (currentFiber) {
+        /* Inside a fiber the OS thread belongs to the event loop:
+           suspend this fiber instead of sleeping the thread, so other
+           async tasks keep running during the wait. */
+        if (sec > 0) p_fiber_sleep(sec);
+        else p_fiber_yield();
+        return p_nil();
+    }
+    if (!(sec > 0)) return p_nil();
+#if defined(_WIN32)
+    double remaining = sec * 1000.0;
+    while (remaining > 0) {
+        DWORD chunk = remaining > 60000.0 ? 60000 : (DWORD)(remaining + 0.5);
+        Sleep(chunk);
+        remaining -= (double)chunk;
+    }
+#else
+    struct timespec ts;
+    ts.tv_sec = (time_t)sec;
+    ts.tv_nsec = (long)((sec - (double)ts.tv_sec) * 1000000000.0);
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) { }
+#endif
+    return p_nil();
+}
+static PValue *bi_input(PEnv *e, long n, PValue **a) {
+    (void)e;
+    if (n) {
+        PValue *prompt = p_deref(a[0]);
+        if (prompt && prompt->tag == V_STRING) { fputs(prompt->as.string.data, stdout); fflush(stdout); }
+    }
+    /* Portable line reader (no getline dependency): growable buffer,
+       stops at '\n' or EOF, strips one trailing '\r'. */
+    size_t cap = 128, len = 0;
+    char *line = (char *)xmalloc(cap);
+    int c;
+    while ((c = fgetc(stdin)) != EOF) {
+        if (c == '\n') break;
+        if (len + 1 >= cap) { cap *= 2; line = (char *)xrealloc(line, cap); }
+        line[len++] = (char)c;
+    }
+    if (len > 0 && line[len - 1] == '\r') len--;
+    line[len] = '\0';
+    PValue *result = own(raw_string(line));
+    free(line);
+    return result;
+}
+static PValue *bi_clear(PEnv *e, long n, PValue **a) {
+    (void)e; (void)n; (void)a;
+    fputs("\033[2J\033[H", stdout);
+    fflush(stdout);
+    return p_nil();
+}
+static PValue *bi_exit(PEnv *e, long n, PValue **a) {
+    (void)e;
+    int code = n ? (int)integer(p_deref(a[0])) : 0;
+    fflush(NULL);
+    _exit(code);
+}
 static PValue *bi_len(PEnv *e, long n, PValue **a) { (void)e; return own(raw_int(n ? p_count(p_deref(a[0])) : 0)); }
 static PValue *bi_str(PEnv *e, long n, PValue **a) { (void)e; return n ? p_to_string(a[0]) : own(raw_string("")); }
 static PValue *bi_int(PEnv *e, long n, PValue **a) { (void)e; return own(raw_int(n ? integer(p_deref(a[0])) : 0)); }
@@ -2651,7 +4693,7 @@ static void list_append_all(PValue *out, PValue *src) {
 }
 static long long list_index_of(PValue *list, PValue *needle) {
     needle = p_deref(needle);
-    if (list->as.list.integerOnly && needle && needle->tag == V_INT) {
+                if (list->as.list.storageKind == P_LIST_INT && needle && needle->tag == V_INT) {
         long long want = needle->as.integer, n = p_count(list);
         for (long long i = 0; i < n; i++) if (list_load_int(list, (size_t)i) == want) return i + 1;
         return 0;
@@ -2671,7 +4713,7 @@ static PValue *bi_sort(PEnv *e, long n, PValue **a) {
     if (!src) return p_nil();
     PValue *out = raw_list();
     long long len = p_count(src);
-    if (src->as.list.integerOnly) {
+    if (src->as.list.storageKind == P_LIST_INT) {
         long long *tmp = len ? (long long *)xmalloc((size_t)len * sizeof(long long)) : NULL;
         for (long long i = 0; i < len; i++) tmp[i] = list_load_int(src, (size_t)i);
         psort_longs(tmp, (long)len);
@@ -2884,7 +4926,7 @@ static PValue *bi_sum(PEnv *e, long n, PValue **a) {
     PValue *src = require_list(a[0], "sum");
     if (!src) return p_nil();
     long long len = p_count(src);
-    if (src->as.list.integerOnly) {
+    if (src->as.list.storageKind == P_LIST_INT) {
         unsigned long long s = 0;
         for (long long i = 0; i < len; i++) s += (unsigned long long)list_load_int(src, (size_t)i);
         return own(raw_int((long long)s));
@@ -2973,29 +5015,9 @@ static PValue *bi_delete(PEnv *e, long n, PValue **a) {
     PValue *m = p_deref(a[0]);
     if (!m || m->tag != V_MAP) { raise_error(P_ERR_TYPE, "delete expects a map"); return p_nil(); }
     if (m->as.map.viewEnv) { raise_error(P_ERR_TYPE, "cannot delete from the globals view"); return p_nil(); }
+    check_not_frozen(m);
     PValue *key = p_deref(a[1]);
-    P_LOCK(valueMutex);
-    Entry **link = &m->as.map.first;
-    Entry *prev = NULL;
-    while (*link) {
-        Entry *cur = *link;
-        if (equal(cur->keyValue, key)) {
-            *link = cur->next;
-            if (m->as.map.last == cur) m->as.map.last = prev;
-            m->as.map.len--;
-            m->as.map.gen++;
-            PValue *removed = p_retain(cur->value);
-            P_UNLOCK(valueMutex);
-            p_release(cur->keyValue);
-            p_release(cur->value);
-            free(cur);
-            return own(removed);
-        }
-        prev = cur;
-        link = &cur->next;
-    }
-    P_UNLOCK(valueMutex);
-    return p_nil();
+    return own(map_delete_entry(m, key));
 }
 static PValue *bi_merge(PEnv *e, long n, PValue **a) {
     (void)e;
@@ -3255,7 +5277,7 @@ static PValue *bi_pow(PEnv *e, long n, PValue **a) {
 
 /* ============================ builtins registry ============================ */
 static void install(PEnv *env, const char *name, PFunction fn, long params, const char *refFlags) {
-    PValue *f = raw_function(fn, env, refFlags, params);
+    PValue *f = raw_function(fn, env, refFlags, params, 0);
     p_env_define(env, name, f);
     p_release(f);
 }
@@ -3293,6 +5315,10 @@ void p_install_builtins(PEnv *env) {
     install(env, "type", bi_type, 0, "");
     install(env, "copy", bi_copy, 1, "");
     install(env, "globals", bi_globals, 0, "");
+    install(env, "wait", bi_wait, 1, "");
+    install(env, "input", bi_input, 1, "");
+    install(env, "clear", bi_clear, 0, "");
+    install(env, "exit", bi_exit, 1, "");
     install(env, "sort", bi_sort, 1, "");
     install(env, "reverse", bi_reverse, 1, "");
     install(env, "slice", bi_slice, 3, "");
@@ -3384,8 +5410,15 @@ PValue *p_ic_index(PValue *obj, const char *key, MapIC *ic) {
         }
         Entry *e = map_find_string(obj, key);
         ic->map = obj; ic->entry = e; ic->gen = obj->as.map.gen;
-        PValue *v = e ? p_retain(e->value) : p_nil();
+        PValue *v = e ? p_retain(e->value) : NULL;
         P_UNLOCK(valueMutex);
+        if (!v) {
+            /* Misses go through the generic path so metatable hooks
+               (onIndex) and registrars apply. */
+            PValue *bk = own(raw_string(key ? key : ""));
+            PValue *r = index_fresh(obj, bk);
+            return own(r);
+        }
         return own(v);
     }
     return p_index_string(obj, key);
@@ -3400,8 +5433,9 @@ PValue *p_ic_field(PValue *obj, const char *key, MapIC *ic) {
         }
         Entry *e = map_find_string(obj, key);
         ic->map = obj; ic->entry = e; ic->gen = obj->as.map.gen;
-        PValue *v = e ? p_retain(e->value) : p_nil();
+        PValue *v = e ? p_retain(e->value) : NULL;
         P_UNLOCK(valueMutex);
+        if (!v) return own(field_fresh(obj, key));
         return own(v);
     }
     return p_field(obj, key);
@@ -3409,9 +5443,502 @@ PValue *p_ic_field(PValue *obj, const char *key, MapIC *ic) {
 PValue *p_own_cached(PValue *value) { return p_own_borrowed(value); }
 
 /* ============================ shutdown / init ============================ */
+
+
+/* ============================ built-in math module ============================ */
+/* Registered in p_init under the key "math", so `import math from "math"`
+   (and named imports from "math") resolve to it whenever the driver finds
+   no file by that name. The driver keeps its own copy of the export list
+   for compile-time checking — keep the two in sync. Several exports are
+   the very functions installed as globals (sqrt, pow, ...) so behavior
+   matches exactly; the rest are thin libm wrappers in the same style. */
+
+static uint64_t rngState[4];
+static int rngSeeded;
+
+static uint64_t rng_rotl(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
+
+static uint64_t rng_splitmix64(uint64_t *state) {
+    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+static void rng_seed(uint64_t seed) {
+    uint64_t s = seed;
+    for (int i = 0; i < 4; i++) rngState[i] = rng_splitmix64(&s);
+    rngSeeded = 1;
+}
+
+static void rng_ensure_seeded(void) {
+    uint64_t s;
+    if (rngSeeded) return;
+    s = (uint64_t)time(NULL) * 0x9E3779B97F4A7C15ULL;
+#if defined(_WIN32)
+    s ^= (uint64_t)GetCurrentProcessId() << 32;
+#else
+    s ^= (uint64_t)getpid() << 32;
+#endif
+    s ^= (uint64_t)(uintptr_t)rngState;
+    s ^= (uint64_t)clock() << 17;
+    rng_seed(s ^ (uint64_t)time(NULL) * 2654435761ULL);
+}
+
+static uint64_t rng_next(void) {
+    /* xoshiro256** */
+    uint64_t *s = rngState;
+    uint64_t t = s[1] << 17;
+    uint64_t result = rng_rotl(s[1] * 5, 7) * 9;
+    s[2] ^= s[0];
+    s[3] ^= s[1];
+    s[1] ^= s[2];
+    s[0] ^= s[3];
+    s[2] ^= t;
+    s[3] = rng_rotl(s[3], 45);
+    return result;
+}
+
+static long long rng_int_range(long long lo, long long hi) {
+    /* Uniform in [lo, hi] inclusive (Lemire's method with rejection). */
+    uint64_t span = (uint64_t)hi - (uint64_t)lo + 1ULL;
+    uint64_t x, l;
+    __uint128_t m;
+    if (span == 0) return (long long)rng_next(); /* full-range wrap edge */
+    x = rng_next();
+    m = (__uint128_t)x * span;
+    l = (uint64_t)m;
+    if (l < span) {
+        uint64_t t = (0ULL - span) % span;
+        while (l < t) {
+            x = rng_next();
+            m = (__uint128_t)x * span;
+            l = (uint64_t)m;
+        }
+    }
+    return lo + (long long)(m >> 64);
+}
+
+static long long math_bound_int(PValue *v, const char *message) {
+    double d = number(p_deref(v));
+    if (!isfinite(d) || d != floor(d)) { raise_error(P_ERR_TYPE, message); return 0; }
+    if (d < -9.0e18 || d > 9.0e18) { raise_error(P_ERR_MATH, message); return 0; }
+    return (long long)d;
+}
+
+static PValue *bi_math_random(PEnv *e, long n, PValue **a) {
+    /* random() -> float in [0, 1); random(m) -> int in [1, m];
+       random(m, n) -> int in [m, n] (all bounds inclusive). */
+    long long lo = 1, hi = 0;
+    (void)e;
+    if (n > 2) { raise_error(P_ERR_TYPE, "math.random expects zero to two arguments"); return p_nil(); }
+    if (n == 1) {
+        hi = math_bound_int(a[0], "math.random upper bound must be an integer");
+        if (hi < 1) { raise_error(P_ERR_MATH, "math.random upper bound must be at least 1"); return p_nil(); }
+    } else if (n == 2) {
+        lo = math_bound_int(a[0], "math.random bounds must be integers");
+        hi = math_bound_int(a[1], "math.random bounds must be integers");
+        if (lo > hi) { raise_error(P_ERR_MATH, "math.random lower bound exceeds upper bound"); return p_nil(); }
+    }
+    P_LOCK(valueMutex);
+    rng_ensure_seeded();
+    if (n == 0) {
+        double d = (double)(rng_next() >> 11) * (1.0 / 9007199254740992.0);
+        P_UNLOCK(valueMutex);
+        return own(p_float(d));
+    }
+    {
+        long long r = rng_int_range(lo, hi);
+        P_UNLOCK(valueMutex);
+        return own(p_int(r));
+    }
+}
+
+static PValue *bi_math_randomseed(PEnv *e, long n, PValue **a) {
+    double d;
+    int64_t seed;
+    (void)e;
+    if (n < 1) { raise_error(P_ERR_TYPE, "math.randomseed expects a seed number"); return p_nil(); }
+    d = number(p_deref(a[0]));
+    if (!isfinite(d)) { raise_error(P_ERR_TYPE, "math.randomseed expects a finite number"); return p_nil(); }
+    seed = (d >= -9.0e18 && d <= 9.0e18) ? (int64_t)d : 0;
+    P_LOCK(valueMutex);
+    rng_seed((uint64_t)seed);
+    P_UNLOCK(valueMutex);
+    return p_nil();
+}
+
+#define MATH_UNARY(funcname, libm) \
+    static PValue *bi_math_##funcname(PEnv *e, long n, PValue **a) { \
+        (void)e; \
+        if (n < 1) { raise_error(P_ERR_TYPE, #funcname " expects a number"); return p_nil(); } \
+        return own(p_float(libm(number(p_deref(a[0]))))); \
+    }
+MATH_UNARY(sin, sin)
+MATH_UNARY(cos, cos)
+MATH_UNARY(tan, tan)
+MATH_UNARY(asin, asin)
+MATH_UNARY(acos, acos)
+MATH_UNARY(atan, atan)
+MATH_UNARY(exp, exp)
+MATH_UNARY(log, log)
+MATH_UNARY(log10, log10)
+#undef MATH_UNARY
+
+static PValue *bi_math_atan2(PEnv *e, long n, PValue **a) {
+    (void)e;
+    if (n < 2) { raise_error(P_ERR_TYPE, "atan2 expects two numbers"); return p_nil(); }
+    return own(p_float(atan2(number(p_deref(a[0])), number(p_deref(a[1])))));
+}
+
+static PValue *builtin_math_init(PEnv *env, long argc, PValue **argv) {
+    (void)argc; (void)argv;
+    p_env_define(env, "PI", p_float(3.14159265358979323846));
+    p_env_define(env, "E", p_float(2.71828182845904523536));
+    p_env_define(env, "TAU", p_float(6.28318530717958647692));
+    install(env, "sqrt", bi_sqrt, 1, "");
+    install(env, "pow", bi_pow, 2, "");
+    install(env, "abs", bi_abs, 1, "");
+    install(env, "floor", bi_floor, 1, "");
+    install(env, "ceil", bi_ceil, 1, "");
+    install(env, "round", bi_round, 1, "");
+    install(env, "min", bi_min, 1, "");
+    install(env, "max", bi_max, 1, "");
+    install(env, "sin", bi_math_sin, 1, "");
+    install(env, "cos", bi_math_cos, 1, "");
+    install(env, "tan", bi_math_tan, 1, "");
+    install(env, "asin", bi_math_asin, 1, "");
+    install(env, "acos", bi_math_acos, 1, "");
+    install(env, "atan", bi_math_atan, 1, "");
+    install(env, "atan2", bi_math_atan2, 2, "");
+    install(env, "exp", bi_math_exp, 1, "");
+    install(env, "log", bi_math_log, 1, "");
+    install(env, "log10", bi_math_log10, 1, "");
+    install(env, "random", bi_math_random, 0, "");
+    install(env, "randomseed", bi_math_randomseed, 1, "");
+    return p_nil();
+}
+
+/* ============================ modules ============================ */
+/* Every module of the program (Piskra and native) is registered by
+   generated glue before the entry module runs. A module has two
+   environments: the module env (all top-level bindings, parented to the
+   global env) and the exports env (only exported names). Exported names
+   share one binding cell between the two envs, created up front from the
+   registered export list, so importers can bind the cell before the
+   module finishes initializing (cycles) and always observe live values.
+   The module value wraps the exports env; field/index access on it is
+   own-entries-only, which is what enforces privacy. */
+
+static ModuleEntry *module_find(const char *key) {
+    for (ModuleEntry *e = moduleList; e; e = e->next)
+        if (!strcmp(e->key, key)) return e;
+    return NULL;
+}
+
+static const char *module_display_name(PValue *v) {
+    if (!v || v->tag != V_MODULE || !v->as.module.exports) return "";
+    for (ModuleEntry *e = moduleList; e; e = e->next)
+        if (e->exportsEnv == v->as.module.exports) return e->display;
+    return "";
+}
+
+static PValue *module_find_borrowed(PValue *c, const char *key) {
+    EnvEntry *e;
+    if (!c || c->tag != V_MODULE || !key) return NULL;
+    e = env_find_local(c->as.module.exports, key);
+    return e ? cell_get_borrowed(e->cell) : NULL;
+}
+
+static PValue *module_no_export(PValue *c, const char *key) {
+    char buf[1024];
+    const char *disp = module_display_name(c);
+    snprintf(buf, sizeof buf, "module '%s' has no export '%s'", disp, key ? key : "?");
+    if (c && c->tag == V_MODULE && c->as.module.exports) {
+        long total = 0;
+        size_t len = strlen(buf);
+        const char *sep = " (exports: ";
+        size_t seplen = strlen(sep);
+        for (EnvEntry *e = (EnvEntry *)c->as.module.exports->first; e; e = e->next) total++;
+        if (len + seplen + 2 < sizeof(buf)) {
+            long shown = 0;
+            memcpy(buf + len, sep, seplen); len += seplen; buf[len] = '\0';
+            for (EnvEntry *e = (EnvEntry *)c->as.module.exports->first; e && shown < 8; e = e->next) {
+                int m = snprintf(buf + len, sizeof(buf) - len, "%s%s", shown ? ", " : "", e->key);
+                if (m < 0) break;
+                len += (size_t)m;
+                if (len >= sizeof(buf)) { len = sizeof(buf) - 1; break; }
+                shown++;
+            }
+            snprintf(buf + len, sizeof(buf) - len, "%s", total > shown ? ", ...)" : ")");
+        }
+    }
+    raise_error(P_ERR_TYPE, buf);
+    return p_nil();
+}
+
+static PValue *module_get_fresh(PValue *c, const char *key) {
+    PValue *v = module_find_borrowed(c, key);
+    if (v) return p_retain(v);
+    return module_no_export(c, key);
+}
+
+static void module_set(PValue *c, const char *key, PValue *value) {
+    (void)value;
+    if (!c || c->tag != V_MODULE || !key) return;
+    /* Namespaces are read-only views: assigning through one would rewrite
+       the exporting module's bindings (including its consts) behind its
+       back. The exporter itself writes via its own environment cells. */
+    char buf[1024];
+    snprintf(buf, sizeof buf, "cannot assign to '%s' of module '%s': module namespaces are immutable",
+             key, module_display_name(c));
+    raise_error(P_ERR_TYPE, buf);
+}
+
+PCell *p_env_own_cell(PEnv *env, const char *name) {
+    EnvEntry *e;
+    PCell *cell = NULL;
+    if (!env || !name) return NULL;
+    P_LOCK(envMutex);
+    e = env_find_local(env, name);
+    if (e) cell = retain_cell(e->cell);
+    P_UNLOCK(envMutex);
+    return cell;
+}
+
+void p_env_define_cell(PEnv *env, const char *name, PCell *cell) {
+    EnvEntry *e;
+    if (!env || !name || !cell) return;
+    P_LOCK(envMutex);
+    e = env_find_local(env, name);
+    if (e) {
+        PCell *old = e->cell;
+        e->cell = retain_cell(cell);
+        P_UNLOCK(envMutex);
+        if (old) release_cell_impl(old);
+        return;
+    }
+    env_add(env, name, 1, retain_cell(cell));
+    P_UNLOCK(envMutex);
+}
+
+static void module_precreate_cells(ModuleEntry *entry) {
+    const char *p = entry->exportsCsv;
+    if (!p) return;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len) {
+            char *name = (char *)xmalloc(len + 1);
+            PCell *cell;
+            memcpy(name, p, len);
+            name[len] = '\0';
+            cell = make_cell_untracked();
+            cell->initPending = 1;
+            cell->initName = copy_cstr(name);
+            p_env_define_cell(entry->moduleEnv, name, cell);
+            p_env_define_cell(entry->exportsEnv, name, cell);
+            release_cell_impl(cell);
+            free(name);
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+}
+
+static PValue *module_load(ModuleEntry *entry, int guarded) {
+    long mark;
+    P_LOCK(moduleMutex); /* recursive: nested requires re-enter on this thread */
+    PValue *closure, *result = NULL;
+    if (entry->state == 2) { PValue *r = p_retain(entry->initResult ? entry->initResult : p_nil()); P_UNLOCK(moduleMutex); return r; }
+    if (entry->state == 1) { P_UNLOCK(moduleMutex); return p_retain(p_nil()); } /* cycle: init in progress */
+    /* Everything created here lands on this thread's resource stack; the
+       registry keeps its own retains and the pop releases the temporaries
+       (exactly one release per registered reference). */
+    mark = p_mark();
+    entry->moduleEnv = retain_env(p_env_new(globalEnv));
+    entry->exportsEnv = retain_env(p_env_new(NULL));
+    module_precreate_cells(entry);
+    entry->value = new_value(V_MODULE);
+    entry->value->as.module.exports = retain_env(entry->exportsEnv);
+    entry->state = 1;
+    if (entry->isShared && !entry->initFn) {
+        /* First require of a shared-library module: load it now and take
+           its registration entry point. The handle stays open for the
+           process lifetime (module code may be called at any time). */
+        PFunction fn = NULL;
+        char buf[1024];
+#if defined(_WIN32)
+        HMODULE handle = LoadLibraryA(entry->sharedPath);
+        if (!handle) {
+            snprintf(buf, sizeof buf, "cannot load shared module '%s' from '%s' (system error %lu)",
+                     entry->display, entry->sharedPath, (unsigned long)GetLastError());
+            raise_error(P_ERR_IO, buf);
+        }
+        entry->sharedHandle = (void *)handle;
+        fn = (PFunction)(void *)GetProcAddress(handle, entry->sharedSymbol);
+#else
+        void *handle;
+        dlerror(); /* clear any stale error */
+        handle = dlopen(entry->sharedPath, RTLD_NOW | RTLD_LOCAL);
+        if (!handle) {
+            const char *err = dlerror();
+            snprintf(buf, sizeof buf, "cannot load shared module '%s' from '%s': %s",
+                     entry->display, entry->sharedPath, err ? err : "unknown error");
+            raise_error(P_ERR_IO, buf);
+        }
+        entry->sharedHandle = handle;
+        fn = (PFunction)(void *)dlsym(handle, entry->sharedSymbol);
+#endif
+        if (!fn) {
+            snprintf(buf, sizeof buf, "shared module '%s' does not export '%s'", entry->display, entry->sharedSymbol);
+            raise_error(P_ERR_IO, buf);
+        }
+        entry->initFn = fn;
+    }
+    closure = p_function(entry->initFn, entry->isNative || entry->isShared ? entry->exportsEnv : entry->moduleEnv, "", 0, 0, 0);
+    if (guarded) {
+        PValue *error = NULL;
+        if (call_guarded(closure, 0, NULL, &result, &error)) {
+            report_error(error);
+            if (error && error->rc >= 0) p_release(error);
+            fflush(NULL);
+            exit(1);
+        }
+        if (!result) result = p_nil();
+    } else {
+        PValue *error = NULL;
+        if (call_guarded(closure, 0, NULL, &result, &error)) {
+            entry->state = 0; /* init failed: a later require may retry */
+            P_UNLOCK(moduleMutex);
+            if (error && error->rc >= 0) raise_value_owned(error);
+            raise_error(P_ERR_USER, "module initialization failed");
+        }
+        if (!result) result = p_nil();
+    }
+    entry->initResult = p_retain(result);
+    entry->state = 2;
+    p_pop(mark);
+    { PValue *loaded = p_retain(entry->initResult); P_UNLOCK(moduleMutex); return loaded; }
+}
+
+static ModuleEntry *module_lookup_or_raise(const char *key) {
+    ModuleEntry *e = NULL;
+    P_LOCK(valueMutex);
+    e = module_find(key ? key : "");
+    P_UNLOCK(valueMutex);
+    if (!e) {
+        char buf[256];
+        snprintf(buf, sizeof buf, "unknown module '%s'", key ? key : "?");
+        raise_error(P_ERR_IO, buf);
+    }
+    return e;
+}
+
+void p_module_register(const char *key, const char *display, PFunction initFn, const char *exportsCsv, long isNative) {
+    ModuleEntry *entry;
+    if (!key || !initFn) return;
+    P_LOCK(valueMutex);
+    if (module_find(key)) { P_UNLOCK(valueMutex); return; }
+    entry = (ModuleEntry *)xmalloc(sizeof(ModuleEntry));
+    memset(entry, 0, sizeof(*entry));
+    entry->key = copy_cstr(key);
+    entry->display = copy_cstr(display && *display ? display : key);
+    entry->initFn = initFn;
+    entry->exportsCsv = copy_cstr(exportsCsv ? exportsCsv : "");
+    entry->isNative = isNative ? 1 : 0;
+    entry->next = moduleList;
+    moduleList = entry;
+    P_UNLOCK(valueMutex);
+}
+
+void p_module_register_shared(const char *key, const char *display, const char *path, const char *symbol, const char *exportsCsv) {
+    ModuleEntry *entry;
+    if (!key || !path || !symbol) return;
+    P_LOCK(valueMutex);
+    if (module_find(key)) { P_UNLOCK(valueMutex); return; }
+    entry = (ModuleEntry *)xmalloc(sizeof(ModuleEntry));
+    memset(entry, 0, sizeof(*entry));
+    entry->key = copy_cstr(key);
+    entry->display = copy_cstr(display && *display ? display : key);
+    entry->exportsCsv = copy_cstr(exportsCsv ? exportsCsv : "");
+    entry->isShared = 1;
+    entry->sharedPath = copy_cstr(path);
+    entry->sharedSymbol = copy_cstr(symbol);
+    entry->next = moduleList;
+    moduleList = entry;
+    P_UNLOCK(valueMutex);
+}
+
+PValue *p_require(const char *key) {
+    ModuleEntry *entry = module_lookup_or_raise(key);
+    PValue *result = module_load(entry, 0);
+    if (result && result->rc >= 0) p_release(result);
+    return own(p_retain(entry->value));
+}
+
+PValue *p_module_run(const char *key) {
+    ModuleEntry *entry = module_lookup_or_raise(key);
+    return own(module_load(entry, 1));
+}
+
+void p_module_bind(PValue *module, const char *origName, PEnv *env, const char *alias) {
+    PCell *cell;
+    if (!module || module->tag != V_MODULE) {
+        raise_error(P_ERR_TYPE, "import expects a module value");
+        return;
+    }
+    cell = p_env_own_cell(module->as.module.exports, origName);
+    if (!cell) { module_no_export(module, origName); return; }
+    p_env_define_cell(env, alias, cell);
+    release_cell_impl(cell);
+}
+
+/* Re-export an origin module's binding under an alias in this module's
+   exports environment (same shared cell: live binding, cycle-safe). */
+void p_module_reexport(PValue *module, const char *origName, PEnv *exportsEnv, const char *alias) {
+    PCell *cell;
+    if (!module || module->tag != V_MODULE || !exportsEnv || !alias) {
+        raise_error(P_ERR_TYPE, "re-export expects a module value");
+        return;
+    }
+    cell = p_env_own_cell(module->as.module.exports, origName);
+    if (!cell) { module_no_export(module, origName); return; }
+    p_env_define_cell(exportsEnv, alias, cell);
+    release_cell_impl(cell);
+}
+
+PEnv *p_module_exports_env(PEnv *moduleEnv) {
+    PEnv *result = NULL;
+    P_LOCK(valueMutex);
+    for (ModuleEntry *e = moduleList; e; e = e->next) {
+        if (e->moduleEnv == moduleEnv) { result = e->exportsEnv; break; }
+    }
+    P_UNLOCK(valueMutex);
+    return result;
+}
+
+static void modules_shutdown(void) {
+    while (moduleList) {
+        ModuleEntry *e = moduleList;
+        moduleList = e->next;
+        if (e->value && e->value->rc >= 0) p_release(e->value);
+        if (e->initResult && e->initResult->rc >= 0) p_release(e->initResult);
+        if (e->moduleEnv) release_env_impl(e->moduleEnv);
+        if (e->exportsEnv) release_env_impl(e->exportsEnv);
+        free(e->key);
+        free(e->display);
+        free(e->exportsCsv);
+        free(e->sharedPath);
+        free(e->sharedSymbol);
+        free(e);
+    }
+}
+
 void p_shutdown(void) {
     if (insideTask) return;
     shuttingDown = 1;
+    pool_stop_begin(); /* workers drain queued jobs, then exit */
     P_LOCK(taskMutex);
     PTask *task = tasks;
     P_UNLOCK(taskMutex);
@@ -3431,6 +5958,8 @@ void p_shutdown(void) {
     P_LOCK(taskMutex);
     tasks = NULL;
     P_UNLOCK(taskMutex);
+    pool_stop();
+    event_loop_stop();
     for (Extension *ex = extensions; ex; ex = ex->next) {
         free(ex->name);
         if (ex->function) p_release(ex->function);
@@ -3444,10 +5973,12 @@ void p_shutdown(void) {
         if (st->flowValue) { p_release(st->flowValue); st->flowValue = NULL; }
         st->flowKind = 0;
     }
+    modules_shutdown();
     if (globalEnv) { release_env_impl(globalEnv); globalEnv = NULL; }
     gcAllocSinceCollect = 0;
     gc_collect(1);
     gc_collect(1); /* second pass catches anything released during the first sweep */
+    slabs_free_orphans();
     shuttingDown = 0;
     if (runtimeProfileEnabled) {
         fprintf(stderr, "Piskra runtime profile: alloc_calls=%llu requested_bytes=%llu retains=%llu releases=%llu\n",
@@ -3457,8 +5988,74 @@ void p_shutdown(void) {
                 __atomic_load_n(&profReleases, __ATOMIC_RELAXED));
     }
 }
+static void init_recursive_mutex(pthread_mutex_t *m) {
+    pthread_mutexattr_t attr;
+#if !defined(_WIN32)
+    pthread_mutex_destroy(m);
+#endif
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(m, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
+/* Program command-line arguments, captured by generated main() so the
+   raw.os module can expose them. Copied once; first call wins. */
+static long progArgc = 0;
+static char **progArgv = NULL;
+void p_set_argv(long argc, char **argv) {
+    if (progArgv) return;
+    progArgc = argc;
+    progArgv = (char **)malloc(sizeof(char *) * (size_t)(argc > 0 ? argc : 1));
+    if (!progArgv) { progArgc = 0; return; }
+    for (long i = 0; i < argc; i++) {
+        const char *s = (argv && argv[i]) ? argv[i] : "";
+        size_t n = strlen(s) + 1;
+        progArgv[i] = (char *)malloc(n);
+        if (progArgv[i]) memcpy(progArgv[i], s, n);
+    }
+}
+
+PValue *p_program_argv_list(void) {
+    PValue *list = raw_list();
+    for (long i = 0; i < progArgc; i++)
+        list_add_impl(list, own(raw_string(progArgv[i] ? progArgv[i] : "")));
+    return own(list);
+}
+
+#ifdef PISKRA_RAW_MEMORY
+extern void piskra_register_raw_builtin(void);
+#endif
+#ifdef PISKRA_FS_MODULE
+extern void piskra_register_fs_builtin(void);
+#endif
+#ifdef PISKRA_JSON_MODULE
+extern void piskra_register_json_builtin(void);
+#endif
+#ifdef PISKRA_REQUESTS_MODULE
+extern void piskra_register_requests_builtin(void);
+#endif
 void p_init(void) {
     if (initRegistered) return;
+    init_recursive_mutex(&valueMutex);
+    init_recursive_mutex(&envMutex);
+    init_recursive_mutex(&gcMutex);
+    init_recursive_mutex(&moduleMutex);
+    p_module_register("math", "math", builtin_math_init,
+                      "PI,E,TAU,sqrt,pow,abs,floor,ceil,round,sin,cos,tan,asin,acos,atan,atan2,exp,log,log10,min,max,random,randomseed", 1);
+#ifdef PISKRA_RAW_MEMORY
+    /* The C++ `raw` module (runtime/raw_memory.cpp) is linked in by the
+       driver only when the program imports "raw". */
+    piskra_register_raw_builtin();
+#endif
+#ifdef PISKRA_FS_MODULE
+    piskra_register_fs_builtin();
+#endif
+#ifdef PISKRA_JSON_MODULE
+    piskra_register_json_builtin();
+#endif
+#ifdef PISKRA_REQUESTS_MODULE
+    piskra_register_requests_builtin();
+#endif
     const char *profile = getenv("PISKRA_PROFILE_RUNTIME");
     runtimeProfileEnabled = profile && profile[0] && strcmp(profile, "0") != 0;
     initRegistered = 1;

@@ -1,10 +1,5 @@
-struct Person {
-    name: String,
-    age: Int,
-}
-
 def main() {
-    p = Person { name: "alice", age: 30 }
+    p = {name: "alice", age: 30}
     print(p.name)
     print(p.age)
     q = p

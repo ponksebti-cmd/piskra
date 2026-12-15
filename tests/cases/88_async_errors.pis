@@ -1,0 +1,15 @@
+thread function bad_thread(f) { return f() }
+async function bad_async(f) { return f() }
+try {
+    print(await bad_thread(5))
+    print("unreachable")
+} catch e {
+    print("caught thread")
+}
+try {
+    print(await bad_async(5))
+    print("unreachable")
+} catch e {
+    print("caught async")
+}
+print("done")

@@ -104,6 +104,22 @@ On the x86-64 sandbox (Debian 12.2 C compiler, CPython 3.11.2), the latest media
 
 The scalar recurrence and the function-call case run at parity with this C implementation, string appends stay within about 20%, integer lists run about 1.9x slower, and one-key map reads about 1.6x. Constant division and remainder are strength-reduced to a magic multiply (one hardware `mul`) or a shift instead of `idiv` in the patched QBE selector, and the compiler emits a sign-guarded unsigned division path so the hot nonnegative case skips the absolute value and sign fix-up entirely. Lists pick the narrowest integer storage that fits (1/2/4/8-byte elements with transparent widening, read back through width-aware sign-extending loads so packed lists keep their small working set during iteration), hand list arguments to functions copy-on-write, and `push`/`len`/`pop` become direct runtime calls when no binding can shadow them. The rest comes from unboxed integer-list loop fast paths with guards and deopt to the boxed path, loop-invariant guard hoisting, lock elision when no threads are spawned, inline caches for constant-key map reads, a direct-call fast path, and static-string environment keys looked up by pointer equality first. None of this narrows the language model: lists still hold mixed values (functions, strings, nested lists, nil), packed storage widens or promotes to boxed automatically on out-of-range or non-integer values, and shadowing a builtin re-routes calls through the rebound value. These results do not mean the language is generally “close to C”: dynamic dispatch, broader map/list usage, allocation-heavy code, and cases that cannot safely use the specialization paths can still be much slower.
 
+### Mini-project speed and peak-memory comparisons
+
+For more application-shaped measurements, `benchmarks/mini_projects/` contains
+three paired Piskra/C programs: telemetry aggregation, prime sieving, and JSON
+analytics. Run `python3 benchmarks/mini_projects/run.py --runs 7` after `make`.
+The runner verifies matching outputs and reports median wall time plus fresh-
+process peak RSS; it excludes compilation. C is compiled with `-O3`, and the JSON
+comparison uses yyjson on both sides. This run showed Piskra at 28.4x / 1.88x
+(time / RSS) for the specialized C telemetry table, 26.4x / 2.44x for the byte-
+array C sieve, and 6.35x / 6.41x for JSON analytics. The latter gap includes
+Piskra materializing JSON into native maps/lists. These are deliberately
+representation-aware comparisons, not universal language ratios. Full
+methodology and results are in
+[`benchmarks/mini_projects/README.md`](benchmarks/mini_projects/README.md) and
+[`results_2026-12-14.md`](benchmarks/mini_projects/results_2026-12-14.md).
+
 ## Architecture
 
 ```

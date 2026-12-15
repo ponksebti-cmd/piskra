@@ -1,0 +1,3 @@
+windows function who() { return "windows" }
+function who() { return "fallback" }
+print(who())

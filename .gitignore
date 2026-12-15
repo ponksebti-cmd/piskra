@@ -5,6 +5,8 @@ piskra_out.*
 *.ssa
 *.s
 .qbe-build/
+tests/cases/modules/*.so
+tests/cases/modules/link/
 
 # Editors
 .DS_Store
