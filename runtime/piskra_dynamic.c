@@ -222,7 +222,7 @@ static char *copy_cstr(const char *s) {
 static int value_is_gc(PValue *v) {
     if (!v) return 0;
     switch (v->tag) {
-        case V_LIST: case V_MAP: case V_FUNCTION: case V_TASK: case V_REF: return 1;
+        case V_LIST: case V_MAP: case V_FUNCTION: case V_TASK: case V_REF: case V_MODULE: return 1;
         default: return 0;
     }
 }
@@ -250,6 +250,26 @@ static PValue *raw_string(const char *s);
 static PValue *raw_list(void);
 static PValue *raw_map(void);
 static PValue *raw_function(PFunction fn, PEnv *env, const char *referenceFlags, long paramCount, long kind);
+static PValue *module_get_fresh(PValue *c, const char *key);
+static PValue *module_find_borrowed(PValue *c, const char *key);
+static void module_set(PValue *c, const char *key, PValue *value);
+static PValue *module_no_export(PValue *c, const char *key);
+static const char *module_display_name(PValue *v);
+typedef struct ModuleEntry ModuleEntry;
+struct ModuleEntry {
+    char *key;
+    char *display;
+    PFunction initFn;
+    char *exportsCsv;
+    int isNative;
+    int state; /* 0 = new, 1 = loading, 2 = loaded */
+    PEnv *moduleEnv;
+    PEnv *exportsEnv;
+    PValue *value;
+    PValue *initResult;
+    ModuleEntry *next;
+};
+static ModuleEntry *moduleList;
 typedef struct CopyMemo CopyMemo;
 struct PStringBuilder;
 extern void p_string_builder_free(struct PStringBuilder *b);
@@ -681,6 +701,9 @@ static void free_value_payload(PValue *v, DestroyWork *w) {
         }
         case V_FUNCTION:
             release_env_into(v->as.function.env, w);
+            break;
+        case V_MODULE:
+            release_env_into(v->as.module.exports, w);
             break;
         case V_REF:
             release_cell_into(v->as.reference.cell, w);
@@ -1236,6 +1259,11 @@ static PValue *to_string_fresh(PValue *v) {
         case V_MAP: return raw_string("<map>");
         case V_FUNCTION: return raw_string("<function>");
         case V_TASK: return raw_string("<task>");
+        case V_MODULE: {
+            const char *disp = module_display_name(v);
+            if (disp && *disp) { snprintf(buf, sizeof buf, "<module %s>", disp); return raw_string(buf); }
+            return raw_string("<module>");
+        }
         case V_REF: return to_string_fresh(cell_get_borrowed(v->as.reference.cell));
         default: return raw_string("nil");
     }
@@ -2199,6 +2227,10 @@ static PValue *index_fresh(PValue *c, PValue *key) {
             char b[2] = { c->as.string.data[i - 1], 0 };
             return raw_string_len(b, 1);
         }
+        case V_MODULE: {
+            if (!key || key->tag != V_STRING) { raise_error(P_ERR_TYPE, "module indices must be strings"); return p_nil(); }
+            return module_get_fresh(c, string_data(key));
+        }
         default: return p_nil();
     }
 }
@@ -2224,6 +2256,7 @@ PValue *p_index_string(PValue *c, const char *key) {
         P_UNLOCK(valueMutex);
         return own(v);
     }
+    if (c->tag == V_MODULE) return own(module_get_fresh(c, key));
     if (c->tag == V_LIST) {
         long long i = (long long)strtod(key, NULL);
         return own(list_get_fresh(c, i));
@@ -2266,6 +2299,7 @@ static PValue *field_fresh(PValue *c, const char *key) {
         P_UNLOCK(valueMutex);
         return v;
     }
+    if (c->tag == V_MODULE) return module_get_fresh(c, key);
     return p_nil();
 }
 PValue *p_field(PValue *c, const char *key) { return own(field_fresh(c, key)); }
@@ -2275,6 +2309,11 @@ void p_index_set(PValue *c, PValue *key, PValue *value) {
     if (key && key->tag == V_REF) key = cell_get_borrowed(key->as.reference.cell);
     if (value && value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
     if (c->tag == V_LIST || c->tag == V_MAP || c->tag == V_STRING) check_not_frozen(c);
+    if (c->tag == V_MODULE) {
+        if (!key || key->tag != V_STRING) { raise_error(P_ERR_TYPE, "module indices must be strings"); return; }
+        module_set(c, string_data(key), value);
+        return;
+    }
     if (c->tag == V_MAP) { map_set_value(c, key, value); return; }
     if (c->tag == V_STRING) {
         long long i = integer(key);
@@ -2438,6 +2477,7 @@ void p_index_add_string_len(PValue *container, const char *key, PValue *value, l
 }
 void p_field_set(PValue *c, const char *key, PValue *value) {
     if (value && value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
+    if (c && c->tag == V_MODULE) { module_set(c, key, value); return; }
     if (!c || c->tag != V_MAP) { raise_error(P_ERR_TYPE, "field assignment expects a map"); return; }
     check_not_frozen(c);
     if (c->as.map.viewEnv) {
@@ -2451,6 +2491,17 @@ void p_field_set(PValue *c, const char *key, PValue *value) {
 PValue *p_method(PValue *r, const char *name, long argc, PValue **argv) {
     PValue *recv = p_deref(r);
     if (!recv) { raise_error(P_ERR_TYPE, "method on nil"); return p_nil(); }
+    if (recv->tag == V_MODULE) {
+        /* A module export with this name is callable through dot syntax. */
+        PValue *member = module_find_borrowed(recv, name);
+        if (member && member->tag == V_FUNCTION) return p_call(member, argc, argv);
+        if (!member && !strcmp(name, "copy")) return own(p_retain(recv));
+        if (!member) { module_no_export(recv, name); return p_nil(); }
+        char msg[256];
+        snprintf(msg, sizeof msg, "module export '%s' is not a function", name);
+        raise_error(P_ERR_TYPE, msg);
+        return p_nil();
+    }
     if (recv->tag == V_MAP && !recv->as.map.viewEnv) {
         /* A map entry with this name is callable through dot syntax before
            any built-in method is considered. */
@@ -2570,6 +2621,13 @@ long long p_count(PValue *v) {
         P_LOCK(valueMutex); long long n = (long long)v->as.map.len; P_UNLOCK(valueMutex); return n;
     }
     if (v->tag == V_STRING) return string_size(v);
+    if (v->tag == V_MODULE) {
+        long long n = 0;
+        P_LOCK(envMutex);
+        for (EnvEntry *e = (EnvEntry *)v->as.module.exports->first; e; e = e->next) n++;
+        P_UNLOCK(envMutex);
+        return n;
+    }
     return 0;
 }
 long long p_iter_count(PValue *v) { return p_count(v); }
@@ -2596,6 +2654,19 @@ static PValue *iter_key_fresh(PValue *v, long long i) {
         P_UNLOCK(valueMutex);
         return key ? key : p_nil();
     }
+    if (v->tag == V_MODULE) {
+        long long n = 0;
+        char *nameCopy = NULL;
+        P_LOCK(envMutex);
+        EnvEntry *e = (EnvEntry *)v->as.module.exports->first;
+        while (e && n < i) { e = e->next; n++; }
+        if (e) nameCopy = copy_cstr(e->key);
+        P_UNLOCK(envMutex);
+        if (!nameCopy) return p_nil();
+        PValue *key = raw_string(nameCopy);
+        free(nameCopy);
+        return key;
+    }
     return p_nil();
 }
 static PValue *iter_value_fresh(PValue *v, long long i) {
@@ -2617,6 +2688,16 @@ static PValue *iter_value_fresh(PValue *v, long long i) {
         P_UNLOCK(valueMutex);
         return val ? val : p_nil();
     }
+    if (v->tag == V_MODULE) {
+        long long n = 0;
+        PValue *val = NULL;
+        P_LOCK(envMutex);
+        EnvEntry *e = (EnvEntry *)v->as.module.exports->first;
+        while (e && n < i) { e = e->next; n++; }
+        if (e) val = p_retain(cell_get_borrowed(e->cell));
+        P_UNLOCK(envMutex);
+        return val ? val : p_nil();
+    }
     return p_nil();
 }
 PValue *p_iter_key(PValue *v, long long i) { return own(iter_key_fresh(v, i)); }
@@ -2624,7 +2705,7 @@ PValue *p_iter_value(PValue *v, long long i) { return own(iter_value_fresh(v, i)
 PValue *p_iter_unpack(PValue *v, long long i, long long target) {
     if (!v) return p_nil();
     if (v->tag == V_REF) v = cell_get_borrowed(v->as.reference.cell);
-    if (v->tag == V_MAP) return target == 0 ? p_iter_key(v, i) : target == 1 ? p_iter_value(v, i) : p_nil();
+    if (v->tag == V_MAP || v->tag == V_MODULE) return target == 0 ? p_iter_key(v, i) : target == 1 ? p_iter_value(v, i) : p_nil();
     if (v->tag == V_LIST) {
         PValue *item = iter_value_fresh(v, i);
         PValue *key = raw_int(target + 1);
@@ -2650,6 +2731,11 @@ PValue *p_print_values(long argc, PValue **argv) {
         else if (v->tag == V_LIST) fputs("<list>", stdout);
         else if (v->tag == V_MAP) fputs("<map>", stdout);
         else if (v->tag == V_TASK) fputs("<task>", stdout);
+        else if (v->tag == V_MODULE) {
+            const char *disp = module_display_name(v);
+            if (disp && *disp) printf("<module %s>", disp);
+            else fputs("<module>", stdout);
+        }
         else fputs("<function>", stdout);
     }
     fputc('\n', stdout);
@@ -3328,6 +3414,12 @@ static void gc_mark_all(MarkStack *ms) {
     for (PExcFrame *f = excFrames; f; f = f->next) if (f->error) ms_value(ms, f->error);
     P_UNLOCK(threadMutex);
     ms_env(ms, globalEnv);
+    for (ModuleEntry *me = moduleList; me; me = me->next) {
+        if (me->value) ms_value(ms, me->value);
+        if (me->initResult) ms_value(ms, me->initResult);
+        if (me->moduleEnv) ms_env(ms, me->moduleEnv);
+        if (me->exportsEnv) ms_env(ms, me->exportsEnv);
+    }
     P_LOCK(extensionMutex);
     for (Extension *e = extensions; e; e = e->next) ms_value(ms, e->function);
     P_UNLOCK(extensionMutex);
@@ -3355,6 +3447,7 @@ static void gc_mark_all(MarkStack *ms) {
                     if (v->as.map.viewEnv) ms_env(ms, v->as.map.viewEnv);
                     break;
                 case V_FUNCTION: ms_env(ms, v->as.function.env); break;
+                case V_MODULE: ms_env(ms, v->as.module.exports); break;
                 case V_REF: ms_cell(ms, v->as.reference.cell); break;
                 default: break;
             }
@@ -3396,6 +3489,9 @@ static void gc_sever_value(PValue *v) {
         }
         case V_FUNCTION:
             if (v->as.function.env && v->as.function.env->gcGone) v->as.function.env = NULL;
+            break;
+        case V_MODULE:
+            if (v->as.module.exports && v->as.module.exports->gcGone) v->as.module.exports = NULL;
             break;
         case V_REF:
             if (v->as.reference.cell && v->as.reference.cell->gcGone) v->as.reference.cell = NULL;
@@ -3514,6 +3610,7 @@ static PValue typeList = { .tag = V_STRING, .rc = -1, .as.string = { (char *)"li
 static PValue typeMap = { .tag = V_STRING, .rc = -1, .as.string = { (char *)"map", 3, 4 } };
 static PValue typeFunction = { .tag = V_STRING, .rc = -1, .as.string = { (char *)"function", 8, 9 } };
 static PValue typeTask = { .tag = V_STRING, .rc = -1, .as.string = { (char *)"task", 4, 5 } };
+static PValue typeModule = { .tag = V_STRING, .rc = -1, .as.string = { (char *)"Module", 6, 7 } };
 PValue *p_type_of(PValue *v) {
     v = p_deref(v);
     switch (v ? v->tag : V_NIL) {
@@ -3524,6 +3621,7 @@ PValue *p_type_of(PValue *v) {
         case V_MAP: return &typeMap;
         case V_FUNCTION: return &typeFunction;
         case V_TASK: return &typeTask;
+        case V_MODULE: return &typeModule;
         default: return &typeNil;
     }
 }
@@ -3539,6 +3637,7 @@ int p_type_matches(PValue *v, const char *name) {
         case V_MAP: return strcmp(name, "map") == 0;
         case V_FUNCTION: return strcmp(name, "function") == 0;
         case V_TASK: return strcmp(name, "task") == 0;
+        case V_MODULE: return strcmp(name, "module") == 0 || strcmp(name, "Module") == 0;
         default: return strcmp(name, "nil") == 0;
     }
 }
@@ -3558,6 +3657,8 @@ static void check_descriptor(PValue *value, const char *desc) {
         ok = value && value->tag == V_LIST;
     } else if (!strcmp(desc, "Map") || !strcmp(desc, "map") || !strncmp(desc, "Map<", 4)) {
         ok = value && value->tag == V_MAP;
+    } else if (!strcmp(desc, "Module") || !strcmp(desc, "module")) {
+        ok = value && value->tag == V_MODULE;
     } else if (!strcmp(desc, "Function") || !strcmp(desc, "function") || !strncmp(desc, "function(", 9) || !strncmp(desc, "Function(", 9)) {
         ok = value && value->tag == V_FUNCTION;
     } else {
@@ -4542,6 +4643,248 @@ PValue *p_ic_field(PValue *obj, const char *key, MapIC *ic) {
 PValue *p_own_cached(PValue *value) { return p_own_borrowed(value); }
 
 /* ============================ shutdown / init ============================ */
+
+/* ============================ modules ============================ */
+/* Every module of the program (Piskra and native) is registered by
+   generated glue before the entry module runs. A module has two
+   environments: the module env (all top-level bindings, parented to the
+   global env) and the exports env (only exported names). Exported names
+   share one binding cell between the two envs, created up front from the
+   registered export list, so importers can bind the cell before the
+   module finishes initializing (cycles) and always observe live values.
+   The module value wraps the exports env; field/index access on it is
+   own-entries-only, which is what enforces privacy. */
+
+static ModuleEntry *module_find(const char *key) {
+    for (ModuleEntry *e = moduleList; e; e = e->next)
+        if (!strcmp(e->key, key)) return e;
+    return NULL;
+}
+
+static const char *module_display_name(PValue *v) {
+    if (!v || v->tag != V_MODULE || !v->as.module.exports) return "";
+    for (ModuleEntry *e = moduleList; e; e = e->next)
+        if (e->exportsEnv == v->as.module.exports) return e->display;
+    return "";
+}
+
+static PValue *module_find_borrowed(PValue *c, const char *key) {
+    EnvEntry *e;
+    if (!c || c->tag != V_MODULE || !key) return NULL;
+    e = env_find_local(c->as.module.exports, key);
+    return e ? cell_get_borrowed(e->cell) : NULL;
+}
+
+static PValue *module_no_export(PValue *c, const char *key) {
+    char buf[1024];
+    const char *disp = module_display_name(c);
+    snprintf(buf, sizeof buf, "module '%s' has no export '%s'", disp, key ? key : "?");
+    if (c && c->tag == V_MODULE && c->as.module.exports) {
+        long total = 0;
+        size_t len = strlen(buf);
+        const char *sep = " (exports: ";
+        size_t seplen = strlen(sep);
+        for (EnvEntry *e = (EnvEntry *)c->as.module.exports->first; e; e = e->next) total++;
+        if (len + seplen + 2 < sizeof(buf)) {
+            long shown = 0;
+            memcpy(buf + len, sep, seplen); len += seplen; buf[len] = '\0';
+            for (EnvEntry *e = (EnvEntry *)c->as.module.exports->first; e && shown < 8; e = e->next) {
+                int m = snprintf(buf + len, sizeof(buf) - len, "%s%s", shown ? ", " : "", e->key);
+                if (m < 0) break;
+                len += (size_t)m;
+                if (len >= sizeof(buf)) { len = sizeof(buf) - 1; break; }
+                shown++;
+            }
+            snprintf(buf + len, sizeof(buf) - len, "%s", total > shown ? ", ...)" : ")");
+        }
+    }
+    raise_error(P_ERR_TYPE, buf);
+    return p_nil();
+}
+
+static PValue *module_get_fresh(PValue *c, const char *key) {
+    PValue *v = module_find_borrowed(c, key);
+    if (v) return p_retain(v);
+    return module_no_export(c, key);
+}
+
+static void module_set(PValue *c, const char *key, PValue *value) {
+    EnvEntry *e;
+    PCell *cell;
+    if (!c || c->tag != V_MODULE || !key) return;
+    check_not_frozen(c);
+    P_LOCK(envMutex);
+    e = env_find_local(c->as.module.exports, key);
+    cell = e ? e->cell : NULL;
+    P_UNLOCK(envMutex);
+    if (!cell) { module_no_export(c, key); return; }
+    P_LOCK(valueMutex);
+    p_cell_set(cell, value);
+    P_UNLOCK(valueMutex);
+}
+
+PCell *p_env_own_cell(PEnv *env, const char *name) {
+    EnvEntry *e;
+    PCell *cell = NULL;
+    if (!env || !name) return NULL;
+    P_LOCK(envMutex);
+    e = env_find_local(env, name);
+    if (e) cell = retain_cell(e->cell);
+    P_UNLOCK(envMutex);
+    return cell;
+}
+
+void p_env_define_cell(PEnv *env, const char *name, PCell *cell) {
+    EnvEntry *e;
+    if (!env || !name || !cell) return;
+    P_LOCK(envMutex);
+    e = env_find_local(env, name);
+    if (e) {
+        PCell *old = e->cell;
+        e->cell = retain_cell(cell);
+        P_UNLOCK(envMutex);
+        if (old) release_cell_impl(old);
+        return;
+    }
+    env_add(env, name, 1, retain_cell(cell));
+    P_UNLOCK(envMutex);
+}
+
+static void module_precreate_cells(ModuleEntry *entry) {
+    const char *p = entry->exportsCsv;
+    if (!p) return;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        if (len) {
+            char *name = (char *)xmalloc(len + 1);
+            PCell *cell;
+            memcpy(name, p, len);
+            name[len] = '\0';
+            cell = make_cell_untracked();
+            p_env_define_cell(entry->moduleEnv, name, cell);
+            p_env_define_cell(entry->exportsEnv, name, cell);
+            release_cell_impl(cell);
+            free(name);
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+}
+
+static PValue *module_load(ModuleEntry *entry, int guarded) {
+    long mark;
+    PValue *closure, *result = NULL;
+    if (entry->state == 2) return p_retain(entry->initResult ? entry->initResult : p_nil());
+    if (entry->state == 1) return p_retain(p_nil()); /* cycle: init in progress */
+    /* Everything created here lands on this thread's resource stack; the
+       registry keeps its own retains and the pop releases the temporaries
+       (exactly one release per registered reference). */
+    mark = p_mark();
+    entry->moduleEnv = retain_env(p_env_new(globalEnv));
+    entry->exportsEnv = retain_env(p_env_new(NULL));
+    module_precreate_cells(entry);
+    entry->value = new_value(V_MODULE);
+    entry->value->as.module.exports = retain_env(entry->exportsEnv);
+    entry->state = 1;
+    closure = p_function(entry->initFn, entry->isNative ? entry->exportsEnv : entry->moduleEnv, "", 0, 0, 0);
+    if (guarded) {
+        PValue *error = NULL;
+        if (call_guarded(closure, 0, NULL, &result, &error)) {
+            report_error(error);
+            if (error && error->rc >= 0) p_release(error);
+            fflush(NULL);
+            exit(1);
+        }
+        if (!result) result = p_nil();
+    } else {
+        result = p_call(closure, 0, NULL);
+    }
+    entry->initResult = p_retain(result);
+    entry->state = 2;
+    p_pop(mark);
+    return p_retain(entry->initResult);
+}
+
+static ModuleEntry *module_lookup_or_raise(const char *key) {
+    ModuleEntry *e = NULL;
+    P_LOCK(valueMutex);
+    e = module_find(key ? key : "");
+    P_UNLOCK(valueMutex);
+    if (!e) {
+        char buf[256];
+        snprintf(buf, sizeof buf, "unknown module '%s'", key ? key : "?");
+        raise_error(P_ERR_IO, buf);
+    }
+    return e;
+}
+
+void p_module_register(const char *key, const char *display, PFunction initFn, const char *exportsCsv, long isNative) {
+    ModuleEntry *entry;
+    if (!key || !initFn) return;
+    P_LOCK(valueMutex);
+    if (module_find(key)) { P_UNLOCK(valueMutex); return; }
+    entry = (ModuleEntry *)xmalloc(sizeof(ModuleEntry));
+    memset(entry, 0, sizeof(*entry));
+    entry->key = copy_cstr(key);
+    entry->display = copy_cstr(display && *display ? display : key);
+    entry->initFn = initFn;
+    entry->exportsCsv = copy_cstr(exportsCsv ? exportsCsv : "");
+    entry->isNative = isNative ? 1 : 0;
+    entry->next = moduleList;
+    moduleList = entry;
+    P_UNLOCK(valueMutex);
+}
+
+PValue *p_require(const char *key) {
+    ModuleEntry *entry = module_lookup_or_raise(key);
+    PValue *result = module_load(entry, 0);
+    if (result && result->rc >= 0) p_release(result);
+    return own(p_retain(entry->value));
+}
+
+PValue *p_module_run(const char *key) {
+    ModuleEntry *entry = module_lookup_or_raise(key);
+    return own(module_load(entry, 1));
+}
+
+void p_module_bind(PValue *module, const char *origName, PEnv *env, const char *alias) {
+    PCell *cell;
+    if (!module || module->tag != V_MODULE) {
+        raise_error(P_ERR_TYPE, "import expects a module value");
+        return;
+    }
+    cell = p_env_own_cell(module->as.module.exports, origName);
+    if (!cell) { module_no_export(module, origName); return; }
+    p_env_define_cell(env, alias, cell);
+    release_cell_impl(cell);
+}
+
+PEnv *p_module_exports_env(PEnv *moduleEnv) {
+    PEnv *result = NULL;
+    P_LOCK(valueMutex);
+    for (ModuleEntry *e = moduleList; e; e = e->next) {
+        if (e->moduleEnv == moduleEnv) { result = e->exportsEnv; break; }
+    }
+    P_UNLOCK(valueMutex);
+    return result;
+}
+
+static void modules_shutdown(void) {
+    while (moduleList) {
+        ModuleEntry *e = moduleList;
+        moduleList = e->next;
+        if (e->value && e->value->rc >= 0) p_release(e->value);
+        if (e->initResult && e->initResult->rc >= 0) p_release(e->initResult);
+        if (e->moduleEnv) release_env_impl(e->moduleEnv);
+        if (e->exportsEnv) release_env_impl(e->exportsEnv);
+        free(e->key);
+        free(e->display);
+        free(e->exportsCsv);
+        free(e);
+    }
+}
+
 void p_shutdown(void) {
     if (insideTask) return;
     shuttingDown = 1;
@@ -4578,6 +4921,7 @@ void p_shutdown(void) {
         if (st->flowValue) { p_release(st->flowValue); st->flowValue = NULL; }
         st->flowKind = 0;
     }
+    modules_shutdown();
     if (globalEnv) { release_env_impl(globalEnv); globalEnv = NULL; }
     gcAllocSinceCollect = 0;
     gc_collect(1);

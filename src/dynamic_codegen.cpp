@@ -185,17 +185,17 @@ void DynamicCodegen::emitLabel(const std::string& name) { code_ += "@" + name + 
 
 std::string DynamicCodegen::dataString(const std::string& text) {
     auto found = strings_.find(text);
-    if (found != strings_.end()) return "$str_" + std::to_string(found->second);
+    if (found != strings_.end()) return "$str_" + symPrefix_ + std::to_string(found->second);
     int id = stringCounter_++;
     strings_[text] = id;
-    data_ += "data $str_" + std::to_string(id) + " = { ";
+    data_ += "data $str_" + symPrefix_ + std::to_string(id) + " = { ";
     for (unsigned char c : text) data_ += "b " + std::to_string((unsigned int)c) + ", ";
     data_ += "b 0 }\n";
-    return "$str_" + std::to_string(id);
+    return "$str_" + symPrefix_ + std::to_string(id);
 }
 
 std::string DynamicCodegen::icDataSlot() {
-    std::string name = "$ic_" + std::to_string(icCounter_++);
+    std::string name = "$ic_" + symPrefix_ + std::to_string(icCounter_++);
     data_ += "data " + name + " = { l 0, l 0, l 0 }\n";
     return name;
 }
@@ -736,6 +736,10 @@ void DynamicCodegen::prepareInlineIntFunctions() {
                 if (!stmt->name2.empty()) boundNames.insert(stmt->name2);
             }
             for (const auto& n : stmt->names) boundNames.insert(n);
+            if (stmt->kind == StmtKind::Import) {
+                if (!stmt->modLocal.empty()) boundNames.insert(stmt->modLocal);
+                for (const auto& pr : stmt->modNames) boundNames.insert(pr.second);
+            }
             for (const Expr* e : {stmt->expr.get(), stmt->expr2.get(), stmt->target.get()}) {
                 if (e && containsDynamicGlobals(*e)) observesGlobals = true;
                 if (e && containsConcurrency(*e)) allowUnlockedMapReads_ = false;
@@ -2598,8 +2602,8 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
             auto it = functionIds_.find(e.function.get());
             if (it == functionIds_.end()) { emit(out + " =l call $p_nil()"); return out; }
             const std::string target = integerSpecializations_.count(e.function.get())
-                ? "$piskra_dispatch_" + std::to_string(it->second)
-                : "$piskra_fn_" + std::to_string(it->second);
+                ? dispatchName(it->second)
+                : fnName(it->second);
             emit(out + " =l call $p_function(l " + target + ", l " + env + ", l " + dataString(referenceFlags(*e.function)) + ", l " + std::to_string(e.function->params.size()) + ", l 0, l " + std::to_string(e.function->isAsync ? 1 : (e.function->isThread ? 2 : 0)) + ")"); return out;
         }
         case ExprKind::Field: {
@@ -2816,8 +2820,8 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
                     std::string argv = argVector(args);
                     const int id = functionIds_.at(target);
                     const std::string fn = integerSpecializations_.count(target)
-                        ? "$piskra_dispatch_" + std::to_string(id)
-                        : "$piskra_fn_" + std::to_string(id);
+                        ? dispatchName(id)
+                        : fnName(id);
                     emit(out + " =l call " + fn + "(l " + directCallGlobalEnv_ + ", l " + std::to_string(args.size()) + ", l " + argv + ")");
                     return out;
                 }
@@ -3163,6 +3167,17 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
             }
             break;
         }
+        case StmtKind::Import: {
+            auto keyIt = importKeys_.find(s.modPath);
+            std::string key = keyIt == importKeys_.end() ? s.modPath : keyIt->second;
+            std::string mod = temp();
+            emit(mod + " =l call $p_require(l " + dataString(key) + ")");
+            if (!s.modLocal.empty())
+                emit("call $p_env_define_static(l " + env + ", l " + dataString(s.modLocal) + ", l " + mod + ")");
+            for (const auto& pr : s.modNames)
+                emit("call $p_module_bind(l " + mod + ", l " + dataString(pr.first) + ", l " + env + ", l " + dataString(pr.second) + ")");
+            break;
+        }
         case StmtKind::ExprStmt: (void)expr(*s.expr,env); break;
         case StmtKind::Return: {
             std::string v;
@@ -3462,10 +3477,10 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
             if (arms == tryArms_.end()) break;
             const TryArms& a = arms->second;
             std::string tryClosure = temp(), catchClosure = temp(), finallyClosure = temp();
-            emit(tryClosure + " =l call $p_function(l $piskra_fn_" + std::to_string(a.tryId) + ", l " + env + ", l " + dataString("") + ", l 0, l 0, l 0)");
-            if (a.catchId >= 0) emit(catchClosure + " =l call $p_function(l $piskra_fn_" + std::to_string(a.catchId) + ", l " + env + ", l " + dataString("0") + ", l 1, l 0, l 0)");
+            emit(tryClosure + " =l call $p_function(l " + fnName(a.tryId) + ", l " + env + ", l " + dataString("") + ", l 0, l 0, l 0)");
+            if (a.catchId >= 0) emit(catchClosure + " =l call $p_function(l " + fnName(a.catchId) + ", l " + env + ", l " + dataString("0") + ", l 1, l 0, l 0)");
             else emit(catchClosure + " =l call $p_nil()");
-            if (a.finallyId >= 0) emit(finallyClosure + " =l call $p_function(l $piskra_fn_" + std::to_string(a.finallyId) + ", l " + env + ", l " + dataString("") + ", l 0, l 0, l 0)");
+            if (a.finallyId >= 0) emit(finallyClosure + " =l call $p_function(l " + fnName(a.finallyId) + ", l " + env + ", l " + dataString("") + ", l 0, l 0, l 0)");
             else emit(finallyClosure + " =l call $p_nil()");
             std::string stSlot = temp(), valSlot = temp(), errSlot = temp();
             emit(stSlot + " =l alloc8 8");
@@ -3586,6 +3601,29 @@ std::string DynamicCodegen::emitFunction(const FuncDef& fn) {
     discoverStringBuilders(fn);
     discoverSlotLocals(fn);
     knownEnvironmentNames_.insert(stringBuilderVars_.begin(), stringBuilderVars_.end());
+    if (moduleMode_) {
+        /* Exported and imported bindings live in shared environment cells
+           (live module bindings): they must never be mirrored into raw
+           slots or folded from literal facts, or other modules would see
+           stale values. Erase them from every slot/fact set so reads and
+           writes take the environment path. */
+        std::set<std::string> moduleBoundNames = exportedNames_;
+        moduleBoundNames.insert(importedNames_.begin(), importedNames_.end());
+        for (const auto& boundName : moduleBoundNames) {
+            nativeIntVars_.erase(boundName); nativeIntSlots_.erase(boundName);
+            nativeIntBindings_.erase(boundName);
+            guardedIntVars_.erase(boundName); guardedIntFlags_.erase(boundName);
+            nativeValueVars_.erase(boundName); nativeValueSlots_.erase(boundName);
+            stringBuilderVars_.erase(boundName); stringBuilderSlots_.erase(boundName);
+            loopSlotVars_.erase(boundName); loopSlotBareVars_.erase(boundName);
+            rootSlotVars_.erase(boundName);
+            paramSlotVars_.erase(boundName); paramNoEnvVars_.erase(boundName);
+            constIntValues_.erase(boundName); literalMapIntFields_.erase(boundName);
+            literalListIntValues_.erase(boundName); literalLengths_.erase(boundName);
+            knownEnvironmentNames_.insert(boundName);
+            inlineIntShadowedNames_.insert(boundName);
+        }
+    }
     discoverFastForLoops(fn);
     {
         /* try/catch/finally arms observe bindings through environments, so a
@@ -3613,7 +3651,7 @@ std::string DynamicCodegen::emitFunction(const FuncDef& fn) {
     code_.clear();temp_=0;label_=0;loops_.clear();scope_=0;nativeIntBindings_.clear();
     hoistedGuards_.clear();fastOkTemp_.clear();
     const int id=found->second;
-    const std::string functionName = "$piskra_fn_" + std::to_string(id) + (emitIntegerSpecialization_ ? "_int" : "");
+    const std::string functionName = fnName(id) + (emitIntegerSpecialization_ ? "_int" : "");
     code_="function l "+functionName+"(l %captured, l %argc, l %argv) {\n@start\n";
     fnMark_ = temp();
     emit(fnMark_ + " =l call $p_mark()");
@@ -3718,8 +3756,38 @@ std::string DynamicCodegen::emitFunction(const FuncDef& fn) {
     block(fn.body,env);emitLabel("exit");releaseStringBuilders();{std::string nilv=temp(),res=temp();emit(nilv+" =l call $p_nil()");emit(res+" =l call $p_exit(l "+nilv+", l "+fnMark_+")");emit("ret "+res);}code_+="}\n\n";return code_;
 }
 
+void DynamicCodegen::setModuleMode(const std::string& symPrefix, const std::map<std::string, std::string>& importKeys, bool emitMain, const std::string& entryKey) {
+    symPrefix_ = symPrefix;
+    moduleMode_ = true;
+    emitMain_ = emitMain;
+    entryKey_ = entryKey;
+    importKeys_ = importKeys;
+}
+
 std::string DynamicCodegen::emitProgram() {
     functionIds_.clear();functions_.clear();strings_.clear();data_.clear();stringCounter_=0;icCounter_=0;collectFunctions();prepareInlineIntFunctions();
+    exportedNames_.clear(); importedNames_.clear();
+    for (const auto& fn : program_.funcs) {
+        if (fn.isExport && !fn.extension) exportedNames_.insert(fn.name);
+        if (fn.name != "main") continue;
+        for (const auto& stmt : fn.body) {
+            if (stmt->isExport) {
+                if (stmt->kind == StmtKind::Assign && stmt->target && stmt->target->kind == ExprKind::Ident)
+                    exportedNames_.insert(stmt->target->name);
+                else if (stmt->kind == StmtKind::Destructure)
+                    for (const auto& n : stmt->names) if (n != "_") exportedNames_.insert(n);
+            }
+            if (stmt->kind == StmtKind::Import) {
+                if (!stmt->modLocal.empty()) importedNames_.insert(stmt->modLocal);
+                for (const auto& pr : stmt->modNames) importedNames_.insert(pr.second);
+            }
+        }
+    }
+    /* Direct calls pass the root environment as the captured env, which is
+       only valid when every top-level function lives in the single global
+       env. Module functions capture their module env instead, so module
+       mode keeps the generic p_call dispatch (and no int inlining). */
+    if (moduleMode_) inlineIntFunctions_.clear();
     integerSpecializations_.clear();
     std::set<std::string> globalNames = {"print", "puts", "range", "len", "str", "int", "float", "push", "pop", "type", "globals"};
     bool hasDynamicGlobals = false;
@@ -3727,6 +3795,8 @@ std::string DynamicCodegen::emitProgram() {
         globalNames.insert(fn.name);
         hasDynamicGlobals |= containsDynamicGlobalsInStmts(fn.body);
     }
+    for (const auto& n : exportedNames_) globalNames.insert(n);
+    for (const auto& n : importedNames_) globalNames.insert(n);
     if (program_.scriptMode) {
         std::function<void(const std::vector<StmtPtr>&)> collectGlobals = [&](const std::vector<StmtPtr>& stmts) {
             for (const auto& stmt : stmts) {
@@ -3746,7 +3816,7 @@ std::string DynamicCodegen::emitProgram() {
             if (fn.name == "main") collectGlobals(fn.body);
     }
     stableDirectFunctions_.clear();
-    if (!hasDynamicGlobals) {
+    if (!hasDynamicGlobals && !moduleMode_) {
         std::set<std::string> rebound;
         std::function<void(const std::vector<StmtPtr>&)> collectRebound = [&](const std::vector<StmtPtr>& stmts) {
             for (const auto& stmt : stmts) {
@@ -3780,17 +3850,51 @@ std::string DynamicCodegen::emitProgram() {
     emitIntegerSpecialization_ = false;
     for (const auto* fn : integerSpecializations_) {
         const int id = functionIds_.at(fn);
-        body += "function l $piskra_dispatch_" + std::to_string(id) + "(l %captured, l %argc, l %argv) {\n@start\n";
+        body += "function l " + dispatchName(id) + "(l %captured, l %argc, l %argv) {\n@start\n";
         for (size_t i = 0; i < fn->params.size(); ++i) {
             body += "\t%arg" + std::to_string(i) + " =l call $p_arg_raw(l %argv, l " + std::to_string(i) + ", l %argc)\n";
             body += "\t%isint" + std::to_string(i) + " =l call $p_is_int(l %arg" + std::to_string(i) + ")\n";
             body += "\tjnz %isint" + std::to_string(i) + ", @check" + std::to_string(i + 1) + ", @dynamic\n";
             body += "@check" + std::to_string(i + 1) + "\n";
         }
-        body += "\t%fast =l call $piskra_fn_" + std::to_string(id) + "_int(l %captured, l %argc, l %argv)\n";
+        body += "\t%fast =l call " + fnName(id) + "_int(l %captured, l %argc, l %argv)\n";
         body += "\tret %fast\n@dynamic\n";
-        body += "\t%slow =l call $piskra_fn_" + std::to_string(id) + "(l %captured, l %argc, l %argv)\n";
+        body += "\t%slow =l call " + fnName(id) + "(l %captured, l %argc, l %argv)\n";
         body += "\tret %slow\n}\n\n";
+    }
+    if (moduleMode_) {
+        /* Module init wrapper: define this module's named functions into
+           the captured (module) environment, then run the script body
+           (the "main" FuncDef, frameless with env = module env). Exported
+           functions land in the pre-created shared cells via
+           p_env_define_static's set-existing-cell semantics. */
+        code_.clear();temp_=0;
+        code_="export function l $piskra_modinit_" + symPrefix_ + "(l %captured, l %argc, l %argv) {\n@start\n";
+        std::string modMark=temp();
+        emit(modMark+" =l call $p_mark()");
+        for(const auto& fn:program_.funcs){int id=functionIds_[&fn];const std::string callTarget=integerSpecializations_.count(&fn)?dispatchName(id):fnName(id);std::string closure=temp();emit(closure+" =l call $p_function(l "+callTarget+", l %captured, l "+dataString(referenceFlags(fn))+", l "+std::to_string(fn.params.size())+", l 1, l "+std::to_string(fn.isAsync ? 1 : (fn.isThread ? 2 : 0)) + ")");if(fn.extension)emit("call $p_extension_register(l "+dataString(fn.name)+", l "+closure+")");else emit("call $p_env_define_static(l %captured, l "+dataString(fn.name)+", l "+closure+")");}
+        const FuncDef* mainFn=nullptr;
+        for(const auto& fn:program_.funcs) if(fn.name=="main") mainFn=&fn;
+        std::string modResult=temp(), modDone=temp();
+        if(mainFn){int mid=functionIds_[mainFn];const std::string mtarget=integerSpecializations_.count(mainFn)?dispatchName(mid):fnName(mid);std::string mainClosure=temp();emit(mainClosure+" =l call $p_function(l "+mtarget+", l %captured, l "+dataString(referenceFlags(*mainFn))+", l "+std::to_string(mainFn->params.size())+", l 1, l "+std::to_string(mainFn->isAsync ? 1 : (mainFn->isThread ? 2 : 0)) + ")");emit(modResult+" =l call $p_call(l "+mainClosure+", l 0, l 0)");}
+        else emit(modResult+" =l call $p_nil()");
+        emit(modDone+" =l call $p_exit(l "+modResult+", l "+modMark+")");
+        emit("ret "+modDone);
+        code_+="}\n";
+        std::string extra=code_;
+        if(emitMain_){
+            code_.clear();temp_=0;
+            code_="export function l $main() {\n@start\n";
+            emit("call $p_init()");std::string global=temp();emit(global+" =l call $p_env_new(l 0)");emit("call $p_install_builtins(l "+global+")");
+            emit("call $piskra_modules_register()");
+            std::string runResult=temp(),exitCode=temp();
+            emit(runResult+" =l call $p_module_run(l "+dataString(entryKey_)+")");
+            emit(exitCode+" =l call $p_as_int(l "+runResult+")");
+            emit("ret "+exitCode);
+            code_+="}\n";
+            extra+=code_;
+        }
+        return data_+"\n"+body+extra;
     }
     code_.clear();temp_=0;
     code_="export function l $main() {\n@start\n";

@@ -1,0 +1,17 @@
+import "./modules/setup.pis"
+import { hypot, PI, counter, bump } from "./modules/math.pis"
+import geo from "./modules/geo.pis"
+
+function apply(m) {
+    return m.hypot2(6, 8)
+}
+
+print(hypot(3, 4))
+print(apply(geo))
+print(PI)
+print(geo.area_of_circle(2))
+print(bump())
+print(bump())
+print(counter)
+print(type(geo))
+print(geo)

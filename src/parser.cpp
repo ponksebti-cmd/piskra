@@ -5,6 +5,69 @@
 
 namespace piskra {
 
+bool Parser::looksLikeImport() const {
+    if (peek().text != "import") return false;
+    const Token& n1 = peekN(1);
+    if (n1.kind == TokKind::Str) return true;
+    if (n1.text == "{") return true;
+    if (n1.kind == TokKind::Ident && peekN(2).text == "from") return true;
+    return false;
+}
+
+bool Parser::isExportStart() const {
+    if (peek().text != "export") return false;
+    const Token& n1 = peekN(1);
+    if (n1.text == "function" || n1.text == "def" || n1.text == "const" ||
+        n1.text == "async" || n1.text == "thread") return true;
+    if (n1.text == "[") return true;
+    if (n1.kind == TokKind::Ident && (peekN(2).text == "=" || peekN(2).text == ":")) return true;
+    return false;
+}
+
+StmtPtr Parser::parseImportStmt(Pos pos) {
+    next(); // 'import'
+    auto stmt = std::make_unique<Stmt>(StmtKind::Import, pos);
+    auto readPath = [&]() {
+        if (peek().kind != TokKind::Str) failAt("expected a module path string");
+        Token t = next();
+        ExprPtr lit = parseStringToken(t);
+        std::string path;
+        for (auto& part : lit->strParts) {
+            if (part.expr) failAt(t, "module path must be a plain string literal");
+            path += part.text;
+        }
+        return path;
+    };
+    auto readName = [&](const char* what) {
+        if (peek().kind != TokKind::Ident || isKeyword(peek().text))
+            failAt(std::string("expected ") + what);
+        return next().text;
+    };
+    if (peek().kind == TokKind::Str) {
+        stmt->modPath = readPath();
+    } else if (at("{")) {
+        next();
+        if (!at("}")) {
+            for (;;) {
+                std::string orig = readName("an imported name");
+                std::string alias = orig;
+                if (at("as")) { next(); alias = readName("a name after 'as'"); }
+                stmt->modNames.push_back({orig, alias});
+                if (eat(",")) { if (at("}")) break; continue; }
+                break;
+            }
+        }
+        expect("}");
+        expect("from");
+        stmt->modPath = readPath();
+    } else {
+        stmt->modLocal = readName("a module name");
+        expect("from");
+        stmt->modPath = readPath();
+    }
+    return stmt;
+}
+
 bool Parser::isKeyword(const std::string& text) {
     return text == "struct" || text == "const" || text == "def" || text == "function" ||
            text == "if" || text == "then" || text == "else" || text == "elseif" || text == "end" ||
@@ -61,6 +124,40 @@ Program Parser::parseProgram() {
             FuncDef fn = parseFuncDef();
             if (isAsyncMod) fn.isAsync = true; else fn.isThread = true;
             prog.funcs.push_back(std::move(fn));
+        } else if (text == "import" && looksLikeImport()) {
+            auto stmt = parseImportStmt(peek().pos);
+            if (scriptBody.empty()) scriptPos = stmt->pos;
+            scriptBody.push_back(std::move(stmt));
+        } else if (text == "export" && isExportStart()) {
+            Token expTok = next();
+            const std::string& head = peek().text;
+            if (head == "function" || head == "def") {
+                FuncDef fn = parseFuncDef();
+                if (fn.extension) failAt(expTok, "extension methods cannot be exported");
+                fn.isExport = true;
+                prog.funcs.push_back(std::move(fn));
+            } else if ((head == "async" || head == "thread") &&
+                       (peekN(1).text == "def" || peekN(1).text == "function" ||
+                        peekN(1).text == "async" || peekN(1).text == "thread")) {
+                Token mod = next();
+                bool isAsyncMod = mod.text == "async";
+                if (peek().text == "async" || peek().text == "thread")
+                    failAt(mod, "a function cannot be both 'async' and 'thread'");
+                FuncDef fn = parseFuncDef();
+                if (fn.extension) failAt(expTok, "extension methods cannot be exported");
+                if (isAsyncMod) fn.isAsync = true; else fn.isThread = true;
+                fn.isExport = true;
+                prog.funcs.push_back(std::move(fn));
+            } else {
+                auto stmt = parseStmt();
+                bool ok = (stmt->kind == StmtKind::Assign && stmt->target &&
+                           stmt->target->kind == ExprKind::Ident) ||
+                          stmt->kind == StmtKind::Destructure;
+                if (!ok) failAt(expTok, "'export' must precede a declaration (function, const, or assignment)");
+                stmt->isExport = true;
+                if (scriptBody.empty()) scriptPos = stmt->pos;
+                scriptBody.push_back(std::move(stmt));
+            }
         } else {
             auto stmt = parseStmt();
             if (scriptBody.empty()) scriptPos = stmt->pos;
@@ -302,6 +399,8 @@ StmtPtr Parser::parseStmt() {
         if (kw == "end" || kw == "then" || kw == "do" || kw == "elseif")
             failAt(t, "Lua-style block syntax is not supported; use brace-delimited blocks");
         if (kw == "struct") failAt(t, structRemovedMsg);
+        if (kw == "export" && isExportStart()) failAt(t, "'export' declarations are only allowed at the top level of a module");
+        if (kw == "import" && looksLikeImport()) failAt(t, "'import' is only allowed at the top level of a module");
         if (kw == "const") { next(); return parseConstStmt(t.pos); }
         if (kw == "try") { next(); return parseTryStmt(t.pos); }
         if (kw == "if") { next(); return parseIfStmt(t.pos); }

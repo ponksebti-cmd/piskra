@@ -121,6 +121,50 @@ async function fetch(seed) {
 print(await fetch(21))
 ```
 
+## Modules
+
+A program can span several files. `export` marks a top-level declaration as visible to other files; everything else stays private to its file.
+
+```pis
+-- math.pis
+export const PI = 3.25
+
+export function hypot(a, b) {
+    return pow(a * a + b * b, 0.5)
+}
+```
+
+There are three import forms (top level only):
+
+- `import { hypot, PI } from "math"` binds individual exports directly (`{ hypot as h }` renames).
+- `import geo from "./geo.pis"` binds the module itself as a value of type `Module`; exports are reached with member or index access (`geo.area_of_circle(2)`). A module value is an ordinary value: it can be stored in a variable or list, passed to a function, and compared by identity.
+- `import "setup"` loads the module for its side effects only.
+
+Paths are resolved relative to the importing file; the `.pis` suffix may be omitted. A module's top-level code runs exactly once, the first time it is imported, no matter how many files import it. Imports are live bindings: if the exporting module updates an exported variable, importers observe the new value. Imported bindings cannot be reassigned. Circular imports are allowed: a module value is created before its top-level code runs, so a cycle observes a partially initialized module until loading completes.
+
+The compiler builds the whole module graph before compiling: importing a missing file or a missing export is a compile-time error pointing at the import. Reading a non-exported name through a module value is a runtime error listing the available exports.
+
+An import whose path ends in `.cpp`, `.cc`, or `.c` is a native module written in C or C++ against `runtime/piskra_dynamic.h` (the header is C++-safe). The compiler builds it with the C++ compiler and links it in; it must provide an entry point named `piskra_register_<module name>` (the file basename) with the runtime function signature, which receives the module's exports environment:
+
+```cpp
+#include "piskra_dynamic.h"
+
+static double num(PValue *v) { return v->tag == V_INT ? (double)v->as.integer : v->as.real; }
+
+static PValue *bi_sumsq(PEnv *e, long n, PValue **a) {
+    (void)e; (void)n;
+    return p_float(num(a[0]) * num(a[0]) + num(a[1]) * num(a[1]));
+}
+
+extern "C" PValue *piskra_register_fastvec(PEnv *env, long argc, PValue **argv) {
+    (void)argc; (void)argv;
+    p_env_define(env, "sumsq", p_function(bi_sumsq, env, "", 2, 0, 0));
+    return p_nil();
+}
+```
+
+Prebuilt `.o`/`.a` files can be imported the same way.
+
 ## Lists and maps
 
 - `[10, "Ali", nil]` creates a heterogeneous list. List indexes start at `1`; `insert(0, value)` inserts at the front.

@@ -135,7 +135,7 @@ struct Expr {
 enum class StmtKind {
     Assign, CompoundAssign, Destructure,
     If, While, For, Return, Break, Continue,
-    Block, ExprStmt, Try
+    Block, ExprStmt, Try, Import
 };
 
 struct Stmt {
@@ -149,6 +149,11 @@ struct Stmt {
     TypeSpec typeAnn;      // optional annotation on a binding
     bool hasTypeAnn = false;
     bool isConst = false;  // `const name = ...` / `const [a, b] = ...`: binding may not be reassigned, value is deep-frozen
+    bool isExport = false; // top-level `export` declaration: visible to importers of this module
+    // Import statement payload (StmtKind::Import, top level only):
+    std::string modPath;   // path exactly as written ("math", "./geo.pis", "./fast.cpp")
+    std::string modLocal;  // namespace form (`import name from ...`): local binding name
+    std::vector<std::pair<std::string, std::string>> modNames; // named form: (exported name, local alias)
     std::string catchName; // try/catch optional error binding name
     bool hasCatch = false;
     bool hasFinally = false;
@@ -184,6 +189,7 @@ struct FuncDef {
     // continue inside them propagate to the enclosing statement through the
     // runtime flow slot (so `finally` still runs) instead of returning here.
     bool tryArm = false;
+    bool isExport = false; // top-level `export function ...`: visible to importers of this module
     bool isAsync = false;  // `async function`: call returns a task; body suspends at `await`
     bool isThread = false; // `thread function`: call runs the body on an OS thread
     std::vector<StmtPtr> body;

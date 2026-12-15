@@ -154,6 +154,7 @@ bool isMutatingField(const std::string& name) {
 
 struct Binding {
     bool isConst = false;
+    bool isImport = false; // imported binding: readable everywhere, never assignable
     bool hasAnn = false;
     TypeSpec ann;
     bool hasKnown = false;
@@ -182,6 +183,7 @@ private:
     Program& prog_;
     std::vector<std::shared_ptr<Scope>> scopes_;
     std::set<std::string> boundAnywhere_;
+    std::set<std::string> importedNames_;
     std::set<std::string> assignedAnywhere_;
     std::set<std::string> extensionNames_;
     std::map<std::string, const FuncDef*> declaredByName_;
@@ -243,6 +245,10 @@ private:
             }
             if (s->kind == StmtKind::Destructure)
                 for (const auto& name : s->names) boundAnywhere_.insert(name);
+            if (s->kind == StmtKind::Import) {
+                if (!s->modLocal.empty()) { boundAnywhere_.insert(s->modLocal); importedNames_.insert(s->modLocal); }
+                for (const auto& pr : s->modNames) { boundAnywhere_.insert(pr.second); importedNames_.insert(pr.second); }
+            }
             if (s->kind == StmtKind::Try && !s->catchName.empty())
                 boundAnywhere_.insert(s->catchName);
             if (s->expr) collectExprFacts(*s->expr);
@@ -444,6 +450,11 @@ private:
             }
             global.bindings[fn.name] = binding;
         }
+        for (const auto& name : importedNames_) {
+            Binding binding;
+            binding.isImport = true;
+            global.bindings[name] = binding;
+        }
     }
 
     // ---------- annotation validation ----------
@@ -452,10 +463,10 @@ private:
             case TK::Any: return;
             case TK::Named: {
                 static const std::set<std::string> known = {
-                    "Int", "Float", "Number", "String", "Bool", "Nil", "Task"
+                    "Int", "Float", "Number", "String", "Bool", "Nil", "Task", "Module"
                 };
                 if (!known.count(spec.name))
-                    fail(spec.pos, "unknown type '" + spec.name + "' in annotation (known types: Int, Float, Number, String, Bool, Nil, Task, List<T>, Map<K, V>, function(...): R, Any)");
+                    fail(spec.pos, "unknown type '" + spec.name + "' in annotation (known types: Int, Float, Number, String, Bool, Nil, Task, Module, List<T>, Map<K, V>, function(...): R, Any)");
                 if (!spec.args.empty())
                     fail(spec.pos, "type '" + spec.name + "' does not take generic arguments");
                 return;
@@ -544,6 +555,8 @@ private:
             case StmtKind::Destructure:
                 checkDestructure(s);
                 return;
+            case StmtKind::Import:
+                return; // bindings pre-registered in registerGlobals
             case StmtKind::If:
                 (void)checkExpr(*s.expr);
                 checkScoped(s.body);
@@ -628,6 +641,8 @@ private:
         if (s.target->kind == ExprKind::Ident) {
             const std::string& name = s.target->name;
             if (s.isConst) {
+                if (importedNames_.count(name))
+                    fail(s.pos, "cannot redeclare imported binding '" + name + "'");
                 Scope& current = *scopes_.back();
                 if (current.bindings.count(name))
                     fail(s.pos, "duplicate declaration of '" + name + "' in this scope");
@@ -641,6 +656,8 @@ private:
                 current.bindings[name] = binding;
                 return;
             }
+            if (importedNames_.count(name))
+                fail(s.pos, "cannot assign to imported binding '" + name + "'");
             Binding* found = lookup(name);
             if (found && found->isConst)
                 fail(s.pos, "cannot reassign const binding '" + name + "'");
@@ -738,6 +755,8 @@ private:
         }
         for (const auto& name : s.names) {
             if (name == "_") continue;
+            if (importedNames_.count(name))
+                fail(s.pos, "cannot assign to imported binding '" + name + "'");
             Binding* found = lookup(name);
             if (found && found->isConst)
                 fail(s.pos, "cannot reassign const binding '" + name + "'");

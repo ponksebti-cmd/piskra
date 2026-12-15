@@ -10,10 +10,25 @@ class DynamicCodegen {
 public:
     explicit DynamicCodegen(Program& program) : program_(program) {}
     std::string emitProgram();
+    /* Module mode: this program is one module of a multi-file build.
+       symPrefix (e.g. "2_") namespaces every emitted QBE symbol so several
+       modules link into one binary; importKeys maps each import path as
+       written in this file to its registry key; emitMain/entryKey select
+       the entry module whose $main boots the runtime and runs the graph. */
+    void setModuleMode(const std::string& symPrefix, const std::map<std::string, std::string>& importKeys, bool emitMain, const std::string& entryKey);
 private:
     struct Loop { std::string cont; std::string end; std::string mark; };
     Program& program_;
     std::map<const FuncDef*, int> functionIds_;
+    std::string symPrefix_;
+    bool moduleMode_ = false;
+    bool emitMain_ = false;
+    std::string entryKey_;
+    std::map<std::string, std::string> importKeys_;
+    std::set<std::string> exportedNames_;
+    std::set<std::string> importedNames_;
+    std::string fnName(int id) const { return "$piskra_fn_" + symPrefix_ + std::to_string(id); }
+    std::string dispatchName(int id) const { return "$piskra_dispatch_" + symPrefix_ + std::to_string(id); }
     std::set<const FuncDef*> integerSpecializations_;
     bool emitIntegerSpecialization_ = false;
     std::map<std::string, int> strings_;

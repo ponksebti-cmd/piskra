@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 #include <set>
+#include <map>
 #include <cctype>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -108,6 +109,11 @@ std::string findQbe() {
 std::string cCompiler() {
     const char* configured = std::getenv("CC");
     return configured && *configured ? configured : "cc";
+}
+
+std::string cxxCompiler() {
+    const char* configured = std::getenv("CXX");
+    return configured && *configured ? configured : "c++";
 }
 
 std::string qbeTargetArgs() {
@@ -311,29 +317,7 @@ int runCommand(const std::string& cmd, std::ostream& log) {
 #endif
 }
 
-int compile(const std::string& file, const std::string& outBin, const std::string& ssaFile, bool keepSsa) {
-    // 1. read
-    std::string source;
-    try {
-        source = slurp(file);
-    } catch (const std::exception&) {
-        return 1;
-    }
-
-    // 2. lex + parse
-    piskra::Program program;
-    try {
-        auto tokens = piskra::lex(source, file);
-        piskra::Parser parser(tokens, file);
-        program = parser.parseProgram();
-    } catch (const piskra::CompileError& e) {
-        std::cerr << "error: " << e.what() << "\n";
-        return 1;
-    } catch (const std::exception& e) {
-        std::cerr << "error: " << e.what() << "\n";
-        return 1;
-    }
-
+int compileLegacyProgram(piskra::Program& program, const std::string& outBin, const std::string& ssaFile, bool keepSsa) {
     // Semantic analysis (const enforcement, annotation checking, ...) runs
     // before code generation; failures are compile-time errors.
     try {
@@ -380,6 +364,353 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
     if (!keepSsa) { std::remove(ilFile.c_str()); std::remove(asmFile.c_str()); }
     return 0;
 }
+
+// ---------- modules ----------
+// A multi-file program is a graph of modules discovered from the entry
+// file's import statements. Piskra modules compile to one QBE IL file each
+// (symbol-prefixed); native modules (.cpp/.cc/.c) compile to objects whose
+// registration entry point is piskra_register_<name> with the ordinary
+// PFunction signature, called with the module's exports environment.
+// .o/.a/.lib imports are linked as-is under the same convention.
+struct ModuleInfo {
+    std::string path;      // resolved, normalized absolute path
+    std::string key;       // registry key "m<index>"
+    std::string display;   // basename without extension (messages, printing)
+    bool native = false;
+    std::string nativeSymbol; // piskra_register_<sanitized display>
+    piskra::Program program;  // Piskra modules only
+    std::set<std::string> exports;
+    std::vector<std::string> exportOrder;
+    std::map<std::string, std::string> importKeys;    // as written -> registry key
+    std::map<std::string, size_t> importTargets;      // as written -> module index
+};
+
+bool fileExists(const std::string& path) {
+    std::ifstream in(path);
+    return in.good();
+}
+
+std::string pathDirOf(const std::string& p) {
+    size_t s = p.find_last_of("/\\");
+    if (s == std::string::npos) return ".";
+    if (s == 0) return "/";
+    return p.substr(0, s);
+}
+
+std::string pathBaseOf(const std::string& p) {
+    size_t s = p.find_last_of("/\\");
+    return s == std::string::npos ? p : p.substr(s + 1);
+}
+
+std::string pathExtOf(const std::string& p) {
+    std::string b = pathBaseOf(p);
+    size_t d = b.rfind('.');
+    return d == std::string::npos ? std::string() : b.substr(d);
+}
+
+std::string normalizePath(const std::string& p) {
+    std::string abs = p;
+    bool isAbs = !p.empty() && (p[0] == '/' || p[0] == '\\' || (p.size() > 1 && p[1] == ':'));
+    if (!isAbs) {
+        char cwd[4096] = {0};
+#if defined(_WIN32)
+        GetCurrentDirectoryA(sizeof(cwd), cwd);
+#else
+        if (!getcwd(cwd, sizeof(cwd))) cwd[0] = '\0';
+#endif
+        abs = std::string(cwd) + "/" + p;
+    }
+    std::vector<std::string> parts;
+    std::string cur;
+    auto flush = [&]() {
+        if (cur.empty() || cur == ".") { cur.clear(); return; }
+        if (cur == "..") {
+            if (!parts.empty()) parts.pop_back();
+        } else parts.push_back(cur);
+        cur.clear();
+    };
+    for (size_t i = 0; i <= abs.size(); ++i) {
+        char c = i < abs.size() ? abs[i] : '/';
+        if (c == '/' || c == '\\') flush();
+        else cur += c;
+    }
+    std::string out;
+    if (!abs.empty() && (abs[0] == '/' || abs[0] == '\\')) out = "/";
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (!out.empty() && out.back() != '/') out += '/';
+        out += parts[i];
+    }
+    return out;
+}
+
+std::string sanitizeSymbol(const std::string& name) {
+    std::string out;
+    for (char c : name) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') out += c;
+        else out += '_';
+    }
+    if (out.empty() || (out[0] >= '0' && out[0] <= '9')) out = "_" + out;
+    return out;
+}
+
+bool isNativeExt(const std::string& ext) {
+    return ext == ".cpp" || ext == ".cc" || ext == ".c" || ext == ".o" || ext == ".a" || ext == ".lib";
+}
+
+void collectModuleExports(ModuleInfo& mi) {
+    auto addExport = [&](const std::string& name, const piskra::Pos& pos) {
+        if (mi.exports.count(name))
+            throw piskra::CompileError(pos.str() + ": duplicate export '" + name + "' in module '" + mi.display + "'", pos);
+        mi.exports.insert(name);
+        mi.exportOrder.push_back(name);
+    };
+    for (const auto& fn : mi.program.funcs)
+        if (fn.isExport && !fn.extension) addExport(fn.name, fn.pos);
+    for (const auto& fn : mi.program.funcs) {
+        if (fn.name != "main") continue;
+        for (const auto& stmt : fn.body) {
+            if (!stmt->isExport) continue;
+            if (stmt->kind == piskra::StmtKind::Assign && stmt->target && stmt->target->kind == piskra::ExprKind::Ident)
+                addExport(stmt->target->name, stmt->pos);
+            else if (stmt->kind == piskra::StmtKind::Destructure)
+                for (const auto& n : stmt->names) if (n != "_") addExport(n, stmt->pos);
+        }
+        break;
+    }
+}
+
+std::vector<ModuleInfo> buildModuleGraph(const std::string& entryFile) {
+    std::vector<ModuleInfo> mods;
+    std::map<std::string, size_t> byPath;
+    auto addModule = [&](const std::string& canon) -> size_t {
+        auto it = byPath.find(canon);
+        if (it != byPath.end()) return it->second;
+        size_t idx = mods.size();
+        byPath[canon] = idx;
+        ModuleInfo mi;
+        mi.path = canon;
+        mi.key = "m" + std::to_string(idx);
+        std::string base = pathBaseOf(canon);
+        std::string ext = pathExtOf(canon);
+        mi.display = ext.empty() ? base : base.substr(0, base.size() - ext.size());
+        mi.native = isNativeExt(ext);
+        mi.nativeSymbol = "piskra_register_" + sanitizeSymbol(mi.display);
+        mods.push_back(std::move(mi));
+        return idx;
+    };
+    std::vector<size_t> worklist;
+    std::set<size_t> parsed;
+    worklist.push_back(addModule(normalizePath(entryFile)));
+    while (!worklist.empty()) {
+        size_t idx = worklist.back();
+        worklist.pop_back();
+        if (parsed.count(idx)) continue;
+        parsed.insert(idx);
+        if (mods[idx].native) continue;
+        {
+            ModuleInfo& mi = mods[idx];
+            std::string source = slurp(mi.path);
+            auto tokens = piskra::lex(source, mi.path);
+            piskra::Parser parser(tokens, mi.path);
+            mi.program = parser.parseProgram();
+            collectModuleExports(mi);
+        }
+        struct PendingImport { std::string written; piskra::Pos pos; };
+        std::vector<PendingImport> pending;
+        for (const auto& fn : mods[idx].program.funcs) {
+            if (fn.name != "main") continue;
+            for (const auto& stmt : fn.body)
+                if (stmt->kind == piskra::StmtKind::Import) pending.push_back({stmt->modPath, stmt->pos});
+            break;
+        }
+        std::string myDir = pathDirOf(mods[idx].path);
+        for (const auto& imp : pending) {
+            bool absoluteWritten = !imp.written.empty() && (imp.written[0] == '/' || imp.written[0] == '\\');
+            auto tryCandidate = [&](const std::string& rel, std::string& resolved) {
+                std::string full = absoluteWritten ? rel : myDir + "/" + rel;
+                if (!fileExists(full)) return false;
+                resolved = normalizePath(full);
+                return true;
+            };
+            std::string resolved;
+            bool found = false;
+            std::string ext = pathExtOf(imp.written);
+            if (ext == ".pis" || isNativeExt(ext)) {
+                found = tryCandidate(imp.written, resolved);
+            } else {
+                found = tryCandidate(imp.written + ".pis", resolved) ||
+                        tryCandidate(imp.written + ".cpp", resolved) ||
+                        tryCandidate(imp.written + ".cc", resolved) ||
+                        tryCandidate(imp.written + ".c", resolved) ||
+                        tryCandidate(imp.written, resolved);
+            }
+            if (!found)
+                throw piskra::CompileError(imp.pos.str() + ": cannot find module '" + imp.written + "'", imp.pos);
+            size_t tidx = addModule(resolved);
+            mods[idx].importKeys[imp.written] = mods[tidx].key;
+            mods[idx].importTargets[imp.written] = tidx;
+            if (!parsed.count(tidx)) worklist.push_back(tidx);
+        }
+    }
+    // Named imports are checked against the target's export list now.
+    for (size_t i = 0; i < mods.size(); ++i) {
+        if (mods[i].native) continue;
+        for (const auto& fn : mods[i].program.funcs) {
+            if (fn.name != "main") continue;
+            for (const auto& stmt : fn.body) {
+                if (stmt->kind != piskra::StmtKind::Import || stmt->modNames.empty()) continue;
+                auto tit = mods[i].importTargets.find(stmt->modPath);
+                if (tit == mods[i].importTargets.end()) continue;
+                const ModuleInfo& target = mods[tit->second];
+                if (target.native) continue; // native exports are known only at runtime
+                for (const auto& pr : stmt->modNames) {
+                    if (!target.exports.count(pr.first))
+                        throw piskra::CompileError(stmt->pos.str() + ": module '" + stmt->modPath + "' has no export '" + pr.first + "'", stmt->pos);
+                }
+            }
+            break;
+        }
+    }
+    return mods;
+}
+
+std::string buildModuleGlue(const std::vector<ModuleInfo>& modules) {
+    std::string data;
+    int counter = 0;
+    auto gstr = [&](const std::string& text) {
+        std::string name = "$piskra_gstr" + std::to_string(counter++);
+        data += "data " + name + " = { ";
+        for (unsigned char c : text) data += "b " + std::to_string((unsigned int)c) + ", ";
+        data += "b 0 }\n";
+        return name;
+    };
+    std::string glue = "export function $piskra_modules_register() {\n@start\n";
+    for (size_t i = 0; i < modules.size(); ++i) {
+        const ModuleInfo& mi = modules[i];
+        std::string target = mi.native ? "$" + mi.nativeSymbol : "$piskra_modinit_" + std::to_string(i) + "_";
+        std::string csv;
+        for (size_t k = 0; k < mi.exportOrder.size(); ++k) { if (k) csv += ","; csv += mi.exportOrder[k]; }
+        glue += "\tcall $p_module_register(l " + gstr(mi.key) + ", l " + gstr(mi.display) + ", l " + target + ", l " + gstr(csv) + ", l " + (mi.native ? "1" : "0") + ")\n";
+    }
+    glue += "\tret\n}\n";
+    return data + "\n" + glue;
+}
+
+int compile(const std::string& file, const std::string& outBin, const std::string& ssaFile, bool keepSsa) {
+    std::vector<ModuleInfo> modules;
+    try {
+        modules = buildModuleGraph(file);
+    } catch (const piskra::CompileError& e) {
+        std::cerr << "error: " << e.what() << "\n";
+        return 1;
+    } catch (const std::exception&) {
+        return 1;
+    }
+    if (modules.empty() || modules[0].native) {
+        std::cerr << "error: entry file must be a .pis file\n";
+        return 1;
+    }
+    bool hasImports = false;
+    for (const auto& fn : modules[0].program.funcs) {
+        if (fn.name != "main") continue;
+        for (const auto& stmt : fn.body)
+            if (stmt->kind == piskra::StmtKind::Import) hasImports = true;
+        break;
+    }
+    if (modules.size() == 1 && !hasImports)
+        return compileLegacyProgram(modules[0].program, outBin, ssaFile, keepSsa);
+
+    // Multi-module build: semantic-check each Piskra module, generate one
+    // IL file per module, compile native modules, and link everything once.
+    for (auto& mi : modules) {
+        if (mi.native) continue;
+        try {
+            piskra::checkProgram(mi.program);
+        } catch (const piskra::CompileError& e) {
+            std::cerr << "error: " << e.what() << "\n";
+            return 1;
+        }
+    }
+    std::string runtimeC = executableDir() + "/runtime/piskra_dynamic.c";
+    {
+        std::ifstream runtimeCheck(runtimeC);
+        if (!runtimeCheck.good()) runtimeC = "runtime/piskra_dynamic.c";
+    }
+    std::string runtimeDir = pathDirOf(runtimeC);
+    std::vector<std::string> asmFiles, extraObjects, cleanup;
+    auto failWith = [&](const std::string& message) {
+        std::cerr << "error: " << message << "\n";
+        if (!keepSsa) for (const auto& f : cleanup) std::remove(f.c_str());
+        return 1;
+    };
+    for (size_t i = 0; i < modules.size(); ++i) {
+        ModuleInfo& mi = modules[i];
+        if (mi.native) {
+            std::string ext = pathExtOf(mi.path);
+            if (ext == ".cpp" || ext == ".cc" || ext == ".c") {
+                std::string obj = "piskra_native_m" + std::to_string(i) + ".o";
+                std::string compiler = ext == ".c" ? cCompiler() : cxxCompiler();
+                std::string cmd = shellQuote(compiler) + " -O2 -c " + shellQuote(mi.path) + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(obj);
+                std::ostringstream log;
+                if (runCommand(cmd, log) != 0)
+                    return failWith("failed to compile native module '" + mi.display + "'\n" + log.str());
+                extraObjects.push_back(obj);
+                cleanup.push_back(obj);
+            } else {
+                extraObjects.push_back(mi.path);
+            }
+            continue;
+        }
+        piskra::DynamicCodegen codegen(mi.program);
+        codegen.setModuleMode(std::to_string(i) + "_", mi.importKeys, i == 0, modules[0].key);
+        std::string il = codegen.emitProgram();
+        std::string ilFile = (i == 0 && !ssaFile.empty()) ? ssaFile : ("piskra_program_m" + std::to_string(i) + ".ssa");
+        std::string asmFile = ilFile + ".s";
+        {
+            std::ofstream out(ilFile);
+            if (!out) return failWith("cannot write QBE IL file");
+            out << il;
+        }
+        std::ostringstream qbeLog;
+        std::string qbeCommand = shellQuote(findQbe()) + qbeTargetArgs() + " -o " + shellQuote(asmFile) + " " + shellQuote(ilFile);
+        if (runCommand(qbeCommand, qbeLog) != 0)
+            return failWith("QBE failed for module '" + mi.display + "'\n" + qbeLog.str());
+        std::string asmError;
+        if (!finalizeQbeAssembly(asmFile, asmError)) return failWith(asmError);
+        asmFiles.push_back(asmFile);
+        cleanup.push_back(ilFile);
+        cleanup.push_back(asmFile);
+    }
+    {
+        std::string glueFile = "piskra_modules.ssa";
+        std::string glueAsm = glueFile + ".s";
+        {
+            std::ofstream out(glueFile);
+            if (!out) return failWith("cannot write QBE IL file");
+            out << buildModuleGlue(modules);
+        }
+        std::ostringstream qbeLog;
+        std::string qbeCommand = shellQuote(findQbe()) + qbeTargetArgs() + " -o " + shellQuote(glueAsm) + " " + shellQuote(glueFile);
+        if (runCommand(qbeCommand, qbeLog) != 0)
+            return failWith("QBE failed for module glue\n" + qbeLog.str());
+        std::string asmError;
+        if (!finalizeQbeAssembly(glueAsm, asmError)) return failWith(asmError);
+        asmFiles.push_back(glueAsm);
+        cleanup.push_back(glueFile);
+        cleanup.push_back(glueAsm);
+    }
+    std::ostringstream linkCommand;
+    linkCommand << shellQuote(cCompiler()) << qbeLinkArgs() << " -O2 -pthread";
+    for (const auto& f : asmFiles) linkCommand << " " << shellQuote(f);
+    for (const auto& f : extraObjects) linkCommand << " " << shellQuote(f);
+    linkCommand << " " << shellQuote(runtimeC) << " -o " << shellQuote(outBin) << " -lm";
+    std::ostringstream linkLog;
+    if (runCommand(linkCommand.str(), linkLog) != 0)
+        return failWith("native link failed\n" + linkLog.str());
+    if (!keepSsa) for (const auto& f : cleanup) std::remove(f.c_str());
+    return 0;
+}
+
 
 int runAndCheck(const Args& args) {
 #if defined(_WIN32)
@@ -435,16 +766,20 @@ int main(int argc, char** argv) {
     }
     if (args.mode == "check") {
         if (argc < 3) { std::cerr << "error: missing file\n"; return 1; }
-        // Syntax validation only; runtime names and values are dynamic.
+        // Parse + semantic check of the entry file and its whole module
+        // graph (missing modules / missing exports are errors here too).
         try {
-            auto tokens = piskra::lex(slurp(argv[2]), argv[2]);
-            piskra::Parser parser(tokens, argv[2]);
-            auto program = parser.parseProgram();
-            piskra::checkProgram(program);
+            auto modules = buildModuleGraph(argv[2]);
+            for (auto& mi : modules) {
+                if (mi.native) continue;
+                piskra::checkProgram(mi.program);
+            }
             std::cout << "ok\n";
             return 0;
         } catch (const piskra::CompileError& e) {
             std::cerr << "error: " << e.what() << "\n";
+            return 1;
+        } catch (const std::exception&) {
             return 1;
         }
     }

@@ -2,6 +2,10 @@
 #define PISKRA_DYNAMIC_H
 #include <stddef.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Value tags and layouts are shared with the compiler so generated QBE IL can
    inline fast paths against the exact same offsets the runtime uses.
 
@@ -21,7 +25,7 @@
    manual memory management. */
 typedef enum {
     V_NIL, V_INT, V_FLOAT, V_BOOL, V_STRING, V_LIST, V_MAP, V_FUNCTION,
-    V_REF, V_TASK
+    V_REF, V_TASK, V_MODULE
 } VTag;
 
 typedef struct PValue PValue;
@@ -104,6 +108,7 @@ struct PValue {
             int kind; /* 0 = plain call, 1 = async (fiber task), 2 = thread (OS-thread task) */
         } function;
         struct { PCell *cell; } reference;
+        struct { PEnv *exports; } module; /* V_MODULE: wraps the exports env */
         PTask *task;
     } as;
     /* Tail fields (after the union, so no existing offset changes):
@@ -173,6 +178,8 @@ void p_env_define(PEnv *env, const char *name, PValue *value);
 void p_env_define_static(PEnv *env, const char *name, PValue *value);
 void p_env_define_param(PEnv *env, const char *name, PValue *value, long byReference);
 void p_env_define_param_static(PEnv *env, const char *name, PValue *value, long byReference);
+PCell *p_env_own_cell(PEnv *env, const char *name); /* retained; NULL when absent */
+void p_env_define_cell(PEnv *env, const char *name, PCell *cell);
 void p_env_add_assign_static(PEnv *env, const char *name, PValue *value);
 void p_extend_receiver(PEnv *env, const char *name, PValue *value);
 void p_install_builtins(PEnv *env);
@@ -287,10 +294,27 @@ PValue *p_throw_fn(long argc, PValue **argv);
 PValue *p_error_types(void);
 PValue *p_memory_stats(void);
 
+/* ---------- modules ---------- */
+/* The driver registers every module of the program (Piskra and native)
+   before running the entry module. p_require runs a module's init function
+   exactly once and returns its module value (wrapping the exports env);
+   cycles observe the partially-initialized module. Exports are binding
+   cells shared between the module env and the exports env, so named
+   imports are live bindings. */
+void p_module_register(const char *key, const char *display, PFunction initFn, const char *exportsCsv, long isNative);
+PValue *p_require(const char *key);
+PValue *p_module_run(const char *key); /* entry point: guarded load, returns init result */
+void p_module_bind(PValue *module, const char *origName, PEnv *env, const char *alias);
+PEnv *p_module_exports_env(PEnv *moduleEnv); /* borrowed; registry-owned */
+
 /* ---------- inline cache helpers for constant-key reads ---------- */
 typedef struct { PValue *map; Entry *entry; unsigned long long gen; } MapIC;
 PValue *p_ic_index(PValue *obj, const char *key, MapIC *ic);
 PValue *p_ic_field(PValue *obj, const char *key, MapIC *ic);
 PValue *p_own_cached(PValue *value); /* register a borrowed cached value */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif
