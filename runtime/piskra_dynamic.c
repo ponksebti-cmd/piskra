@@ -9,6 +9,8 @@
 #include <limits.h>
 #include <setjmp.h>
 #include <pthread.h>
+#include <time.h>
+#include <errno.h>
 #if !defined(__x86_64__) && !defined(__aarch64__)
 #include <ucontext.h>
 #endif
@@ -3560,6 +3562,43 @@ static PValue *bi_range(PEnv *e, long n, PValue **a) {
     return own(items);
 }
 static PValue *bi_print(PEnv *e, long n, PValue **a) { (void)e; return p_print_values(n, a); }
+static PValue *bi_wait(PEnv *e, long n, PValue **a) {
+    (void)e;
+    double ms = n ? number(p_deref(a[0])) : 1000.0;
+    if (!(ms > 0)) return p_nil();
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000.0);
+    ts.tv_nsec = (long)((ms - (double)ts.tv_sec * 1000.0) * 1000000.0);
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) { }
+    return p_nil();
+}
+static PValue *bi_input(PEnv *e, long n, PValue **a) {
+    (void)e;
+    if (n) {
+        PValue *prompt = p_deref(a[0]);
+        if (prompt && prompt->tag == V_STRING) { fputs(prompt->as.string.data, stdout); fflush(stdout); }
+    }
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t len = getline(&line, &cap, stdin);
+    if (len < 0) { free(line); return own(raw_string("")); }
+    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+    PValue *result = own(raw_string(line));
+    free(line);
+    return result;
+}
+static PValue *bi_clear(PEnv *e, long n, PValue **a) {
+    (void)e; (void)n; (void)a;
+    fputs("\033[2J\033[H", stdout);
+    fflush(stdout);
+    return p_nil();
+}
+static PValue *bi_exit(PEnv *e, long n, PValue **a) {
+    (void)e;
+    int code = n ? (int)integer(p_deref(a[0])) : 0;
+    fflush(NULL);
+    _exit(code);
+}
 static PValue *bi_len(PEnv *e, long n, PValue **a) { (void)e; return own(raw_int(n ? p_count(p_deref(a[0])) : 0)); }
 static PValue *bi_str(PEnv *e, long n, PValue **a) { (void)e; return n ? p_to_string(a[0]) : own(raw_string("")); }
 static PValue *bi_int(PEnv *e, long n, PValue **a) { (void)e; return own(raw_int(n ? integer(p_deref(a[0])) : 0)); }
@@ -4304,6 +4343,10 @@ void p_install_builtins(PEnv *env) {
     install(env, "type", bi_type, 0, "");
     install(env, "copy", bi_copy, 1, "");
     install(env, "globals", bi_globals, 0, "");
+    install(env, "wait", bi_wait, 1, "");
+    install(env, "input", bi_input, 1, "");
+    install(env, "clear", bi_clear, 0, "");
+    install(env, "exit", bi_exit, 1, "");
     install(env, "sort", bi_sort, 1, "");
     install(env, "reverse", bi_reverse, 1, "");
     install(env, "slice", bi_slice, 3, "");

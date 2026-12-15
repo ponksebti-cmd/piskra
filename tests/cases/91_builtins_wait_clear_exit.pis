@@ -1,0 +1,6 @@
+wait(25)
+print("ready")
+clear()
+print("cleared")
+exit()
+print("unreachable")

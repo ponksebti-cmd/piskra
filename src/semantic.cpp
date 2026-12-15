@@ -219,7 +219,8 @@ private:
             "sum", "min", "max", "keys", "values", "delete", "merge", "get",
             "split", "trim", "replace", "startsWith", "endsWith", "toLower",
             "toUpper", "repeat", "substring", "ord", "chr", "abs", "floor",
-            "ceil", "round", "sqrt", "pow", "warn", "error", "throw", "memoryStats"
+            "ceil", "round", "sqrt", "pow", "warn", "error", "throw", "memoryStats",
+            "wait", "input", "clear", "exit"
         };
         return names;
     }
@@ -892,9 +893,10 @@ private:
         if (name == "float") return floatType();
         if (name == "str" || name == "type" || name == "join" || name == "chr" ||
             name == "trim" || name == "replace" || name == "toLower" || name == "toUpper" ||
-            name == "substring" || name == "repeat") return stringType();
+            name == "substring" || name == "repeat" || name == "input") return stringType();
         if (name == "range") return TypeSpec::listOf(intType());
-        if (name == "print" || name == "puts" || name == "warn") return nilType();
+        if (name == "print" || name == "puts" || name == "warn" || name == "wait" ||
+            name == "clear" || name == "exit") return nilType();
         if (name == "copy" || name == "sort" || name == "reverse" || name == "slice" ||
             name == "concat" || name == "filter") return arg0();
         if (name == "globals") return TypeSpec::mapOf(stringType(), TypeSpec::any());

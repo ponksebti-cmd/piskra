@@ -87,7 +87,7 @@ These are microbenchmarks from the Arena sandbox, not universal performance guar
 
 ## Tests
 
-The regression suite currently passes **100/100**. Targeted ASan/UBSan runs were also performed for the memory stress case, map optimization fallbacks, string-builder success and alias fallback, and the allocation-free inlined-call loop. Leak detection was disabled for those sanitizer commands, so they test address/undefined behavior rather than process-exit leak totals.
+The regression suite currently passes **101/101**. Targeted ASan/UBSan runs were also performed for the memory stress case, map optimization fallbacks, string-builder success and alias fallback, and the allocation-free inlined-call loop. Leak detection was disabled for those sanitizer commands, so they test address/undefined behavior rather than process-exit leak totals.
 
 ## Current limitations
 
