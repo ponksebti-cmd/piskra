@@ -609,7 +609,7 @@ long long registerFile(FILE *f) {
 
 long long envHandle(PEnv *env) {
     PValue *d = deref(p_env_get(env, "handle"));
-    return (d && d->tag == V_INT) ? d->as.integer : -1;
+    return (d && p_is_int(d)) ? p_as_int(d) : -1;
 }
 
 FILE *envFile(PEnv *env, const char *fn) {
@@ -725,14 +725,14 @@ PValue *bi_fClose(PEnv *env, long, PValue **) {
     if (f) std::fclose(f);
     p_env_define(env, "handle", p_int(-1));
     PValue *fileMap = deref(p_env_get(env, "file"));
-    if (fileMap && fileMap->tag == V_MAP)
+    if (fileMap && tagof(fileMap) == V_MAP)
         p_index_set_string(fileMap, "closed", p_bool(1));
     return p_nil();
 }
 
 PValue *bi_fileString(PEnv *env, long, PValue **) {
     PValue *d = deref(p_env_get(env, "path"));
-    std::string path = (d && d->tag == V_STRING)
+    std::string path = (d && tagof(d) == V_STRING)
                              ? std::string(d->as.string.data, (size_t)d->as.string.len)
                              : "?";
     std::string out = "<file \"" + path + "\"";
@@ -1023,12 +1023,12 @@ bool jsonWrite(PValue *value, std::string &out, bool pretty, int depth) {
     if (depth > 512) return false;
     PValue *v = deref(value);
     if (!v) { out += "null"; return true; }
-    switch (v->tag) {
+    switch (tagof(v)) {
         case V_NIL: out += "null"; return true;
         case V_BOOL: out += v->as.boolean ? "true" : "false"; return true;
         case V_INT: {
             char buf[32];
-            std::snprintf(buf, sizeof buf, "%lld", v->as.integer);
+            std::snprintf(buf, sizeof buf, "%lld", p_as_int(v));
             out += buf;
             return true;
         }
@@ -1063,11 +1063,11 @@ bool jsonWrite(PValue *value, std::string &out, bool pretty, int depth) {
                 PValue *k = deref(e->keyValue);
                 std::string key;
                 if (!k) return false;
-                if (k->tag == V_STRING) key.assign(k->as.string.data, (size_t)k->as.string.len);
-                else if (k->tag == V_INT) { char buf[32]; std::snprintf(buf, sizeof buf, "%lld", k->as.integer); key = buf; }
-                else if (k->tag == V_FLOAT) key = formatDouble(k->as.real);
-                else if (k->tag == V_BOOL) key = k->as.boolean ? "true" : "false";
-                else if (k->tag == V_NIL) key = "null";
+                if (tagof(k) == V_STRING) key.assign(k->as.string.data, (size_t)k->as.string.len);
+                else if (p_is_int(k)) { char buf[32]; std::snprintf(buf, sizeof buf, "%lld", p_as_int(k)); key = buf; }
+                else if (tagof(k) == V_FLOAT) key = formatDouble(k->as.real);
+                else if (tagof(k) == V_BOOL) key = k->as.boolean ? "true" : "false";
+                else if (tagof(k) == V_NIL) key = "null";
                 else return false;
                 entries.push_back({key, e->value});
             }
@@ -1096,7 +1096,7 @@ PValue *bi_writeJson(PEnv *, long n, PValue **a) {
     bool pretty = false;
     if (n > 2) {
         PValue *v = deref(a[2]);
-        pretty = v && ((v->tag == V_BOOL && v->as.boolean) || (v->tag == V_INT && v->as.integer != 0));
+        pretty = v && ((tagof(v) == V_BOOL && v->as.boolean) || (p_is_int(v) && p_as_int(v) != 0));
     }
     std::string out;
     if (!jsonWrite(a[1], out, pretty, 0))

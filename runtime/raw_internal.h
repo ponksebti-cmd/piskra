@@ -34,8 +34,8 @@ inline PValue *deref(PValue *v) { return v ? p_deref(v) : nullptr; }
 inline bool intArg(PValue **a, long n, long i, long long &out) {
     if (n <= i) return false;
     PValue *v = deref(a[i]);
-    if (!v || v->tag != V_INT) return false;
-    out = v->as.integer;
+    if (!v || !p_is_int(v)) return false;
+    out = p_as_int(v);
     return true;
 }
 
@@ -43,8 +43,8 @@ inline bool numArg(PValue **a, long n, long i, double &out) {
     if (n <= i) return false;
     PValue *v = deref(a[i]);
     if (!v) return false;
-    if (v->tag == V_INT) { out = (double)v->as.integer; return true; }
-    if (v->tag == V_FLOAT) { out = v->as.real; return true; }
+    if (p_is_int(v)) { out = (double)p_as_int(v); return true; }
+    if (p_is_float(v)) { out = v->as.real; return true; }
     return false;
 }
 
@@ -53,7 +53,7 @@ inline bool numArg(PValue **a, long n, long i, double &out) {
 inline bool strArg(PValue **a, long n, long i, const char **data, size_t *len) {
     if (n <= i) return false;
     PValue *v = deref(a[i]);
-    if (!v || v->tag != V_STRING) return false;
+    if (!v || !p_is_string(v)) return false;
     *data = v->as.string.data;
     *len = (size_t)v->as.string.len;
     return true;
@@ -63,7 +63,7 @@ inline bool strArg(PValue **a, long n, long i, const char **data, size_t *len) {
 // storage in the runtime is hidden here); copy out under a mark/pop.
 inline long listLen(PValue *v) {
     v = deref(v);
-    if (!v || v->tag != V_LIST) return -1;
+    if (!v || !p_is_list(v)) return -1;
     return (long)v->as.list.len;
 }
 
@@ -75,7 +75,7 @@ inline bool listStrArg(PValue *list, long i, std::string &out) {
     long mark = p_mark();
     PValue *v = listGet(list, i);
     PValue *d = deref(v);
-    bool ok = d && d->tag == V_STRING;
+    bool ok = d && p_is_string(d);
     if (ok) out.assign(d->as.string.data, (size_t)d->as.string.len);
     p_pop(mark); // releases the registered temporary (never p_release own() values)
     return ok;
@@ -85,8 +85,8 @@ inline bool listIntArg(PValue *list, long i, long long &out) {
     long mark = p_mark();
     PValue *v = listGet(list, i);
     PValue *d = deref(v);
-    bool ok = d && d->tag == V_INT;
-    if (ok) out = d->as.integer;
+    bool ok = d && p_is_int(d);
+    if (ok) out = p_as_int(d);
     p_pop(mark);
     return ok;
 }

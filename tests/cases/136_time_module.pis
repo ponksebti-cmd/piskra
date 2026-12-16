@@ -1,0 +1,18 @@
+import time from "time"
+
+-- format and parse round-trip on a wall-clock string (tz-independent: both
+-- local), so the rendered result is stable in any timezone.
+print(time.format("%Y-%m-%d %H:%M:%S", time.parse("2024-06-15 12:30:45")))
+print(time.dateString(time.parse("2024-02-29 00:00:00")))
+print(time.format("%Y", time.parse("2024-06-15 12:30:45")))
+print(time.utc(time.parse("2024-06-15 12:30:45")).year)
+
+-- monotonic clock advances across a short sleep
+m0 = time.monotonic()
+time.sleep(0.05)
+m1 = time.monotonic()
+print(m1 > m0)
+
+-- wall clock is a positive Unix epoch
+print(time.now() > 1577836800)
+print(time.parse("2024-06-15 12:30:45") > 0)

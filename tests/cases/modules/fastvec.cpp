@@ -5,7 +5,11 @@
 #include "piskra_dynamic.h"
 #include <cmath>
 
-static double num(PValue *v) { return v->tag == V_INT ? (double)v->as.integer : v->as.real; }
+static double num(PValue *v) {
+    if (p_is_int(v)) return (double)p_as_int(v);
+    if (p_is_float(v)) return v->as.real;
+    return 0.0;
+}
 
 static PValue *bi_vec_dot(PEnv *e, long n, PValue **a) {
     (void)e; (void)n;

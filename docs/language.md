@@ -214,6 +214,48 @@ If a file named `math.pis` (or `math.cpp`, `math.so`, ...) sits next to your pro
 - `math.random(n)` returns an integer in `[1, n]`, and `math.random(lo, hi)` returns an integer in the inclusive range `[lo, hi]` — bounds must be whole numbers, with `n >= 1` and `lo <= hi`.
 - `math.randomseed(seed)` reseeds the generator: the same seed always produces the same sequence, which is handy for reproducible tests. Left unseeded, the generator is seeded from the clock and process id.
 
+### Built-in `time` module
+
+The runtime ships a `time` module, so no file is needed:
+
+```pis
+import time from "time"
+
+-- wall-clock seconds since the Unix epoch (float, timezone-independent)
+t = time.now()
+
+-- monotonic clock: only ever increases, ideal for measuring durations
+start = time.monotonic()
+time.sleep(0.1)            -- suspend the current fiber for ~0.1s
+elapsed = time.monotonic() - start
+
+-- break an epoch (default: now) into parts; utc() is UTC, local() is local time
+parts = time.local()
+print(parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second)
+-- parts.wday is the weekday (0 = Sunday); parts.yday is the day of the year
+
+-- format an epoch with strftime directives ("%Y-%m-%d %H:%M:%S")
+stamp = time.format("%Y-%m-%d %H:%M:%S", t)
+
+-- the local date/time as "YYYY-MM-DD HH:MM:SS"
+iso = time.dateString(t)
+
+-- parse a "YYYY-MM-DD[ HH:MM:SS]" string back into an epoch float
+epoch = time.parse("2024-06-15 12:30:45")
+```
+
+The module exports:
+
+- `time.now()` → float epoch seconds from the system wall clock (UTC-based, so the number is identical in every timezone).
+- `time.monotonic()` → float seconds from a monotonically increasing clock (not adjustable, unaffected by NTP steps); use it for elapsed-time measurements.
+- `time.sleep(seconds)` → `nil`; suspends the calling fiber without blocking other fibers (cooperative scheduler).
+- `time.utc([epoch])` / `time.local([epoch])` → a map with `year`, `month`, `day`, `hour`, `minute`, `second`, `wday` (0 = Sunday … 6 = Saturday), and `yday` (day of year). `epoch` defaults to `time.now()`.
+- `time.format(fmt, [epoch])` → `strftime`-formatted string. `epoch` defaults to `time.now()`.
+- `time.dateString([epoch])` → the local date/time as `"YYYY-MM-DD HH:MM:SS"`. `epoch` defaults to `time.now()`.
+- `time.parse(str)` → float epoch seconds, parsing `"YYYY-MM-DD"` or `"YYYY-MM-DD HH:MM:SS"`. Seconds and beyond are optional; missing fields default to the start of that unit (midnight if the time is omitted).
+
+All functions are calendar-correct (including leap years and leap days such as `2024-02-29`). On Windows the module falls back to the Win32 high-resolution clock and `gmtime_s`/`localtime_s`/`strftime`.
+
 ## Lists and maps
 
 - `[10, "Ali", nil]` creates a heterogeneous list. List indexes start at `1`; `insert(0, value)` inserts at the front.
@@ -259,11 +301,13 @@ print(makeVec(1, 2) + makeVec(3, 4))   -- (4, 6)
 
 ## HTTP requests: the `requests` module
 
-`import requests from "requests"` provides synchronous HTTP/HTTPS requests,
-backed by the host libcurl runtime. It is loaded dynamically only when a
-request is made; install a system libcurl runtime to enable network calls.
-The module buffers responses for straightforward text/JSON workflows and
-caps them at 16 MiB by default.
+`import requests from "requests"` provides synchronous HTTP/HTTPS requests.
+Plaintext `http://` requests are served by a small, dependency-free HTTP/1.1
+engine built into the runtime (`runtime/http_lib.*`, raw POSIX sockets:
+manual request/response framing, chunked-transfer decoding, keep-alive
+connection pooling, redirects, timeouts, and streaming), while `https://`
+requests use the host libcurl runtime for TLS. The module buffers responses
+for straightforward text/JSON workflows and caps them at 16 MiB by default.
 
 - Convenience methods: `get`, `post`, `put`, `patch`, `delete`, `head`, and
   `options`. Each takes a URL and optional options map. `request(method,
@@ -305,6 +349,37 @@ response = requests.post("https://api.example.test/items", {
 if response.ok {
     print(response.json())
 }
+```
+
+### Low-level HTTP
+
+The same dependency-free engine is also exposed directly for code that wants
+manual control over sockets, framing, and connection reuse.
+
+- `requests.raw(method, url[, options])` sends a single request with the
+  built-in engine (plaintext `http://` only; `https://` is forwarded to the
+  libcurl-backed `request`, since the engine has no TLS). It returns the same
+  response map as the high-level methods.
+- `requests.connect(host, port[, options])` opens a persistent, manually
+  controlled connection and returns a `Connection` object with the verbs
+  `request(method, target[, options])`, `get`, `post`, `put`, `patch`,
+  `delete`, `head`, `options`, plus `close()` and `isOpen()`. When `target`
+  is a path (e.g. `"/index.html"`) it is sent on the open socket; a full
+  `http://` target switches the request host/path. The connection is reused
+  across calls while keep-alive holds and is not returned to the shared pool.
+- `requests.poolStats()` returns a map with `total` (idle, reusable
+  connections), `live` (open connections handed out), and `perHost` (a map of
+  `"host:port"` to idle counts). `requests.poolDrain()` closes all idle
+  pooled connections.
+
+```pis
+conn = requests.connect("api.example.test", 80)
+page = conn.get("/v1/status")
+if page.ok { print(page.text()) }
+conn.close()
+
+s = requests.poolStats()
+print(s.total)   -- idle pooled connections
 ```
 
 ## JSON: the `json` module

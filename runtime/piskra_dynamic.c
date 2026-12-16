@@ -196,8 +196,30 @@ static long gcTracked; /* live GC-tracked objects; sweep pacing heuristic only *
 static int gcCollecting;
 static long gcCollections;
 static long gcCollectedValues, gcCollectedEnvs, gcCollectedCells;
+static inline PValue *ref_or_borrow(PValue *v) {
+    if (v && !p_value_is_tagged_int(v) && v->rc >= 0) p_retain(v);
+    return v;
+}
+static inline void ref_or_release(PValue *v) {
+    if (v && !p_value_is_tagged_int(v) && v->rc >= 0 && !v->gcGone) p_release(v);
+}
+
 static int runtimeProfileEnabled;
 static unsigned long long profAllocCalls, profAllocBytes, profRetains, profReleases;
+/* Extended profiling counters (gated by PISKRA_PROFILE_RUNTIME): break down
+   where time goes — operator dispatch, map hashing, inline-cache reads, string
+   work, and GC — so we can localize the piskra-vs-C gap before optimizing. */
+static unsigned long long profOpAdd, profOpSub, profOpMul, profOpDiv, profOpMod, profOpNeg;
+static unsigned long long profMapFindKey, profMapFindString;
+static unsigned long long profHashStrCompute, profHashStrHit;
+static unsigned long long profICIndex, profICField;
+static unsigned long long profStrConcat, profStrCmp;
+static unsigned long long profGcRuns, profGcMarked;
+/* Granular call counters: which codegen-facing entry points dominate retains. */
+static unsigned long long profCallEnvStore, profCallIcIndex, profCallIcField;
+static unsigned long long profCallIndex, profCallIndexInt, profCallIndexStr, profCallField;
+static unsigned long long profCallIndexSet, profCallIndexSetInt, profCallIndexSetStr, profCallConcat;
+static unsigned long long profRetainsReal, profReleasesReal;
 static void profile_add(unsigned long long *counter, unsigned long long value) {
     if (runtimeProfileEnabled) __atomic_add_fetch(counter, value, __ATOMIC_RELAXED);
 }
@@ -230,7 +252,7 @@ static char *copy_cstr(const char *s) {
 }
 static int value_is_gc(PValue *v) {
     if (!v) return 0;
-    switch (v->tag) {
+    switch (tagof(v)) {
         case V_LIST: case V_MAP: case V_FUNCTION: case V_TASK: case V_REF: case V_MODULE: return 1;
         default: return 0;
     }
@@ -382,7 +404,7 @@ static void res_push(ThreadState *st, int kind, void *ptr) {
 }
 long p_mark(void) { return (long)thread_state()->len; }
 void p_push_value(PValue *value) {
-    if (!value || value->rc < 0) return;
+    if (!value || p_value_is_tagged_int(value) || value->rc < 0) return;
     res_push(thread_state(), RES_VALUE, value);
 }
 void p_push_env(PEnv *env) {
@@ -394,8 +416,8 @@ static PValue *own(PValue *v) { p_push_value(v); return v; }
 /* Retain a borrowed value and register it (used by the compiler's inline
    cache fast path when the cached value is not an immortal singleton). */
 PValue *p_own_borrowed(PValue *v) {
-    if (!v || v->rc < 0) return v;
-    p_retain(v);
+    if (!v || p_value_is_tagged_int(v) || v->rc < 0) return v;
+    ref_or_borrow(v);
     res_push(thread_state(), RES_VALUE, v);
     return v;
 }
@@ -408,7 +430,7 @@ static void pop_to(long mark, int allowGC) {
     while (st->len > (size_t)mark) {
         ResEntry e = st->entries[--st->len];
         switch (e.kind) {
-            case RES_VALUE: p_release((PValue *)e.ptr); break;
+            case RES_VALUE: ref_or_release((PValue *)e.ptr); break;
             case RES_ENV: release_env_impl((PEnv *)e.ptr); break;
             case RES_CELL: release_cell_impl((PCell *)e.ptr); break;
             case RES_BUILDER: p_string_builder_free((PStringBuilder *)e.ptr); break;
@@ -654,7 +676,8 @@ static PValue *new_value(VTag tag) {
 }
 PValue *p_retain(PValue *value) {
     profile_add(&profRetains, 1);
-    if (!value || value->rc < 0) return value;
+    if (!value || p_value_is_tagged_int(value) || value->rc < 0) return value;
+    profile_add(&profRetainsReal, 1);
     if (p_locks_active) __atomic_add_fetch(&value->rc, 1, __ATOMIC_RELAXED);
     else value->rc++;
     return value;
@@ -689,7 +712,7 @@ static void work_push(DestroyWork *w, int kind, void *ptr) {
     w->len++;
 }
 static void release_value_into(PValue *v, DestroyWork *w) {
-    if (!v || v->rc < 0 || v->gcGone) return;
+    if (!v || p_value_is_tagged_int(v) || v->rc < 0 || v->gcGone) return;
     long old;
     if (p_locks_active) old = __atomic_sub_fetch(&v->rc, 1, __ATOMIC_ACQ_REL);
     else old = --v->rc;
@@ -720,7 +743,7 @@ static void free_value_payload(PValue *v, DestroyWork *w) {
         free(v->meta);
         v->meta = NULL;
     }
-    switch (v->tag) {
+    switch (tagof(v)) {
         case V_STRING:
             free(v->as.string.data);
             break;
@@ -800,7 +823,8 @@ static void process_destroy_work(DestroyWork *w) {
 }
 void p_release(PValue *value) {
     profile_add(&profReleases, 1);
-    if (!value || value->rc < 0 || value->gcGone) return;
+    if (!value || p_value_is_tagged_int(value) || value->rc < 0 || value->gcGone) return;
+    profile_add(&profReleasesReal, 1);
     long old;
     if (p_locks_active) old = __atomic_sub_fetch(&value->rc, 1, __ATOMIC_ACQ_REL);
     else old = --value->rc;
@@ -813,6 +837,7 @@ void p_release(PValue *value) {
     process_destroy_work(&w);
     work_dispose(&w);
 }
+
 static void release_env_impl(PEnv *env) {
     if (!env || env->rc < 0 || env->gcGone) return;
     long old;
@@ -865,16 +890,16 @@ static PValue *cell_get_borrowed(PCell *cell) {
     }
     return cell->value ? cell->value : p_nil();
 }
-PValue *p_cell_get(PCell *cell) { return own(p_retain(cell_get_borrowed(cell))); }
+PValue *p_cell_get(PCell *cell) { return own(ref_or_borrow(cell_get_borrowed(cell))); }
 void p_cell_set(PCell *cell, PValue *value) {
     if (!cell) return;
     if (cell->initPending) { cell->initPending = 0; free(cell->initName); cell->initName = NULL; }
     value = value ? value : p_nil();
-    if (value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
+    if (tagof(value) == V_REF) value = cell_get_borrowed(value->as.reference.cell);
     value = value ? value : p_nil();
     PValue *old = cell->value;
-    cell->value = p_retain(value);
-    if (old) p_release(old);
+    cell->value = ref_or_borrow(value);
+    if (old) ref_or_release(old);
 }
 
 /* ============================ environments ============================ */
@@ -962,12 +987,13 @@ void p_env_bind_iter(PEnv *env, PValue *sequence, long long index, const char *f
         }
     }
     P_UNLOCK(envMutex);
-    if (firstValue) p_release(firstValue);
-    if (secondValue) p_release(secondValue);
+    if (firstValue) ref_or_release(firstValue);
+    if (secondValue) ref_or_release(secondValue);
 }
 static void env_store(PEnv *env, const char *name, PValue *value, int defineLocal, int staticKey) {
-    if (!env) return;
-    if (value && value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
+
+    profile_add(&profCallEnvStore, 1);    if (!env) return;
+    if (value && tagof(value) == V_REF) value = cell_get_borrowed(value->as.reference.cell);
     P_LOCK(envMutex);
     EnvEntry *item = defineLocal ? env_find_local(env, name) : env_find_any(env, name);
     if (!item) {
@@ -1000,10 +1026,10 @@ void p_env_add_assign_static(PEnv *env, const char *name, PValue *value) {
         item = (EnvEntry *)env->first;
     }
     PValue *old = cell_get_borrowed(item->cell);
-    PValue *rhs = value && value->tag == V_REF ? cell_get_borrowed(value->as.reference.cell) : value;
+    PValue *rhs = value && tagof(value) == V_REF ? cell_get_borrowed(value->as.reference.cell) : value;
     PValue *result = add_impl(old, rhs);
     p_cell_set(item->cell, result);
-    if (result->rc >= 0) p_release(result);
+    ref_or_release(result);
     P_UNLOCK(envMutex);
 }
 
@@ -1016,11 +1042,12 @@ static PValue *env_get_borrowed(PEnv *env, const char *name) {
     return v ? v : p_nil();
 }
 PValue *p_env_get(PEnv *env, const char *name) {
-    return own(p_retain(env_get_borrowed(env, name)));
+    return own(ref_or_borrow(env_get_borrowed(env, name)));
 }
 PValue *p_deref(PValue *value) {
     if (!value) return p_nil();
-    if (value->tag == V_REF) return cell_get_borrowed(value->as.reference.cell);
+    if (p_value_is_tagged_int(value)) return value;
+    if (tagof(value) == V_REF) return cell_get_borrowed(value->as.reference.cell);
     return value;
 }
 PValue *p_ref(PEnv *env, const char *name) {
@@ -1053,7 +1080,7 @@ static void env_define_param_impl(PEnv *env, const char *name, PValue *value, lo
     P_LOCK(envMutex);
     EnvEntry *item = env_find_local(env, name);
     if (byReference) {
-        if (!value || value->tag != V_REF) {
+        if (!value || tagof(value) != V_REF) {
             P_UNLOCK(envMutex);
             raise_error(P_ERR_TYPE, "reference parameter requires a variable argument");
             return;
@@ -1082,7 +1109,7 @@ void p_env_define_param_static(PEnv *env, const char *name, PValue *value, long 
    `self = newValue` inside an extension updates the caller's variable. */
 void p_extend_receiver(PEnv *env, const char *name, PValue *value) {
     if (!env) return;
-    if (value && value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
+    if (value && tagof(value) == V_REF) value = cell_get_borrowed(value->as.reference.cell);
     P_LOCK(envMutex);
     EnvEntry *item = env_find_local(env, name);
     if (item && item->cell) p_cell_set(item->cell, value);
@@ -1119,24 +1146,13 @@ PValue *p_globals(PEnv *env) {
 static PValue nilSingleton = { .tag = V_NIL, .rc = -1 };
 static PValue trueSingleton = { .tag = V_BOOL, .rc = -1, .as.boolean = 1 };
 static PValue falseSingleton = { .tag = V_BOOL, .rc = -1, .as.boolean = 0 };
-#define SMALL_INT_MIN (-128)
-#define SMALL_INT_MAX 383
-static PValue smallIntCache[SMALL_INT_MAX - SMALL_INT_MIN + 1];
-static pthread_once_t smallIntOnce = PTHREAD_ONCE_INIT;
-static void init_small_ints(void) {
-    for (long long n = SMALL_INT_MIN; n <= SMALL_INT_MAX; ++n) {
-        PValue *v = &smallIntCache[n - SMALL_INT_MIN];
-        v->tag = V_INT;
-        v->rc = -1;
-        v->as.integer = n;
-    }
-}
 PValue *p_nil(void) { return &nilSingleton; }
+/* Tagged small integers (SMI): integers in range are encoded directly in the
+   pointer (low bit set), requiring no heap allocation. Larger integers fall back
+   to a heap V_INT box. */
 PValue *raw_int(long long n) {
-    if (n >= SMALL_INT_MIN && n <= SMALL_INT_MAX) {
-        pthread_once(&smallIntOnce, init_small_ints);
-        return &smallIntCache[n - SMALL_INT_MIN];
-    }
+    if (n >= P_TAGGED_INT_MIN && n <= P_TAGGED_INT_MAX)
+        return p_value_make_tagged_int(n);
     PValue *v = new_value(V_INT);
     v->as.integer = n;
     return v;
@@ -1160,6 +1176,7 @@ PValue *raw_string_len(const char *s, long len) {
     v->as.string.data[len] = '\0';
     v->as.string.len = len;
     v->as.string.cap = cap;
+    v->as.string.strHashReady = 0;
     return v;
 }
 PValue *raw_string(const char *s) {
@@ -1185,36 +1202,37 @@ static void string_append_raw(PValue *s, const char *data, long len) {
     memcpy(s->as.string.data + s->as.string.len, data, (size_t)len);
     s->as.string.len += len;
     s->as.string.data[s->as.string.len] = '\0';
+    s->as.string.strHashReady = 0; /* content mutated: drop cached hash */
 }
 /* In-place append used by the compiler's `s = s .. x` string-builder
    intrinsic when `s` is observed through other bindings: appending mutates
    the shared string object, so every alias observes the same content. */
 void p_string_append_inplace(PValue *s, PValue *text) {
-    if (!s || s->tag != V_STRING) return;
+    if (!s || tagof(s) != V_STRING) return;
     check_not_frozen(s);
-    PValue *t = text && text->tag == V_REF ? cell_get_borrowed(text->as.reference.cell) : text;
+    PValue *t = text && tagof(text) == V_REF ? cell_get_borrowed(text->as.reference.cell) : text;
     if (t == s) return;
     PValue *piece = to_string_fresh(t);
     P_LOCK(valueMutex);
     string_append_raw(s, string_data(piece), string_size(piece));
     P_UNLOCK(valueMutex);
-    if (piece != s && piece->rc >= 0) p_release(piece);
+    if (piece != s) ref_or_release(piece);
 }
 static const char *string_data(PValue *v) {
-    return (v && v->tag == V_STRING) ? v->as.string.data : "";
+    return (v && tagof(v) == V_STRING) ? v->as.string.data : "";
 }
 static long string_size(PValue *v) {
-    return (v && v->tag == V_STRING) ? v->as.string.len : 0;
+    return (v && tagof(v) == V_STRING) ? v->as.string.len : 0;
 }
 long long p_string_length(PValue *v) {
     v = p_deref(v);
-    return (v && v->tag == V_STRING) ? (long long)v->as.string.len : -1;
+    return (v && tagof(v) == V_STRING) ? (long long)v->as.string.len : -1;
 }
 
 /* ============================ string builder ============================ */
 struct PStringBuilder { char *data; long len; long cap; };
 PStringBuilder *p_string_builder_new(PValue *initial) {
-    PValue *text = initial && initial->tag == V_STRING ? initial : NULL;
+    PValue *text = initial && tagof(initial) == V_STRING ? initial : NULL;
     long len = text ? text->as.string.len : 0;
     long cap = len + 1;
     if (cap < 16) cap = 16;
@@ -1275,9 +1293,10 @@ PValue *p_function(PFunction fn, PEnv *env, const char *referenceFlags, long par
 /* ============================ conversion helpers ============================ */
 static double number(PValue *v) {
     if (!v) return 0;
-    switch (v->tag) {
+    if (p_value_is_tagged_int(v)) return (double)p_value_tagged_int_value(v);
+    switch (tagof(v)) {
         case V_FLOAT: return v->as.real;
-        case V_INT: return (double)v->as.integer;
+        case V_INT: return (double)integer(v);
         case V_BOOL: return v->as.boolean;
         case V_STRING: return strtod(v->as.string.data, NULL);
         default: return 0;
@@ -1285,8 +1304,9 @@ static double number(PValue *v) {
 }
 static long long integer(PValue *v) {
     if (!v) return 0;
-    switch (v->tag) {
-        case V_INT: return v->as.integer;
+    if (p_value_is_tagged_int(v)) return p_value_tagged_int_value(v);
+    if (tagof(v) == V_INT) return v->as.integer;
+    switch (tagof(v)) {
         case V_FLOAT: return (long long)v->as.real;
         case V_BOOL: return v->as.boolean;
         case V_STRING: return (long long)strtod(v->as.string.data, NULL);
@@ -1294,12 +1314,41 @@ static long long integer(PValue *v) {
     }
 }
 long long p_as_int(PValue *v) { return integer(v); }
-long p_is_int(PValue *v) { return v && v->tag == V_INT; }
+long p_is_int(PValue *v) { return v && (p_value_is_tagged_int(v) || tagof(v) == V_INT); }
+/* Tag-aware type predicates: a tagged small integer is ONLY an integer, so it
+   is never float/string/bool/list/map/etc. These must be used instead of raw
+   `tagof(v) == V_X` comparisons wherever `v` may carry a tagged integer. */
+long p_is_float(PValue *v)   { return v && !p_value_is_tagged_int(v) && tagof(v) == V_FLOAT; }
+long p_is_string(PValue *v)  { return v && !p_value_is_tagged_int(v) && tagof(v) == V_STRING; }
+long p_is_bool(PValue *v)    { return v && !p_value_is_tagged_int(v) && tagof(v) == V_BOOL; }
+long p_is_list(PValue *v)    { return v && !p_value_is_tagged_int(v) && tagof(v) == V_LIST; }
+long p_is_map(PValue *v)     { return v && !p_value_is_tagged_int(v) && tagof(v) == V_MAP; }
+long p_is_nil(PValue *v)     { return !v || (!p_value_is_tagged_int(v) && tagof(v) == V_NIL); }
+long p_is_function(PValue *v){ return v && !p_value_is_tagged_int(v) && tagof(v) == V_FUNCTION; }
+/* Safe tag reader: never dereferences a tagged small integer. Uses the raw
+   field directly (NOT the tagof macro, to avoid recursion) since PValue is
+   complete here. */
+int p_value_tagof(PValue *v) {
+    if (!v) return V_NIL;
+    if (p_value_is_tagged_int(v)) return V_INT;
+    return v->tag;
+}
+/* A heap value is "gone" (unreachable/dead) when flagged gcGone or with a
+   negative rc. A tagged small integer is never a heap object, so it is never
+   gone. Used by the GC sever pass on container elements that may hold SMIs. */
+static int value_is_gone(PValue *v) {
+    if (!v) return 0;
+    if (p_value_is_tagged_int(v)) return 0;
+    return v->gcGone || v->rc < 0;
+}
+long p_is_ref(PValue *v)     { return v && !p_value_is_tagged_int(v) && tagof(v) == V_REF; }
 long p_truthy(PValue *v) {
-    if (!v || v->tag == V_NIL) return 0;
-    switch (v->tag) {
+    if (!v) return 0;
+    if (p_value_is_tagged_int(v)) return p_value_tagged_int_value(v) != 0;
+    if (tagof(v) == V_NIL) return 0;
+    switch (tagof(v)) {
         case V_BOOL: return v->as.boolean;
-        case V_INT: return v->as.integer != 0;
+        case V_INT: return integer(v) != 0;
         case V_FLOAT: return v->as.real != 0.0;
         case V_STRING: return v->as.string.len != 0;
         default: return 1;
@@ -1307,11 +1356,17 @@ long p_truthy(PValue *v) {
 }
 /* Owned, unregistered string form of `v`. */
 static PValue *to_string_fresh(PValue *v) {
-    if (!v || v->tag == V_NIL) return raw_string_len("nil", 3);
+    if (!v) return raw_string_len("nil", 3);
+    if (p_value_is_tagged_int(v)) {
+        char buf[32];
+        snprintf(buf, sizeof buf, "%lld", p_value_tagged_int_value(v));
+        return raw_string(buf);
+    }
+    if (tagof(v) == V_NIL) return raw_string_len("nil", 3);
     char buf[128];
-    switch (v->tag) {
-        case V_STRING: return p_retain(v);
-        case V_INT: snprintf(buf, sizeof buf, "%lld", v->as.integer); return raw_string(buf);
+    switch (tagof(v)) {
+        case V_STRING: return ref_or_borrow(v);
+        case V_INT: snprintf(buf, sizeof buf, "%lld", integer(v)); return raw_string(buf);
         case V_FLOAT: snprintf(buf, sizeof buf, "%.15g", v->as.real); return raw_string(buf);
         case V_BOOL: return raw_string(v->as.boolean ? "true" : "false");
         case V_LIST: return raw_string("<list>");
@@ -1334,6 +1389,8 @@ PValue *p_to_string(PValue *v) { return own(to_string_fresh(v)); }
 
 /* ============================ operators ============================ */
 static PValue *concat_impl(PValue *a, PValue *b) {
+
+    profile_add(&profStrConcat, 1);
     PValue *sa = to_string_fresh(a);
     PValue *sb = to_string_fresh(b);
     long na = string_size(sa), nb = string_size(sb);
@@ -1343,20 +1400,26 @@ static PValue *concat_impl(PValue *a, PValue *b) {
     if (nb) memcpy(out->as.string.data + na, sb->as.string.data, (size_t)nb);
     out->as.string.len = na + nb;
     out->as.string.data[na + nb] = '\0';
-    if (sa->rc >= 0) p_release(sa);
-    if (sb->rc >= 0) p_release(sb);
+    ref_or_release(sa);
+    ref_or_release(sb);
     return out;
 }
-PValue *p_concat(PValue *a, PValue *b) { return own(concat_impl(a, b)); }
+PValue *p_concat(PValue *a, PValue *b) {
+    profile_add(&profCallConcat, 1);
+    return own(concat_impl(a, b));
+}
 
 static PValue *add_impl(PValue *a, PValue *b) {
-    if ((a && a->tag == V_STRING) || (b && b->tag == V_STRING)) return concat_impl(a, b);
-    if ((a && a->tag == V_FLOAT) || (b && b->tag == V_FLOAT)) return p_float(number(a) + number(b));
+    if (p_is_string(a) || p_is_string(b)) return concat_impl(a, b);
+    if (p_is_float(a) || p_is_float(b)) return p_float(number(a) + number(b));
     return raw_int(integer(a) + integer(b));
 }
 /* Binary-operator hook: left operand's hook wins, then the right's (with
    self always the hooked map). Returns an owned result or NULL. */
 static PValue *meta_arith(int hook, PValue *a, PValue *b) {
+    /* meta_hook_of is already safe on tagged small integers (tagof != V_MAP
+       returns NULL without dereferencing), so a tagged-int operand does not
+       block dispatch — the *other* operand may still carry the hook. */
     PValue *x = a ? p_deref(a) : NULL, *y = b ? p_deref(b) : NULL;
     PValue *h = meta_hook_of(x, hook);
     if (h) { PValue *args[2] = {x, y}; return own(meta_invoke(h, args, 2)); }
@@ -1365,30 +1428,40 @@ static PValue *meta_arith(int hook, PValue *a, PValue *b) {
     return NULL;
 }
 PValue *p_add(PValue *a, PValue *b) {
+
+    profile_add(&profOpAdd, 1);
     PValue *r = meta_arith(P_META_ADD, a, b);
     return r ? r : own(add_impl(a, b));
 }
 PValue *p_sub(PValue *a, PValue *b) {
+
+    profile_add(&profOpSub, 1);
     PValue *r = meta_arith(P_META_SUBTRACT, a, b);
     if (r) return r;
-    if ((a && a->tag == V_FLOAT) || (b && b->tag == V_FLOAT)) return p_float(number(a) - number(b));
+    if (p_is_float(a) || p_is_float(b)) return p_float(number(a) - number(b));
     return own(raw_int(integer(a) - integer(b)));
 }
 PValue *p_mul(PValue *a, PValue *b) {
+
+    profile_add(&profOpMul, 1);
     PValue *r = meta_arith(P_META_MULTIPLY, a, b);
     if (r) return r;
-    if ((a && a->tag == V_FLOAT) || (b && b->tag == V_FLOAT)) return p_float(number(a) * number(b));
+    if (p_is_float(a) || p_is_float(b)) return p_float(number(a) * number(b));
     return own(raw_int(integer(a) * integer(b)));
 }
 PValue *p_div(PValue *a, PValue *b) {
+
+    profile_add(&profOpDiv, 1);
     PValue *r = meta_arith(P_META_DIVIDE, a, b);
     if (r) return r;
     double d = number(b);
     if (d == 0) { raise_error(P_ERR_MATH, "division by zero"); return p_nil(); }
-    if (a && b && a->tag == V_INT && b->tag == V_INT) return own(raw_int(a->as.integer / b->as.integer));
+    if (p_is_int(a) && p_is_int(b)) return own(raw_int(integer(a) / integer(b)));
     return own(p_float(number(a) / d));
 }
 PValue *p_mod(PValue *a, PValue *b) {
+
+    profile_add(&profOpMod, 1);
     PValue *r = meta_arith(P_META_MODULO, a, b);
     if (r) return r;
     long long d = integer(b);
@@ -1398,7 +1471,9 @@ PValue *p_mod(PValue *a, PValue *b) {
 void p_div_zero(void) { p_raise(P_ERR_MATH, "division by zero"); }
 void p_mod_zero(void) { p_raise(P_ERR_MATH, "modulo by zero"); }
 PValue *p_neg(PValue *a) {
-    if (a && a->tag == V_FLOAT) return p_float(-a->as.real);
+
+    profile_add(&profOpNeg, 1);
+    if (p_is_float(a)) return p_float(-a->as.real);
     return own(raw_int(-integer(a)));
 }
 PValue *p_not(PValue *a) { return p_bool(!p_truthy(a)); }
@@ -1443,23 +1518,23 @@ static void eq_push(EqWork *w, PValue *a, PValue *b) {
     w->todo[w->todoLen].a = a; w->todo[w->todoLen].b = b; w->todoLen++;
 }
 static PValue *eq_deref(PValue *v) {
-    if (v && v->tag == V_REF) v = cell_get_borrowed(v->as.reference.cell);
+    if (v && tagof(v) == V_REF) v = cell_get_borrowed(v->as.reference.cell);
     return v ? v : p_nil();
 }
 /* Compare a raw integer (from a packed integer-only list) with a boxed
    value under the usual numeric equality rules. */
 static int eq_int_vs_value(long long raw, PValue *v) {
     v = eq_deref(v);
-    if (v->tag == V_INT) return v->as.integer == raw;
-    if (v->tag == V_FLOAT) return (double)raw == v->as.real;
+    if (p_is_int(v)) return v->as.integer == raw;
+    if (tagof(v) == V_FLOAT) return (double)raw == v->as.real;
     return 0;
 }
 static int eq_packed_value(PValue *list,size_t idx,PValue *v) {
     v=eq_deref(v);
     switch(list->as.list.storageKind) {
         case P_LIST_INT:return eq_int_vs_value(list_load_int(list,idx),v);
-        case P_LIST_BOOL:return v->tag==V_BOOL&&v->as.boolean==(list_load_int(list,idx)!=0);
-        case P_LIST_FLOAT:return (v->tag==V_INT||v->tag==V_FLOAT)&&list_load_float(list,idx)==number(v);
+        case P_LIST_BOOL:return tagof(v) == V_BOOL&&v->as.boolean==(list_load_int(list,idx)!=0);
+        case P_LIST_FLOAT:return (p_is_int(v)||tagof(v) == V_FLOAT)&&list_load_float(list,idx)==number(v);
         default:return 0;
     }
 }
@@ -1479,12 +1554,12 @@ static int structural_equal(PValue *a, PValue *b) {
         EqPair cur = w.todo[--w.todoLen];
         PValue *x = eq_deref(cur.a), *y = eq_deref(cur.b);
         if (x == y) continue;
-        if ((x->tag == V_INT || x->tag == V_FLOAT) && (y->tag == V_INT || y->tag == V_FLOAT)) {
+        if ((p_is_int(x) || tagof(x) == V_FLOAT) && (p_is_int(y) || tagof(y) == V_FLOAT)) {
             if (number(x) != number(y)) result = 0;
             continue;
         }
-        if (x->tag != y->tag) { result = 0; break; }
-        switch (x->tag) {
+        if (tagof(x) != tagof(y)) { result = 0; break; }
+        switch (tagof(x)) {
             case V_STRING:
                 if (x->as.string.len != y->as.string.len ||
                     memcmp(x->as.string.data, y->as.string.data, (size_t)x->as.string.len) != 0) result = 0;
@@ -1521,7 +1596,7 @@ static int structural_equal(PValue *a, PValue *b) {
                     /* Plain x against a globals view y: env keys are strings. */
                     for (Entry *e = x->as.map.first; e && result; e = e->next) {
                         PValue *kv = eq_deref(e->keyValue);
-                        if (kv->tag != V_STRING) { result = 0; break; }
+                        if (tagof(kv) != V_STRING) { result = 0; break; }
                         PValue *yv = env_get_borrowed(y->as.map.viewEnv, string_data(kv));
                         if (!yv) result = 0;
                         else eq_push(&w, e->value, yv);
@@ -1556,21 +1631,21 @@ static int structural_equal(PValue *a, PValue *b) {
 static int equal(PValue *a, PValue *b) {
     if (!a) a = p_nil();
     if (!b) b = p_nil();
-    if (a->tag == V_REF) a = cell_get_borrowed(a->as.reference.cell);
-    if (b->tag == V_REF) b = cell_get_borrowed(b->as.reference.cell);
+    if (tagof(a) == V_REF) a = cell_get_borrowed(a->as.reference.cell);
+    if (tagof(b) == V_REF) b = cell_get_borrowed(b->as.reference.cell);
     if (!a) a = p_nil();
     if (!b) b = p_nil();
     if (a == b) return 1;
-    if ((a->tag == V_INT || a->tag == V_FLOAT) && (b->tag == V_INT || b->tag == V_FLOAT))
+    if ((p_is_int(a) || tagof(a) == V_FLOAT) && (p_is_int(b) || tagof(b) == V_FLOAT))
         return number(a) == number(b);
-    if (a->tag != b->tag) return 0;
-    if (a->tag == V_STRING) {
+    if (tagof(a) != tagof(b)) return 0;
+    if (tagof(a) == V_STRING) {
         if (a->as.string.len != b->as.string.len) return 0;
         return memcmp(a->as.string.data, b->as.string.data, (size_t)a->as.string.len) == 0;
     }
-    if (a->tag == V_BOOL) return a->as.boolean == b->as.boolean;
-    if (a->tag == V_LIST || a->tag == V_MAP) return structural_equal(a, b);
-    if (a->tag == V_NIL) return 1;
+    if (tagof(a) == V_BOOL) return a->as.boolean == b->as.boolean;
+    if (tagof(a) == V_LIST || tagof(a) == V_MAP) return structural_equal(a, b);
+    if (tagof(a) == V_NIL) return 1;
     return 0;
 }
 /* onCompare: *out receives (a < b) when either operand carries the hook. */
@@ -1580,7 +1655,7 @@ static int meta_try_lt(PValue *a, PValue *b, int *out) {
         PValue *args[2] = {a, b};
         PValue *r = meta_invoke(h, args, 2);
         *out = p_truthy(r);
-        if (r && r->rc >= 0) p_release(r);
+        if (r) ref_or_release(r);
         return 1;
     }
     h = meta_hook_of(b, P_META_COMPARE);
@@ -1588,7 +1663,7 @@ static int meta_try_lt(PValue *a, PValue *b, int *out) {
         PValue *args[2] = {b, a};
         PValue *r = meta_invoke(h, args, 2);
         int t = p_truthy(r);
-        if (r && r->rc >= 0) p_release(r);
+        if (r) ref_or_release(r);
         *out = !t;
         return 1;
     }
@@ -1605,7 +1680,7 @@ PValue *p_cmp(PValue *a, PValue *b, long op) {
                 PValue *args[2] = {self, other};
                 PValue *r = meta_invoke(h, args, 2);
                 int t = p_truthy(r);
-                if (r && r->rc >= 0) p_release(r);
+                if (r) ref_or_release(r);
                 return p_bool(op == 0 ? t : !t);
             }
         } else {
@@ -1618,7 +1693,7 @@ PValue *p_cmp(PValue *a, PValue *b, long op) {
         }
     }
     int c = 0;
-    if (a && a->tag == V_STRING && b && b->tag == V_STRING) c = strcmp(a->as.string.data, b->as.string.data);
+    if (a && tagof(a) == V_STRING && b && tagof(b) == V_STRING) { profile_add(&profStrCmp, 1); c = strcmp(a->as.string.data, b->as.string.data); }
     else {
         double x = number(a), y = number(b);
         c = x < y ? -1 : x > y ? 1 : 0;
@@ -1650,15 +1725,15 @@ static const char *error_type_name(long type) {
 /* Owned, unregistered error map {message, type}. */
 static PValue *make_error_map_owned(PValue *message, PValue *type) {
     PValue *e = raw_map();
-    PValue *msg = message ? p_retain(message) : raw_string("");
-    PValue *ty = type ? p_retain(type) : raw_string("Error");
+    PValue *msg = message ? ref_or_borrow(message) : raw_string("");
+    PValue *ty = type ? ref_or_borrow(type) : raw_string("Error");
     PValue *mk = raw_string("message"), *tk = raw_string("type");
     map_set_value(e, mk, msg);
     map_set_value(e, tk, ty);
-    p_release(mk);
-    p_release(tk);
-    p_release(msg);
-    p_release(ty);
+    ref_or_release(mk);
+    ref_or_release(tk);
+    ref_or_release(msg);
+    ref_or_release(ty);
     return e;
 }
 static PValue *make_error_from_ids(long type, const char *message) {
@@ -1666,7 +1741,7 @@ static PValue *make_error_from_ids(long type, const char *message) {
 }
 static void reset_flow(void) {
     ThreadState *st = thread_state();
-    if (st->flowValue) { p_release(st->flowValue); st->flowValue = NULL; }
+    if (st->flowValue) { ref_or_release(st->flowValue); st->flowValue = NULL; }
     st->flowKind = 0;
 }
 static void raise_value_owned(PValue *error) {
@@ -1676,11 +1751,11 @@ static void raise_value_owned(PValue *error) {
         PValue *text = to_string_fresh(error);
         fprintf(stderr, "piskra: uncaught error: %s\n", string_data(text));
         fflush(stderr);
-        if (text && text->rc >= 0) p_release(text);
-        if (error && error->rc >= 0) p_release(error);
+        if (text) ref_or_release(text);
+        if (error) ref_or_release(error);
         exit(1);
     }
-    if (frame->error) p_release(frame->error);
+    if (frame->error) ref_or_release(frame->error);
     frame->error = error;
     longjmp(frame->env, 1);
 }
@@ -1694,16 +1769,16 @@ void p_raise_value(PValue *error) {
 }
 void p_rethrow(PValue *error) {
     PValue *err;
-    if (error && error->tag == V_MAP) {
+    if (error && tagof(error) == V_MAP) {
         PValue *msg = field_fresh(error, "message");
         PValue *ty = field_fresh(error, "type");
         err = make_error_map_owned(msg, ty);
-        if (msg->rc >= 0) p_release(msg);
-        if (ty->rc >= 0) p_release(ty);
+        ref_or_release(msg);
+        ref_or_release(ty);
     } else {
         PValue *m = error ? to_string_fresh(error) : raw_string("rethrow");
         err = make_error_map_owned(m, raw_string("Error"));
-        if (m->rc >= 0) p_release(m);
+        ref_or_release(m);
     }
     raise_value_owned(err);
 }
@@ -1711,16 +1786,16 @@ PValue *p_make_error(PValue *message, PValue *type) {
     PValue *msg = message ? to_string_fresh(message) : raw_string("");
     PValue *ty = type ? to_string_fresh(type) : raw_string("Error");
     PValue *e = make_error_map_owned(msg, ty);
-    if (msg->rc >= 0) p_release(msg);
-    if (ty->rc >= 0) p_release(ty);
+    ref_or_release(msg);
+    ref_or_release(ty);
     return own(e);
 }
 /* Stores an owned reference to `value` as a pending return. */
 void p_flow_return(PValue *value) {
     ThreadState *st = thread_state();
-    if (st->flowValue) p_release(st->flowValue);
+    if (st->flowValue) ref_or_release(st->flowValue);
     st->flowKind = 1;
-    st->flowValue = p_retain(value ? value : p_nil());
+    st->flowValue = ref_or_borrow(value ? value : p_nil());
 }
 void p_flow_break(void) { thread_state()->flowKind = 2; }
 void p_flow_continue(void) { thread_state()->flowKind = 3; }
@@ -1732,7 +1807,7 @@ void p_flow_take(long *status, PValue **value) {
     if (st->flowKind == 1 && st->flowValue) {
         *value = st->flowValue;
     } else {
-        if (st->flowValue) p_release(st->flowValue);
+        if (st->flowValue) ref_or_release(st->flowValue);
         *value = p_nil();
     }
     st->flowKind = 0;
@@ -1744,7 +1819,7 @@ void p_flow_take(long *status, PValue **value) {
    decided how the body runs; dispatching again would re-spawn it. */
 static PValue *call_body(PValue *fnValue, long argc, PValue **argv) {
     PValue *fn = p_deref(fnValue);
-    if (!fn || fn->tag != V_FUNCTION || !fn->as.function.call) {
+    if (!fn || tagof(fn) != V_FUNCTION || !fn->as.function.call) {
         raise_error(P_ERR_TYPE, "attempt to call a non-function");
         return p_nil();
     }
@@ -1775,7 +1850,7 @@ static int call_guarded(PValue *fn, long argc, PValue **argv, PValue **outResult
         excFrames = frame.next;
         P_UNLOCK(threadMutex);
         if (outResult) *outResult = r; /* stays registered on the caller's stack */
-        if (frame.error) p_release(frame.error);
+        if (frame.error) ref_or_release(frame.error);
         if (outError) *outError = NULL;
         return 0;
     }
@@ -1786,7 +1861,7 @@ static int call_guarded(PValue *fn, long argc, PValue **argv, PValue **outResult
     pop_to(frame.resMark, 0); /* release temporaries created inside the unwound call */
     st->metaGuardLen = 0; /* unwound hooks are gone; never leave a map muted */
     if (outError) *outError = frame.error;
-    else if (frame.error && frame.error->rc >= 0) p_release(frame.error);
+    else if (frame.error && frame.error->rc >= 0) ref_or_release(frame.error);
     if (outResult) *outResult = p_nil();
     return 1;
 }
@@ -1798,7 +1873,7 @@ static void take_flow(long *outStatus, PValue **outValue, PValue *normalValue) {
     if (flowStatus == 1) { *outStatus = P_TRY_RETURN; *outValue = flowValue; }
     else if (flowStatus == 2) { *outStatus = P_TRY_BREAK; *outValue = p_nil(); }
     else if (flowStatus == 3) { *outStatus = P_TRY_CONTINUE; *outValue = p_nil(); }
-    else { *outStatus = P_TRY_NORMAL; *outValue = p_retain(normalValue ? normalValue : p_nil()); }
+    else { *outStatus = P_TRY_NORMAL; *outValue = ref_or_borrow(normalValue ? normalValue : p_nil()); }
 }
 
 void p_try_exec(PValue *tryFn, PValue *catchFn, PValue *finallyFn,
@@ -1824,7 +1899,7 @@ void p_try_exec(PValue *tryFn, PValue *catchFn, PValue *finallyFn,
         error = thrown;
     }
 
-    if (status == P_TRY_EXCEPTION && catchFn && catchFn->tag == V_FUNCTION) {
+    if (status == P_TRY_EXCEPTION && catchFn && tagof(catchFn) == V_FUNCTION) {
         PValue *caughtError = error ? error : p_nil();
         error = NULL;
         PValue *cr = NULL, *cthrown = NULL;
@@ -1832,42 +1907,42 @@ void p_try_exec(PValue *tryFn, PValue *catchFn, PValue *finallyFn,
         reset_flow();
         long cstatus; PValue *cvalue = p_nil();
         int cfailed = call_guarded(catchFn, 1, cargv, &cr, &cthrown);
-        if (caughtError->rc >= 0) p_release(caughtError);
+        ref_or_release(caughtError);
         if (!cfailed) {
             take_flow(&cstatus, &cvalue, cr);
-            if (value && value->rc >= 0) p_release(value);
+            if (value) ref_or_release(value);
             value = cvalue;
             status = cstatus;
         } else {
-            if (value && value->rc >= 0) p_release(value);
+            if (value) ref_or_release(value);
             value = p_nil();
             status = P_TRY_EXCEPTION;
             error = cthrown;
         }
     }
 
-    if (finallyFn && finallyFn->tag == V_FUNCTION) {
+    if (finallyFn && tagof(finallyFn) == V_FUNCTION) {
         PValue *fr = NULL, *fthrown = NULL;
         reset_flow();
         long fstatus; PValue *fvalue = p_nil();
         int ffailed = call_guarded(finallyFn, 0, NULL, &fr, &fthrown);
         if (ffailed) {
-            if (value && value->rc >= 0) p_release(value);
+            if (value) ref_or_release(value);
             value = p_nil();
-            if (error && error->rc >= 0) p_release(error);
+            if (error) ref_or_release(error);
             error = fthrown;
             status = P_TRY_EXCEPTION;
         } else {
             take_flow(&fstatus, &fvalue, fr);
             if (fstatus != P_TRY_NORMAL) {
                 /* an explicit return/break/continue inside finally overrides */
-                if (value && value->rc >= 0) p_release(value);
+                if (value) ref_or_release(value);
                 value = fvalue;
-                if (error && error->rc >= 0) p_release(error);
+                if (error) ref_or_release(error);
                 error = NULL;
                 status = fstatus;
             } else if (fvalue && fvalue->rc >= 0) {
-                p_release(fvalue);
+                ref_or_release(fvalue);
             }
         }
     }
@@ -1878,10 +1953,10 @@ void p_try_exec(PValue *tryFn, PValue *catchFn, PValue *finallyFn,
         /* Owned, registered on the caller's resource stack: the enclosing
            statement scope releases it, or the caller rethrows/returns it. */
         *outError = own(error ? error : p_nil());
-        if (value && value->rc >= 0) p_release(value);
+        if (value) ref_or_release(value);
     } else {
         *outValue = own(value ? value : p_nil());
-        if (error && error->rc >= 0) p_release(error);
+        if (error) ref_or_release(error);
     }
 }
 
@@ -1892,7 +1967,7 @@ PValue *p_warn_fn(long argc, PValue **argv) {
         if (i) fputs(" ", stderr);
         PValue *s = to_string_fresh(p_deref(argv[i]));
         fputs(string_data(s), stderr);
-        if (s && s->rc >= 0) p_release(s);
+        if (s) ref_or_release(s);
     }
     fputc('\n', stderr);
     fflush(stderr);
@@ -1904,11 +1979,11 @@ static PValue *error_from_args(long argc, PValue **argv) {
     PValue *msg = argc > 0 ? to_string_fresh(p_deref(argv[0])) : raw_string("error");
     PValue *ty;
     PValue *tyArg = argc > 1 ? p_deref(argv[1]) : NULL;
-    if (tyArg && tyArg->tag != V_NIL) ty = to_string_fresh(tyArg);
+    if (tyArg && tagof(tyArg) != V_NIL) ty = to_string_fresh(tyArg);
     else ty = raw_string("User");
     PValue *err = make_error_map_owned(msg, ty);
-    if (msg->rc >= 0) p_release(msg);
-    if (ty->rc >= 0) p_release(ty);
+    ref_or_release(msg);
+    ref_or_release(ty);
     return err;
 }
 PValue *p_error_fn(long argc, PValue **argv) {
@@ -1918,12 +1993,12 @@ PValue *p_error_fn(long argc, PValue **argv) {
 PValue *p_throw_fn(long argc, PValue **argv) {
     /* throw(errorMap) rethrows that error; throw(message, type) creates one */
     PValue *first = argc >= 1 ? p_deref(argv[0]) : NULL;
-    if (first && first->tag == V_MAP) {
+    if (first && tagof(first) == V_MAP) {
         PValue *msg = field_fresh(first, "message");
         PValue *ty = field_fresh(first, "type");
         PValue *err = make_error_map_owned(msg, ty);
-        if (msg->rc >= 0) p_release(msg);
-        if (ty->rc >= 0) p_release(ty);
+        ref_or_release(msg);
+        ref_or_release(ty);
         raise_value_owned(err);
         return p_nil();
     }
@@ -1936,7 +2011,7 @@ PValue *p_error_types(void) {
     for (int i = 0; i < 6; i++) {
         PValue *v = raw_string(names[i]);
         map_set_string(m, names[i], v);
-        p_release(v);
+        ref_or_release(v);
     }
     return own(m);
 }
@@ -1974,13 +2049,20 @@ static unsigned long long hash_bytes(const char *data, long len) {
 #define VALUE_HASH_MAX_DEPTH 64
 static unsigned long long value_hash(PValue *v, int depth) {
     if (!v) v = p_nil();
-    if (v->tag == V_REF) v = cell_get_borrowed(v->as.reference.cell);
+    if (p_value_is_tagged_int(v)) return hash_number_value((double)p_value_tagged_int_value(v));
+    if (tagof(v) == V_REF) v = cell_get_borrowed(v->as.reference.cell);
     if (!v) v = p_nil();
-    switch (v->tag) {
+    switch (tagof(v)) {
         case V_INT: case V_FLOAT:
             return hash_number_value(number(v));
-        case V_STRING:
-            return hash_bytes(string_data(v), string_size(v)) ^ 0x535452ULL;
+        case V_STRING: {
+            if (v->as.string.strHashReady) { profile_add(&profHashStrHit, 1); return v->as.string.strHash; }
+            profile_add(&profHashStrCompute, 1);
+            unsigned long long h = hash_bytes(string_data(v), string_size(v)) ^ 0x535452ULL;
+            v->as.string.strHash = h;
+            v->as.string.strHashReady = 1;
+            return h;
+        }
         case V_BOOL:
             return hash_mix(v->as.boolean ? 0xB001ULL : 0xB002ULL);
         case V_NIL:
@@ -2057,6 +2139,8 @@ static void map_buckets_grow(PValue *m) {
     m->mapBucketCount = nc;
 }
 static Entry *map_find_key(PValue *m, PValue *key) {
+
+    profile_add(&profMapFindKey, 1);
     if (m->mapBuckets) {
         unsigned long long h = value_hash(key, VALUE_HASH_MAX_DEPTH);
         for (Entry *e = m->mapBuckets[h & (m->mapBucketCount - 1)]; e; e = e->hashNext)
@@ -2068,12 +2152,14 @@ static Entry *map_find_key(PValue *m, PValue *key) {
     return NULL;
 }
 static Entry *map_find_string(PValue *m, const char *key) {
+
+    profile_add(&profMapFindString, 1);
     long klen = (long)strlen(key);
     if (m->mapBuckets) {
         unsigned long long h = hash_bytes(key, klen) ^ 0x535452ULL;
         for (Entry *e = m->mapBuckets[h & (m->mapBucketCount - 1)]; e; e = e->hashNext) {
             PValue *kv = e->keyValue;
-            if (e->hash == h && kv && kv->tag == V_STRING && kv->as.string.len == klen &&
+            if (e->hash == h && kv && tagof(kv) == V_STRING && kv->as.string.len == klen &&
                 memcmp(kv->as.string.data, key, (size_t)klen) == 0)
                 return e;
         }
@@ -2081,23 +2167,133 @@ static Entry *map_find_string(PValue *m, const char *key) {
     }
     for (Entry *e = m->as.map.first; e; e = e->next) {
         PValue *kv = e->keyValue;
-        if (kv && kv->tag == V_STRING && kv->as.string.len == klen &&
+        if (kv && tagof(kv) == V_STRING && kv->as.string.len == klen &&
             memcmp(kv->as.string.data, key, (size_t)klen) == 0)
             return e;
     }
     return NULL;
 }
+/* ============================ hidden classes ============================
+   Record-shaped maps (e.g. JSON objects) carry a hidden class (Shape) that
+   interns their key set, plus a slots[] cache of Entry* indexed by the shape.
+   Field/key reads resolve the slot in O(1) instead of hashing the key. The
+   Entry chain stays the source of truth, so iteration, stringify, equality
+   and deletion all keep working unchanged. Any mutation that changes the key
+   set (a new key, or a deletion) invalidates the cache and the map reverts
+   to a plain generic map for the rest of its life. */
+struct Shape {
+    long id;
+    long nkeys;
+    char **keys;        /* sorted, owned (copied) */
+    Shape *next;        /* interning chain */
+};
+static Shape *shapesHead = NULL;
+static long shapesNextId = 0;
+
+static int shape_strcmp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+/* Intern a shape for the given key set (order-independent: sorted before
+   comparison). Returns an immortal, shared descriptor. */
+static Shape *shape_intern(char **keys, long n) {
+    qsort(keys, (size_t)n, sizeof(char *), shape_strcmp);
+    for (Shape *s = shapesHead; s; s = s->next) {
+        if (s->nkeys != n) continue;
+        long i = 0;
+        for (; i < n; i++) if (strcmp(s->keys[i], keys[i]) != 0) break;
+        if (i == n) return s;
+    }
+    Shape *s = (Shape *)xmalloc(sizeof(Shape));
+    s->id = shapesNextId++;
+    s->nkeys = n;
+    s->keys = (char **)xmalloc(sizeof(char *) * (size_t)n);
+    for (long i = 0; i < n; i++) s->keys[i] = copy_cstr(keys[i]);
+    s->next = shapesHead;
+    shapesHead = s;
+    return s;
+}
+/* Slot index for `key` within shape `s`, or -1 if absent. Slots are ordered
+   by the sorted key array, so a binary search applies. */
+static long shape_slot(Shape *s, const char *key) {
+    if (!s || !key) return -1;
+    long lo = 0, hi = s->nkeys - 1;
+    while (lo <= hi) {
+        long mid = lo + (hi - lo) / 2;
+        int c = strcmp(s->keys[mid], key);
+        if (c == 0) return mid;
+        if (c < 0) lo = mid + 1; else hi = mid - 1;
+    }
+    return -1;
+}
+/* Fast Entry* lookup for a string key on a shaped map; falls back to a chain
+   scan when the map has no shape or the key is absent. */
+static Entry *record_get_entry(PValue *m, const char *key) {
+    Shape *s = m->as.map.shape;
+    if (!s) return map_find_string(m, key);
+    long slot = shape_slot(s, key);
+    if (slot < 0) return NULL;
+    return m->as.map.slots[slot];
+}
+/* Drop the hidden class and slot cache (the map becomes a plain generic map). */
+static void record_invalidate(PValue *m) {
+    if (m && m->as.map.shape) {
+        free(m->as.map.slots);
+        m->as.map.slots = NULL;
+        m->as.map.shape = NULL;
+        m->as.map.sealed = 0;
+    }
+}
+void p_map_make_record(PValue *m) {
+    if (!m || tagof(m) != V_MAP) return;
+    if (m->as.map.viewEnv || m->meta || m->as.map.shape) return;
+    long n = 0;
+    for (Entry *e = m->as.map.first; e; e = e->next) {
+        if (!e->keyValue || tagof(e->keyValue) != V_STRING) return; /* non-string key: not a record */
+        n++;
+    }
+    if (n == 0) return;
+    char **keys = (char **)xmalloc(sizeof(char *) * (size_t)n);
+    long i = 0;
+    for (Entry *e = m->as.map.first; e; e = e->next) keys[i++] = (char *)string_data(e->keyValue);
+    Shape *s = shape_intern(keys, n);
+    free(keys);
+    Entry **slots = (Entry **)xcalloc((size_t)s->nkeys, sizeof(Entry *));
+    for (Entry *e = m->as.map.first; e; e = e->next) {
+        long slot = shape_slot(s, string_data(e->keyValue));
+        if (slot >= 0) slots[slot] = e;
+    }
+    m->as.map.shape = s;
+    m->as.map.slots = slots;
+    m->as.map.sealed = 0;
+}
+/* Build a record shape for `m` and mark it sealed (immutable). Used for object
+   literals and parsed JSON records, whose key sets never change. */
+void p_map_make_record_sealed(PValue *m) {
+    p_map_make_record(m);
+    if (m && tagof(m) == V_MAP && m->as.map.shape) m->as.map.sealed = 1;
+}
+
 static void map_set_value(PValue *m, PValue *key, PValue *value) {
-    if (!m || m->tag != V_MAP) return;
+    if (!m || tagof(m) != V_MAP) return;
     if (!key) key = p_nil();
-    if (key->tag == V_REF) key = cell_get_borrowed(key->as.reference.cell);
-    if (key->tag == V_NIL) { raise_error(P_ERR_TYPE, "nil cannot be a map key"); return; }
+    if (tagof(key) == V_REF) key = cell_get_borrowed(key->as.reference.cell);
+    if (tagof(key) == V_NIL) { raise_error(P_ERR_TYPE, "nil cannot be a map key"); return; }
+    /* A shaped map that gains a key outside its hidden class (or a non-string
+       key) is no longer record-shaped; drop the cache so later reads fall back
+       to the generic path. Value updates to existing keys keep the shape. */
+    if (m->as.map.shape) {
+        const char *ks = (tagof(key) == V_STRING) ? string_data(key) : NULL;
+        if (!ks || shape_slot(m->as.map.shape, ks) < 0) {
+            m->as.map.sealed = 0; /* a sealed record that gains a key is no longer sealed */
+            record_invalidate(m);
+        }
+    }
     value = value ? value : p_nil();
-    if (value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
+    if (tagof(value) == V_REF) value = cell_get_borrowed(value->as.reference.cell);
     check_not_frozen(m); /* before P_LOCK: raising must not strand the lock */
     P_LOCK(valueMutex);
     if (m->as.map.viewEnv) {
-        if (key->tag != V_STRING) {
+        if (tagof(key) != V_STRING) {
             P_UNLOCK(valueMutex);
             raise_error(P_ERR_TYPE, "globals keys must be strings");
             return;
@@ -2111,15 +2307,15 @@ static void map_set_value(PValue *m, PValue *key, PValue *value) {
     Entry *e = map_find_key(m, key);
     if (e) {
         PValue *old = e->value;
-        e->value = p_retain(value);
+        e->value = ref_or_borrow(value);
         m->as.map.gen++;
         P_UNLOCK(valueMutex);
-        if (old) p_release(old);
+        if (old) ref_or_release(old);
         return;
     }
     e = pool_get_mapentry();
-    e->keyValue = p_retain(key);
-    e->value = p_retain(value);
+    e->keyValue = ref_or_borrow(key);
+    e->value = ref_or_borrow(value);
     e->next = NULL;
     e->hash = value_hash(key, VALUE_HASH_MAX_DEPTH);
     /* Allocate the initial bucket table BEFORE linking e into the
@@ -2138,7 +2334,7 @@ static void map_set_value(PValue *m, PValue *key, PValue *value) {
 static void map_set_string(PValue *m, const char *key, PValue *value) {
     PValue *k = raw_string(key);
     map_set_value(m, k, value);
-    p_release(k);
+    ref_or_release(k);
 }
 
 /* Mutation guard for deep-frozen const values. Raises (never returns) so
@@ -2243,34 +2439,34 @@ static void list_promote(PValue *list) {
     list->as.list.width = 0;
 }
 static void list_add_impl(PValue *list, PValue *value) {
-    if (!list || list->tag != V_LIST) { raise_error(P_ERR_TYPE, "add expects a list"); return; }
+    if (!list || tagof(list) != V_LIST) { raise_error(P_ERR_TYPE, "add expects a list"); return; }
     check_not_frozen(list);
-    if (value && value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
+    if (value && tagof(value) == V_REF) value = cell_get_borrowed(value->as.reference.cell);
     value = value ? value : p_nil();
     P_LOCK(valueMutex);
-    if (list->as.list.storageKind == P_LIST_INT && list->as.list.len == 0 && value->tag == V_BOOL)
+    if (list->as.list.storageKind == P_LIST_INT && list->as.list.len == 0 && tagof(value) == V_BOOL)
         list_specialize_empty(list, P_LIST_BOOL);
-    else if (list->as.list.storageKind == P_LIST_INT && list->as.list.len == 0 && value->tag == V_FLOAT)
+    else if (list->as.list.storageKind == P_LIST_INT && list->as.list.len == 0 && tagof(value) == V_FLOAT)
         list_specialize_empty(list, P_LIST_FLOAT);
-    if (list->as.list.storageKind == P_LIST_INT && value->tag == V_INT) {
-        list_ensure_width(list, value->as.integer);
+    if (list->as.list.storageKind == P_LIST_INT && p_is_int(value)) {
+        list_ensure_width(list, integer(value));
         list_reserve_ints(list);
-        list_store_int(list, list->as.list.len, value->as.integer);
+        list_store_int(list, list->as.list.len, integer(value));
         list->as.list.len++;
-    } else if(list->as.list.storageKind == P_LIST_BOOL && value->tag == V_BOOL) {
+    } else if(list->as.list.storageKind == P_LIST_BOOL && tagof(value) == V_BOOL) {
         list_reserve_ints(list); list_store_int(list,list->as.list.len,value->as.boolean!=0); list->as.list.len++;
-    } else if(list->as.list.storageKind == P_LIST_FLOAT && value->tag == V_FLOAT) {
+    } else if(list->as.list.storageKind == P_LIST_FLOAT && tagof(value) == V_FLOAT) {
         list_reserve_ints(list); list_store_float(list,list->as.list.len,value->as.real); list->as.list.len++;
     } else {
         list_promote(list);
         list_reserve_values(list);
-        list->as.list.items[list->as.list.len++] = p_retain(value);
+        list->as.list.items[list->as.list.len++] = ref_or_borrow(value);
     }
     P_UNLOCK(valueMutex);
 }
 /* Append a raw integer element without boxing it. */
 static void list_add_long(PValue *list, long long v) {
-    if (!list || list->tag != V_LIST) return;
+    if (!list || tagof(list) != V_LIST) return;
     check_not_frozen(list);
     P_LOCK(valueMutex);
     if (list->as.list.storageKind == P_LIST_INT) {
@@ -2287,7 +2483,7 @@ static void list_add_long(PValue *list, long long v) {
 }
 void p_list_add(PValue *list, PValue *value) { list_add_impl(list, value); }
 PValue *p_list_push_int(PValue *list, long long value) {
-    if (!list || list->tag != V_LIST) { raise_error(P_ERR_TYPE, "add expects a list"); return p_nil(); }
+    if (!list || tagof(list) != V_LIST) { raise_error(P_ERR_TYPE, "add expects a list"); return p_nil(); }
     check_not_frozen(list);
     P_LOCK(valueMutex);
     if (list->as.list.storageKind == P_LIST_INT) {
@@ -2305,7 +2501,7 @@ PValue *p_list_push_int(PValue *list, long long value) {
 }
 /* Owned, unregistered element (immortal nil when out of range). */
 static PValue *list_get_fresh(PValue *l, long long i) {
-    if (!l || l->tag != V_LIST) return p_nil();
+    if (!l || tagof(l) != V_LIST) return p_nil();
     P_LOCK(valueMutex);
     if (i < 1 || (size_t)i > l->as.list.len) { P_UNLOCK(valueMutex); return p_nil(); }
     PValue *v;
@@ -2315,12 +2511,12 @@ static PValue *list_get_fresh(PValue *l, long long i) {
         return packed;
     }
     v = l->as.list.items[i - 1];
-    if (v) p_retain(v);
+    if (v) ref_or_borrow(v);
     P_UNLOCK(valueMutex);
     return v ? v : p_nil();
 }
 PValue *p_list_pop(PValue *list) {
-    if (!list || list->tag != V_LIST) return p_nil();
+    if (!list || tagof(list) != V_LIST) return p_nil();
     check_not_frozen(list);
     P_LOCK(valueMutex);
     if (!list->as.list.len) { P_UNLOCK(valueMutex); return p_nil(); }
@@ -2339,7 +2535,7 @@ PValue *p_list_pop(PValue *list) {
     return own(v ? v : p_nil());
 }
 static void list_remove_at(PValue *l, long long index) {
-    if (!l || l->tag != V_LIST) return;
+    if (!l || tagof(l) != V_LIST) return;
     check_not_frozen(l);
     P_LOCK(valueMutex);
     if (index < 1 || (size_t)index > l->as.list.len) { P_UNLOCK(valueMutex); return; }
@@ -2359,31 +2555,31 @@ static void list_remove_at(PValue *l, long long index) {
     l->as.list.items[n] = NULL;
     l->as.list.len = n;
     P_UNLOCK(valueMutex);
-    if (removed) p_release(removed);
+    if (removed) ref_or_release(removed);
 }
 
 /* ============================ indexing / fields ============================ */
 /* Owned, unregistered map/list/string element. */
 static PValue *index_fresh(PValue *c, PValue *key) {
     if (!c) return p_nil();
-    if (c->tag == V_REF) c = cell_get_borrowed(c->as.reference.cell);
-    if (key && key->tag == V_REF) key = cell_get_borrowed(key->as.reference.cell);
-    switch (c->tag) {
+    if (tagof(c) == V_REF) c = cell_get_borrowed(c->as.reference.cell);
+    if (key && tagof(key) == V_REF) key = cell_get_borrowed(key->as.reference.cell);
+    switch (tagof(c)) {
         case V_LIST: return list_get_fresh(c, integer(key));
         case V_MAP: {
             if (c->as.map.viewEnv) {
-                if (!key || key->tag != V_STRING) return p_nil();
+                if (!key || tagof(key) != V_STRING) return p_nil();
                 char *name = copy_cstr(string_data(key));
                 PValue *v = env_get_borrowed(c->as.map.viewEnv, name);
                 free(name);
-                return p_retain(v ? v : p_nil());
+                return ref_or_borrow(v ? v : p_nil());
             }
             P_LOCK(valueMutex);
-            Entry *e = map_find_key(c, key);
-            PValue *v = e ? p_retain(e->value) : NULL;
+            Entry *e = (c->as.map.shape && key && tagof(key) == V_STRING ? record_get_entry(c, string_data(key)) : map_find_key(c, key));
+            PValue *v = e ? ref_or_borrow(e->value) : NULL;
             P_UNLOCK(valueMutex);
             if (v) return v;
-            if (key && key->tag == V_STRING) {
+            if (key && tagof(key) == V_STRING) {
                 int id = meta_registrar_id(string_data(key));
                 if (id >= 0) return meta_make_registrar(c, id);
             }
@@ -2402,31 +2598,87 @@ static PValue *index_fresh(PValue *c, PValue *key) {
             return raw_string_len(b, 1);
         }
         case V_MODULE: {
-            if (!key || key->tag != V_STRING) { raise_error(P_ERR_TYPE, "module indices must be strings"); return p_nil(); }
+            if (!key || tagof(key) != V_STRING) { raise_error(P_ERR_TYPE, "module indices must be strings"); return p_nil(); }
             return module_get_fresh(c, string_data(key));
         }
         default: return p_nil();
     }
 }
-PValue *p_index(PValue *c, PValue *key) { return own(index_fresh(c, key)); }
+PValue *p_index(PValue *c, PValue *key) {
+    profile_add(&profCallIndex, 1);
+    return own(index_fresh(c, key));
+}
+
+/* True (1) when container[key] is absent/nil, without boxing the looked-up
+   value into a PValue. This powers the `m[k] == nil` / `m[k] != nil` presence
+   idiom: for the common case of checking an absent key the caller never needs
+   the result object (and the allocation it would otherwise force). Falls back
+   to a boxed lookup under concurrency (where the unboxed fast paths are
+   disabled). */
+long long p_index_is_nil(PValue *c, PValue *key) {
+    PValue *container = p_deref(c);
+    if (!container) return 1;
+    if (p_locks_active) {
+        PValue *v = p_index(container, key);
+        long long r = (tagof(v) == V_NIL);
+        ref_or_release(v);
+        return r;
+    }
+    switch (tagof(container)) {
+        case V_LIST: {
+            long long k = integer(key);
+            return (k < 1 || k > (long long)container->as.list.len) ? 1 : 0;
+        }
+        case V_MAP:
+            return map_find_key(container, key) == NULL ? 1 : 0;
+        case V_STRING: {
+            long long k = integer(key);
+            long long sz = string_size(container);
+            return (k < 1 || k > sz) ? 1 : 0;
+        }
+        default:
+            return 1;
+    }
+}
+/* Truthiness of a list element at a proven-native 1-based index, returned as a
+   raw 0/1 without boxing the element into a PValue. For integer/bool packed
+   lists (the common case behind `if list[i]`) the packed int is loaded and
+   compared to zero inline; every other container/type falls back to the
+   ordinary boxed lookup + p_truthy. Single-threaded-only (mirrors the other
+   guarded fast paths). */
+long long p_index_int_truthy(PValue *c, long long key) {
+    PValue *container = p_deref(c);
+    if (container && tagof(container) == V_LIST &&
+        (container->as.list.storageKind == P_LIST_INT ||
+         container->as.list.storageKind == P_LIST_BOOL) && !p_locks_active) {
+        long long idx0 = key - 1;
+        if (idx0 >= 0 && idx0 < (long long)container->as.list.len)
+            return list_load_int(container, (size_t)idx0) != 0;
+        return 0;
+    }
+    return p_truthy(p_index_int(c, key));
+}
+
 /* Same result as p_index(c, p_int(key)) without boxing the key on the list
    path (the overwhelmingly common case for a proven-integer index). All
    other containers keep the generic boxed-key semantics. */
 PValue *p_index_int(PValue *c, long long key) {
-    PValue *container = p_deref(c);
-    if (container && container->tag == V_LIST) return own(list_get_fresh(container, key));
+
+    profile_add(&profCallIndexInt, 1);    PValue *container = p_deref(c);
+    if (container && tagof(container) == V_LIST) return own(list_get_fresh(container, key));
     PValue *boxed = raw_int(key);
     PValue *result = index_fresh(c, boxed);
-    if (boxed->rc >= 0) p_release(boxed);
+    ref_or_release(boxed);
     return own(result);
 }
 PValue *p_index_string(PValue *c, const char *key) {
-    if (!c) return p_nil();
-    if (c->tag == V_MAP) {
+
+    profile_add(&profCallIndexStr, 1);    if (!c) return p_nil();
+    if (tagof(c) == V_MAP) {
         if (c->as.map.viewEnv) return p_env_get(c->as.map.viewEnv, key);
         P_LOCK(valueMutex);
-        Entry *e = map_find_string(c, key);
-        PValue *v = e ? p_retain(e->value) : NULL;
+        Entry *e = (c->as.map.shape ? record_get_entry(c, key) : map_find_string(c, key));
+        PValue *v = e ? ref_or_borrow(e->value) : NULL;
         P_UNLOCK(valueMutex);
         if (!v) {
             int id = meta_registrar_id(key);
@@ -2441,12 +2693,12 @@ PValue *p_index_string(PValue *c, const char *key) {
         }
         return own(v);
     }
-    if (c->tag == V_MODULE) return own(module_get_fresh(c, key));
-    if (c->tag == V_LIST) {
+    if (tagof(c) == V_MODULE) return own(module_get_fresh(c, key));
+    if (tagof(c) == V_LIST) {
         long long i = (long long)strtod(key, NULL);
         return own(list_get_fresh(c, i));
     }
-    if (c->tag == V_STRING) {
+    if (tagof(c) == V_STRING) {
         long long i = (long long)strtod(key, NULL);
         long n = string_size(c);
         if (i < 1 || i > n) return p_nil();
@@ -2456,31 +2708,31 @@ PValue *p_index_string(PValue *c, const char *key) {
     return p_nil();
 }
 PValue *p_map_get_string_unlocked(PValue *map, const char *key) {
-    if (!map || map->tag != V_MAP) return p_nil();
-    if (map->as.map.viewEnv) return own(p_retain(env_get_borrowed(map->as.map.viewEnv, key)));
+    if (!map || tagof(map) != V_MAP) return p_nil();
+    if (map->as.map.viewEnv) return own(ref_or_borrow(env_get_borrowed(map->as.map.viewEnv, key)));
     Entry *entry = map_find_string(map, key);
-    return entry ? own(p_retain(entry->value)) : p_nil();
+    return entry ? own(ref_or_borrow(entry->value)) : p_nil();
 }
 /* Owned, unregistered field. `.count` denotes the live size on lists, maps
    and strings (a map entry named "count" is not reachable as a field). */
 static PValue *field_fresh(PValue *c, const char *key) {
     if (!c) return p_nil();
-    if (c->tag == V_REF) c = cell_get_borrowed(c->as.reference.cell);
-    if (!strcmp(key, "count") && (c->tag == V_LIST || c->tag == V_MAP || c->tag == V_STRING)) {
+    if (tagof(c) == V_REF) c = cell_get_borrowed(c->as.reference.cell);
+    if (!strcmp(key, "count") && (tagof(c) == V_LIST || tagof(c) == V_MAP || tagof(c) == V_STRING)) {
         long long n = 0;
-        if (c->tag == V_LIST) { P_LOCK(valueMutex); n = (long long)c->as.list.len; P_UNLOCK(valueMutex); }
-        else if (c->tag == V_MAP) { n = c->as.map.viewEnv ? env_visible_count(c->as.map.viewEnv) : p_count(c); }
+        if (tagof(c) == V_LIST) { P_LOCK(valueMutex); n = (long long)c->as.list.len; P_UNLOCK(valueMutex); }
+        else if (tagof(c) == V_MAP) { n = c->as.map.viewEnv ? env_visible_count(c->as.map.viewEnv) : p_count(c); }
         else n = string_size(c);
         return raw_int(n);
     }
-    if (c->tag == V_MAP) {
+    if (tagof(c) == V_MAP) {
         if (c->as.map.viewEnv) {
             PValue *v = env_get_borrowed(c->as.map.viewEnv, key);
-            return p_retain(v ? v : p_nil());
+            return ref_or_borrow(v ? v : p_nil());
         }
         P_LOCK(valueMutex);
-        Entry *e = map_find_string(c, key);
-        PValue *v = e ? p_retain(e->value) : NULL;
+        Entry *e = (c->as.map.shape ? record_get_entry(c, key) : map_find_string(c, key));
+        PValue *v = e ? ref_or_borrow(e->value) : NULL;
         P_UNLOCK(valueMutex);
         if (v) return v;
         int id = meta_registrar_id(key);
@@ -2493,38 +2745,43 @@ static PValue *field_fresh(PValue *c, const char *key) {
         }
         return p_nil();
     }
-    if (c->tag == V_MODULE) return module_get_fresh(c, key);
+    if (tagof(c) == V_MODULE) return module_get_fresh(c, key);
     return p_nil();
 }
-PValue *p_field(PValue *c, const char *key) { return own(field_fresh(c, key)); }
+PValue *p_field(PValue *c, const char *key) {
+    profile_add(&profCallField, 1);
+    return own(field_fresh(c, key));
+}
+
 void p_index_set(PValue *c, PValue *key, PValue *value) {
-    if (!c) return;
-    if (c->tag == V_REF) c = cell_get_borrowed(c->as.reference.cell);
-    if (key && key->tag == V_REF) key = cell_get_borrowed(key->as.reference.cell);
-    if (value && value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
-    if (c->tag == V_LIST || c->tag == V_MAP || c->tag == V_STRING) check_not_frozen(c);
-    if (c->tag == V_MODULE) {
-        if (!key || key->tag != V_STRING) { raise_error(P_ERR_TYPE, "module indices must be strings"); return; }
+
+    profile_add(&profCallIndexSet, 1);    if (!c) return;
+    if (tagof(c) == V_REF) c = cell_get_borrowed(c->as.reference.cell);
+    if (key && tagof(key) == V_REF) key = cell_get_borrowed(key->as.reference.cell);
+    if (value && tagof(value) == V_REF) value = cell_get_borrowed(value->as.reference.cell);
+    if (tagof(c) == V_LIST || tagof(c) == V_MAP || tagof(c) == V_STRING) check_not_frozen(c);
+    if (tagof(c) == V_MODULE) {
+        if (!key || tagof(key) != V_STRING) { raise_error(P_ERR_TYPE, "module indices must be strings"); return; }
         module_set(c, string_data(key), value);
         return;
     }
-    if (c->tag == V_MAP) {
+    if (tagof(c) == V_MAP) {
         if (meta_has_write_hooks(c)) { meta_map_set(c, key, value); return; }
         map_set_value(c, key, value);
         return;
     }
-    if (c->tag == V_STRING) {
+    if (tagof(c) == V_STRING) {
         long long i = integer(key);
         PValue *ch = value ? to_string_fresh(value) : raw_string("");
         long n = string_size(c);
-        if (i < 1 || i > n) { p_release(ch); raise_error(P_ERR_INDEX, "string index out of range"); return; }
+        if (i < 1 || i > n) { ref_or_release(ch); raise_error(P_ERR_INDEX, "string index out of range"); return; }
         P_LOCK(valueMutex);
         c->as.string.data[i - 1] = string_size(ch) ? ch->as.string.data[0] : '\0';
         P_UNLOCK(valueMutex);
-        p_release(ch);
+        ref_or_release(ch);
         return;
     }
-    if (c->tag == V_LIST) {
+    if (tagof(c) == V_LIST) {
         long long i = integer(key);
         value = value ? value : p_nil();
         P_LOCK(valueMutex);
@@ -2538,10 +2795,10 @@ void p_index_set(PValue *c, PValue *key, PValue *value) {
             raise_error(P_ERR_INDEX, "list index out of range");
             return;
         }
-        if ((c->as.list.storageKind == P_LIST_INT && value->tag == V_INT) ||
-            (c->as.list.storageKind == P_LIST_BOOL && value->tag == V_BOOL) ||
-            (c->as.list.storageKind == P_LIST_FLOAT && value->tag == V_FLOAT)) {
-            if(c->as.list.storageKind==P_LIST_INT){list_ensure_width(c,value->as.integer);list_store_int(c,(size_t)i-1,value->as.integer);}
+        if ((c->as.list.storageKind == P_LIST_INT && p_is_int(value)) ||
+            (c->as.list.storageKind == P_LIST_BOOL && tagof(value) == V_BOOL) ||
+            (c->as.list.storageKind == P_LIST_FLOAT && tagof(value) == V_FLOAT)) {
+            if(c->as.list.storageKind==P_LIST_INT){list_ensure_width(c,integer(value));list_store_int(c,(size_t)i-1,integer(value));}
             else if(c->as.list.storageKind==P_LIST_BOOL)list_store_int(c,(size_t)i-1,value->as.boolean!=0);
             else list_store_float(c,(size_t)i-1,value->as.real);
             P_UNLOCK(valueMutex);
@@ -2549,9 +2806,9 @@ void p_index_set(PValue *c, PValue *key, PValue *value) {
         }
         list_promote(c);
         PValue *old = c->as.list.items[i - 1];
-        c->as.list.items[i - 1] = p_retain(value);
+        c->as.list.items[i - 1] = ref_or_borrow(value);
         P_UNLOCK(valueMutex);
-        if (old) p_release(old);
+        if (old) ref_or_release(old);
         return;
     }
     raise_error(P_ERR_TYPE, "indexed assignment expects list, map or string");
@@ -2560,9 +2817,10 @@ void p_index_set(PValue *c, PValue *key, PValue *value) {
    either operand on the list path. Non-list containers keep the generic
    boxed behaviour via p_index_set itself. */
 void p_index_set_int(PValue *c, long long key, long long value) {
-    if (!c) return;
+
+    profile_add(&profCallIndexSetInt, 1);    if (!c) return;
     PValue *container = p_deref(c);
-    if (container && container->tag == V_LIST) {
+    if (container && tagof(container) == V_LIST) {
         check_not_frozen(container);
         P_LOCK(valueMutex);
         if (key == (long long)container->as.list.len + 1) {
@@ -2575,9 +2833,15 @@ void p_index_set_int(PValue *c, long long key, long long value) {
             raise_error(P_ERR_INDEX, "list index out of range");
             return;
         }
-        if (container->as.list.storageKind == P_LIST_INT) {
+        if (container->as.list.storageKind == P_LIST_INT ||
+            container->as.list.storageKind == P_LIST_BOOL) {
             list_ensure_width(container, value);
             list_store_int(container, (size_t)key - 1, value);
+            P_UNLOCK(valueMutex);
+            return;
+        }
+        if (container->as.list.storageKind == P_LIST_FLOAT) {
+            list_store_float(container, (size_t)key - 1, (double)value);
             P_UNLOCK(valueMutex);
             return;
         }
@@ -2585,20 +2849,21 @@ void p_index_set_int(PValue *c, long long key, long long value) {
         PValue *old = container->as.list.items[key - 1];
         container->as.list.items[key - 1] = boxed; /* owned by the list */
         P_UNLOCK(valueMutex);
-        if (old) p_release(old);
+        if (old) ref_or_release(old);
         return;
     }
     PValue *boxedKey = raw_int(key);
     PValue *boxedValue = raw_int(value);
     p_index_set(c, boxedKey, boxedValue);
-    if (boxedKey->rc >= 0) p_release(boxedKey);
-    if (boxedValue->rc >= 0) p_release(boxedValue);
+    ref_or_release(boxedKey);
+    ref_or_release(boxedValue);
 }
 void p_index_set_string(PValue *c, const char *key, PValue *value) {
-    if (!c) return;
-    if (c->tag == V_REF) c = cell_get_borrowed(c->as.reference.cell);
-    if (value && value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
-    if (c && c->tag == V_MAP && key) {
+
+    profile_add(&profCallIndexSetStr, 1);    if (!c) return;
+    if (tagof(c) == V_REF) c = cell_get_borrowed(c->as.reference.cell);
+    if (value && tagof(value) == V_REF) value = cell_get_borrowed(value->as.reference.cell);
+    if (c && tagof(c) == V_MAP && key) {
         check_not_frozen(c);
         if (c->as.map.viewEnv) { env_store(c->as.map.viewEnv, key, value, 0, 1); return; }
         if (meta_has_write_hooks(c)) {
@@ -2610,10 +2875,10 @@ void p_index_set_string(PValue *c, const char *key, PValue *value) {
         Entry *entry = map_find_string(c, key);
         if (entry) {
             PValue *old = entry->value;
-            entry->value = p_retain(value ? value : p_nil());
+            entry->value = ref_or_borrow(value ? value : p_nil());
             c->as.map.gen++;
             P_UNLOCK(valueMutex);
-            if (old) p_release(old);
+            if (old) ref_or_release(old);
             return;
         }
         P_UNLOCK(valueMutex);
@@ -2622,13 +2887,13 @@ void p_index_set_string(PValue *c, const char *key, PValue *value) {
     }
     PValue *boxedKey = raw_string(key ? key : "");
     p_index_set(c, boxedKey, value);
-    p_release(boxedKey);
+    ref_or_release(boxedKey);
 }
 void p_index_add_string(PValue *container, const char *key, PValue *delta, long subtract) {
     if (!p_locks_active && container && key) {
         PValue *c = p_deref(container);
         PValue *d = p_deref(delta);
-        if (c && c->tag == V_MAP && !c->as.map.viewEnv && !c->frozen && !c->meta && d && d->tag == V_INT) {
+        if (c && tagof(c) == V_MAP && !c->as.map.viewEnv && !c->frozen && !c->meta && d && p_is_int(d)) {
             P_LOCK(valueMutex);
             Entry *entry = map_find_string(c, key);
             /* rc == 1: the map entry is the sole owner of this integer
@@ -2638,10 +2903,10 @@ void p_index_add_string(PValue *container, const char *key, PValue *delta, long 
                make rc > 1. The entry pointer and value pointer stay the
                same, so inline caches keyed on (map, entry, gen) remain
                valid and read the updated integer field. */
-            if (entry && entry->value && entry->value->tag == V_INT && entry->value->rc == 1 && !entry->value->frozen) {
-                unsigned long long result = (unsigned long long)entry->value->as.integer +
-                    (subtract ? 0ULL - (unsigned long long)d->as.integer
-                              : (unsigned long long)d->as.integer);
+            if (entry && entry->value && !p_value_is_tagged_int(entry->value) && p_is_int(entry->value) && entry->value->rc == 1 && !entry->value->frozen) {
+                unsigned long long result = (unsigned long long)integer(entry->value) +
+                    (subtract ? 0ULL - (unsigned long long)integer(d)
+                              : (unsigned long long)integer(d));
                 entry->value->as.integer = (long long)result;
                 P_UNLOCK(valueMutex);
                 return;
@@ -2660,11 +2925,11 @@ void p_index_add_string_len(PValue *container, const char *key, PValue *value, l
     long long len = p_count(value);
     if (!p_locks_active && container && key) {
         PValue *c = p_deref(container);
-        if (c && c->tag == V_MAP && !c->as.map.viewEnv && !c->frozen && !c->meta) {
+        if (c && tagof(c) == V_MAP && !c->as.map.viewEnv && !c->frozen && !c->meta) {
             P_LOCK(valueMutex);
             Entry *entry = map_find_string(c, key);
-            if (entry && entry->value && entry->value->tag == V_INT && entry->value->rc == 1 && !entry->value->frozen) {
-                unsigned long long result = (unsigned long long)entry->value->as.integer +
+            if (entry && entry->value && !p_value_is_tagged_int(entry->value) && p_is_int(entry->value) && entry->value->rc == 1 && !entry->value->frozen) {
+                unsigned long long result = (unsigned long long)integer(entry->value) +
                     (subtract ? 0ULL - (unsigned long long)len : (unsigned long long)len);
                 entry->value->as.integer = (long long)result;
                 P_UNLOCK(valueMutex);
@@ -2678,13 +2943,44 @@ void p_index_add_string_len(PValue *container, const char *key, PValue *value, l
     PValue *boxedLen = raw_int(len);
     PValue *old = p_index_string(container, key);
     PValue *result = subtract ? p_sub(old, boxedLen) : p_add(old, boxedLen);
-    if (boxedLen->rc >= 0) p_release(boxedLen);
+    ref_or_release(boxedLen);
     p_index_set_string(container, key, result);
 }
+/* Fused `container[key] += delta` (or -= when subtract != 0) for a runtime
+   PValue key (e.g. a string held in a variable). Symmetric to
+   p_index_add_string, but the key is a boxed value rather than a compile-time
+   C string, so it is looked up with map_find_key. When the container is a
+   plain map whose existing entry is an integer held only by the map
+   (rc == 1, single-threaded) the entry is updated in place; otherwise the
+   ordinary read-add-store sequence runs. delta is taken on a raw long long
+   so the increment never boxes a temporary. */
+void p_index_add(PValue *container, PValue *key, long long delta, long subtract) {
+    if (!p_locks_active && container && key) {
+        PValue *c = p_deref(container);
+        PValue *k = p_deref(key);
+        if (c && tagof(c) == V_MAP && !c->as.map.viewEnv && !c->frozen && !c->meta && k && tagof(k) == V_STRING) {
+            P_LOCK(valueMutex);
+            Entry *entry = map_find_key(c, k);
+            if (entry && entry->value && !p_value_is_tagged_int(entry->value) && p_is_int(entry->value) && entry->value->rc == 1 && !entry->value->frozen) {
+                unsigned long long result = (unsigned long long)integer(entry->value) +
+                    (subtract ? 0ULL - (unsigned long long)delta : (unsigned long long)delta);
+                entry->value->as.integer = (long long)result;
+                P_UNLOCK(valueMutex);
+                return;
+            }
+            P_UNLOCK(valueMutex);
+        }
+    }
+    PValue *old = p_index(container, key);
+    PValue *boxed = raw_int(delta);
+    PValue *result = subtract ? p_sub(old, boxed) : p_add(old, boxed);
+    ref_or_release(boxed);
+    p_index_set(container, key, result);
+}
 void p_field_set(PValue *c, const char *key, PValue *value) {
-    if (value && value->tag == V_REF) value = cell_get_borrowed(value->as.reference.cell);
-    if (c && c->tag == V_MODULE) { module_set(c, key, value); return; }
-    if (!c || c->tag != V_MAP) { raise_error(P_ERR_TYPE, "field assignment expects a map"); return; }
+    if (value && tagof(value) == V_REF) value = cell_get_borrowed(value->as.reference.cell);
+    if (c && tagof(c) == V_MODULE) { module_set(c, key, value); return; }
+    if (!c || tagof(c) != V_MAP) { raise_error(P_ERR_TYPE, "field assignment expects a map"); return; }
     check_not_frozen(c);
     if (c->as.map.viewEnv) {
         env_store(c->as.map.viewEnv, key, value, 0, 0);
@@ -2702,39 +2998,39 @@ void p_field_set(PValue *c, const char *key, PValue *value) {
 PValue *p_method(PValue *r, const char *name, long argc, PValue **argv) {
     PValue *recv = p_deref(r);
     if (!recv) { raise_error(P_ERR_TYPE, "method on nil"); return p_nil(); }
-    if (recv->tag == V_MODULE) {
+    if (tagof(recv) == V_MODULE) {
         /* A module export with this name is callable through dot syntax. */
         PValue *member = module_find_borrowed(recv, name);
-        if (member && member->tag == V_FUNCTION) return p_call(member, argc, argv);
-        if (!member && !strcmp(name, "copy")) return own(p_retain(recv));
+        if (member && tagof(member) == V_FUNCTION) return p_call(member, argc, argv);
+        if (!member && !strcmp(name, "copy")) return own(ref_or_borrow(recv));
         if (!member) { module_no_export(recv, name); return p_nil(); }
         char msg[256];
         snprintf(msg, sizeof msg, "module export '%s' is not a function", name);
         raise_error(P_ERR_TYPE, msg);
         return p_nil();
     }
-    if (recv->tag == V_MAP && !recv->as.map.viewEnv) {
+    if (tagof(recv) == V_MAP && !recv->as.map.viewEnv) {
         /* A map entry with this name is callable through dot syntax before
            any built-in method is considered. */
         P_LOCK(valueMutex);
         Entry *hit = map_find_string(recv, name);
-        PValue *member = hit ? p_retain(hit->value) : NULL;
+        PValue *member = hit ? ref_or_borrow(hit->value) : NULL;
         P_UNLOCK(valueMutex);
         if (member) {
-            if (member->tag == V_FUNCTION) {
+            if (tagof(member) == V_FUNCTION) {
                 PValue *res = p_call(member, argc, argv);
-                if (member->rc >= 0) p_release(member);
+                ref_or_release(member);
                 return res;
             }
-            if (member->rc >= 0) p_release(member);
+            ref_or_release(member);
             if (!strcmp(name, "copy")) return own(copy_entry(recv));
         }
     }
     if (!strcmp(name, "copy")) return own(copy_entry(recv));
-    if (recv->tag == V_LIST) {
+    if (tagof(recv) == V_LIST) {
         if (!strcmp(name, "add") || !strcmp(name, "append")) {
             if (argc > 0) list_add_impl(recv, argv[0]);
-            return own(p_retain(recv));
+            return own(ref_or_borrow(recv));
         }
         if (!strcmp(name, "insert")) {
             check_not_frozen(recv);
@@ -2745,18 +3041,18 @@ PValue *p_method(PValue *r, const char *name, long argc, PValue **argv) {
                 PValue *v = p_deref(argv[1]);
                 v = v ? v : p_nil();
                 P_LOCK(valueMutex);
-                if(recv->as.list.storageKind==P_LIST_INT&&recv->as.list.len==0&&v->tag==V_BOOL)list_specialize_empty(recv,P_LIST_BOOL);
-                else if(recv->as.list.storageKind==P_LIST_INT&&recv->as.list.len==0&&v->tag==V_FLOAT)list_specialize_empty(recv,P_LIST_FLOAT);
-                int packedMatch=(recv->as.list.storageKind==P_LIST_INT&&v->tag==V_INT)||(recv->as.list.storageKind==P_LIST_BOOL&&v->tag==V_BOOL)||(recv->as.list.storageKind==P_LIST_FLOAT&&v->tag==V_FLOAT);
+                if(recv->as.list.storageKind==P_LIST_INT&&recv->as.list.len==0&&tagof(v) == V_BOOL)list_specialize_empty(recv,P_LIST_BOOL);
+                else if(recv->as.list.storageKind==P_LIST_INT&&recv->as.list.len==0&&tagof(v) == V_FLOAT)list_specialize_empty(recv,P_LIST_FLOAT);
+                int packedMatch=(recv->as.list.storageKind==P_LIST_INT&&p_is_int(v))||(recv->as.list.storageKind==P_LIST_BOOL&&tagof(v) == V_BOOL)||(recv->as.list.storageKind==P_LIST_FLOAT&&tagof(v) == V_FLOAT);
                 if (packedMatch) {
-                    if(recv->as.list.storageKind==P_LIST_INT)list_ensure_width(recv,v->as.integer);
+                    if(recv->as.list.storageKind==P_LIST_INT)list_ensure_width(recv,integer(v));
                     list_reserve_ints(recv);
                     size_t n = recv->as.list.len;
                     for (size_t j = n; j + 1 > (size_t)i; j--) {
                         if(recv->as.list.storageKind==P_LIST_FLOAT)list_store_float(recv,j,list_load_float(recv,j-1));
                         else list_store_int(recv,j,list_load_int(recv,j-1));
                     }
-                    if(recv->as.list.storageKind==P_LIST_INT)list_store_int(recv,(size_t)i-1,v->as.integer);
+                    if(recv->as.list.storageKind==P_LIST_INT)list_store_int(recv,(size_t)i-1,integer(v));
                     else if(recv->as.list.storageKind==P_LIST_BOOL)list_store_int(recv,(size_t)i-1,v->as.boolean!=0);
                     else list_store_float(recv,(size_t)i-1,v->as.real);
                     recv->as.list.len = n + 1;
@@ -2765,16 +3061,16 @@ PValue *p_method(PValue *r, const char *name, long argc, PValue **argv) {
                     list_reserve_values(recv);
                     size_t n = recv->as.list.len;
                     for (size_t j = n; j + 1 > (size_t)i; j--) recv->as.list.items[j] = recv->as.list.items[j - 1];
-                    recv->as.list.items[(size_t)i - 1] = p_retain(v);
+                    recv->as.list.items[(size_t)i - 1] = ref_or_borrow(v);
                     recv->as.list.len = n + 1;
                 }
                 P_UNLOCK(valueMutex);
             }
-            return own(p_retain(recv));
+            return own(ref_or_borrow(recv));
         }
         if (!strcmp(name, "removeAt")) {
             if (argc > 0) list_remove_at(recv, integer(argv[0]));
-            return own(p_retain(recv));
+            return own(ref_or_borrow(recv));
         }
         if (!strcmp(name, "remove")) {
             if (argc > 0) {
@@ -2784,28 +3080,28 @@ PValue *p_method(PValue *r, const char *name, long argc, PValue **argv) {
                 for (size_t i = 0; i < recv->as.list.len; i++) {
                     int match;
                     if (recv->as.list.storageKind == P_LIST_INT) {
-                        match = arg && (arg->tag == V_INT || arg->tag == V_FLOAT) && ((double)list_load_int(recv, i) == number(arg));
+                        match = arg && (p_is_int(arg) || tagof(arg) == V_FLOAT) && ((double)list_load_int(recv, i) == number(arg));
                     } else if(recv->as.list.storageKind==P_LIST_BOOL) {
-                        match=arg&&arg->tag==V_BOOL&&arg->as.boolean==(list_load_int(recv,i)!=0);
+                        match=arg&&tagof(arg) == V_BOOL&&arg->as.boolean==(list_load_int(recv,i)!=0);
                     } else if(recv->as.list.storageKind==P_LIST_FLOAT) {
-                        match=arg&&(arg->tag==V_INT||arg->tag==V_FLOAT)&&list_load_float(recv,i)==number(arg);
+                        match=arg&&(p_is_int(arg)||tagof(arg) == V_FLOAT)&&list_load_float(recv,i)==number(arg);
                     } else match = equal(recv->as.list.items[i], arg);
                     if (match) { found = (long long)i + 1; break; }
                 }
                 P_UNLOCK(valueMutex);
                 if (found) list_remove_at(recv, found);
             }
-            return own(p_retain(recv));
+            return own(ref_or_borrow(recv));
         }
     }
-    if (recv->tag == V_MAP && !strcmp(name, "remove")) {
+    if (tagof(recv) == V_MAP && !strcmp(name, "remove")) {
         check_not_frozen(recv);
         if (argc > 0) {
             PValue *key = p_deref(argv[0]);
             PValue *removed = map_delete_entry(recv, key);
-            if (removed && removed->rc >= 0) p_release(removed);
+            if (removed) ref_or_release(removed);
         }
-        return own(p_retain(recv));
+        return own(ref_or_borrow(recv));
     }
     raise_error(P_ERR_TYPE, "unknown method");
     return p_nil();
@@ -2822,7 +3118,7 @@ PValue *p_method(PValue *r, const char *name, long argc, PValue **argv) {
    structural equality (map keys, list membership scans) is unaffected. */
 
 static PValue *meta_hook_of(PValue *v, int hook) {
-    if (!v || v->tag != V_MAP || v->as.map.viewEnv || !v->meta) return NULL;
+    if (!v || tagof(v) != V_MAP || v->as.map.viewEnv || !v->meta) return NULL;
     return v->meta->hooks[hook];
 }
 /* Owned, unregistered result (retained across the frame pop); the caller
@@ -2830,11 +3126,11 @@ static PValue *meta_hook_of(PValue *v, int hook) {
 static PValue *meta_invoke(PValue *hook, PValue **argv, long argc) {
     long m = p_mark();
     PValue *r = p_call(hook, argc, argv);
-    PValue *out = p_retain(r ? r : p_nil());
+    PValue *out = ref_or_borrow(r ? r : p_nil());
     p_pop(m);
     return out;
 }
-static void meta_hook_release(PValue *r) { if (r && r->rc >= 0) p_release(r); }
+static void meta_hook_release(PValue *r) { if (r) ref_or_release(r); }
 
 /* Reentrancy guard for the self-referential hooks (onIndex, onNewIndex,
    onAssign, onDelete): while one is firing for a map, nested operations
@@ -2900,7 +3196,7 @@ static int meta_registrar_id(const char *name) { return (int)p_meta_hook_id(name
 void p_meta_define(PValue *map, long hook, PValue *fn) {
     PValue *m = map ? p_deref(map) : NULL;
     PValue *f = fn ? p_deref(fn) : NULL;
-    if (!m || m->tag != V_MAP || m->as.map.viewEnv) {
+    if (!m || tagof(m) != V_MAP || m->as.map.viewEnv) {
         raise_error(P_ERR_TYPE, "hooks can only be defined on maps");
         return;
     }
@@ -2908,8 +3204,8 @@ void p_meta_define(PValue *map, long hook, PValue *fn) {
         raise_error(P_ERR_TYPE, "unknown metatable hook");
         return;
     }
-    if (f && f->tag != V_NIL) {
-        if (f->tag != V_FUNCTION || f->as.function.kind != 0) {
+    if (f && tagof(f) != V_NIL) {
+        if (tagof(f) != V_FUNCTION || f->as.function.kind != 0) {
             char msg[160];
             snprintf(msg, sizeof msg, "%s expects a plain function (or nil to clear)", meta_hook_names[hook]);
             raise_error(P_ERR_TYPE, msg);
@@ -2922,8 +3218,8 @@ void p_meta_define(PValue *map, long hook, PValue *fn) {
         memset(m->meta, 0, sizeof(PMeta));
     }
     PValue *old = m->meta->hooks[hook];
-    m->meta->hooks[hook] = f ? p_retain(f) : NULL;
-    if (old && old->rc >= 0) p_release(old);
+    m->meta->hooks[hook] = f ? ref_or_borrow(f) : NULL;
+    if (old) ref_or_release(old);
     if (!f) {
         int any = 0;
         for (int i = 0; i < P_META_COUNT; i++) if (m->meta->hooks[i]) { any = 1; break; }
@@ -2934,7 +3230,7 @@ static PMeta *meta_clone(PMeta *src) {
     PMeta *copy = (PMeta *)xmalloc(sizeof(PMeta));
     memset(copy, 0, sizeof(PMeta));
     for (int i = 0; i < P_META_COUNT; i++)
-        if (src->hooks[i]) copy->hooks[i] = p_retain(src->hooks[i]);
+        if (src->hooks[i]) copy->hooks[i] = ref_or_borrow(src->hooks[i]);
     return copy;
 }
 static int meta_has_write_hooks(PValue *v) {
@@ -2961,6 +3257,7 @@ static void meta_map_set(PValue *c, PValue *key, PValue *value) {
    unregistered, or the nil singleton when the key was absent. The caller
    performs the usual frozen/view checks first. */
 static PValue *map_delete_entry(PValue *m, PValue *key) {
+    if (m && m->as.map.shape) record_invalidate(m); /* key removal invalidates the cached shape */
     P_LOCK(valueMutex);
     Entry *e = map_find_key(m, key);
     P_UNLOCK(valueMutex);
@@ -2980,10 +3277,10 @@ static PValue *map_delete_entry(PValue *m, PValue *key) {
             m->as.map.len--;
             m->as.map.gen++;
             map_bucket_remove(m, cur);
-            PValue *removed = p_retain(cur->value);
+            PValue *removed = ref_or_borrow(cur->value);
             P_UNLOCK(valueMutex);
-            p_release(cur->keyValue);
-            p_release(cur->value);
+            ref_or_release(cur->keyValue);
+            ref_or_release(cur->value);
             pool_put_mapentry(cur);
             return removed;
         }
@@ -2999,7 +3296,7 @@ static PValue *map_delete_entry(PValue *m, PValue *key) {
 static PValue *bi_meta_registrar(PEnv *e, long n, PValue **a) {
     PValue *self = p_deref(env_get_borrowed(e, "\001meta_self"));
     PValue *idv = env_get_borrowed(e, "\001meta_hook");
-    long hook = (idv && idv->tag == V_INT) ? (long)idv->as.integer : -1;
+    long hook = (idv && p_is_int(idv)) ? (long)integer(idv) : -1;
     const char *name = (hook >= 0 && hook < P_META_COUNT) ? meta_hook_names[hook] : "on?";
     if (n < 1) {
         char msg[160];
@@ -3007,18 +3304,18 @@ static PValue *bi_meta_registrar(PEnv *e, long n, PValue **a) {
         raise_error(P_ERR_TYPE, msg);
         return p_nil();
     }
-    if (!self || self->tag != V_MAP || self->as.map.viewEnv) {
+    if (!self || tagof(self) != V_MAP || self->as.map.viewEnv) {
         raise_error(P_ERR_TYPE, "hook registrar lost its map");
         return p_nil();
     }
     p_meta_define(self, hook, a[0]);
-    return own(p_retain(self));
+    return own(ref_or_borrow(self));
 }
 static PValue *meta_make_registrar(PValue *map, int hook) {
     PEnv *e = p_env_new(NULL);
     PValue *idv = raw_int(hook);
     p_env_define(e, "\001meta_hook", idv);
-    if (idv->rc >= 0) p_release(idv);
+    ref_or_release(idv);
     p_env_define(e, "\001meta_self", map);
     PValue *f = raw_function(bi_meta_registrar, e, "", 1, 0);
     /* no release: p_env_new's resource-stack registration balances at the
@@ -3036,7 +3333,7 @@ static PValue *meta_string_or_null(PValue *v) {
     PValue *r = meta_invoke(h, args, 1);
     v->meta->inString = 0;
     if (!r || r == v) { meta_hook_release(r); return NULL; }
-    if (r->tag == V_STRING) return r;
+    if (tagof(r) == V_STRING) return r;
     PValue *s = to_string_fresh(r);
     meta_hook_release(r);
     return s;
@@ -3052,7 +3349,7 @@ PValue *p_contains(PValue *item, PValue *container) {
     PValue *c = container ? p_deref(container) : NULL;
     PValue *k = item ? p_deref(item) : NULL;
     if (!c || !k) return p_bool(0);
-    if (c->tag == V_MAP && !c->as.map.viewEnv) {
+    if (tagof(c) == V_MAP && !c->as.map.viewEnv) {
         PValue *h = meta_hook_of(c, P_META_CONTAINS);
         if (h) {
             PValue *args[2] = {c, k};
@@ -3066,15 +3363,15 @@ PValue *p_contains(PValue *item, PValue *container) {
         P_UNLOCK(valueMutex);
         return p_bool(found);
     }
-    if (c->tag == V_LIST) {
+    if (tagof(c) == V_LIST) {
         P_LOCK(valueMutex);
         int found = 0;
         if (c->as.list.storageKind==P_LIST_INT) {
-            if(k->tag==V_INT||k->tag==V_FLOAT){double d=number(k);for(size_t i=0;i<c->as.list.len;i++)if((double)list_load_int(c,i)==d){found=1;break;}}
+            if(p_is_int(k)||tagof(k) == V_FLOAT){double d=number(k);for(size_t i=0;i<c->as.list.len;i++)if((double)list_load_int(c,i)==d){found=1;break;}}
         } else if(c->as.list.storageKind==P_LIST_BOOL) {
-            if(k->tag==V_BOOL)for(size_t i=0;i<c->as.list.len;i++)if((list_load_int(c,i)!=0)==(k->as.boolean!=0)){found=1;break;}
+            if(tagof(k) == V_BOOL)for(size_t i=0;i<c->as.list.len;i++)if((list_load_int(c,i)!=0)==(k->as.boolean!=0)){found=1;break;}
         } else if(c->as.list.storageKind==P_LIST_FLOAT) {
-            if(k->tag==V_INT||k->tag==V_FLOAT)for(size_t i=0;i<c->as.list.len;i++)if(list_load_float(c,i)==number(k)){found=1;break;}
+            if(p_is_int(k)||tagof(k) == V_FLOAT)for(size_t i=0;i<c->as.list.len;i++)if(list_load_float(c,i)==number(k)){found=1;break;}
         } else {
             for (size_t i = 0; i < c->as.list.len && !found; i++)
                 if (equal(c->as.list.items[i], k)) found = 1;
@@ -3082,7 +3379,7 @@ PValue *p_contains(PValue *item, PValue *container) {
         P_UNLOCK(valueMutex);
         return p_bool(found);
     }
-    if (c->tag == V_STRING && k->tag == V_STRING) {
+    if (tagof(c) == V_STRING && tagof(k) == V_STRING) {
         long n = string_size(c), m = string_size(k);
         if (m == 0) return p_bool(1);
         if (m > n) return p_bool(0);
@@ -3091,7 +3388,7 @@ PValue *p_contains(PValue *item, PValue *container) {
             if (!memcmp(hay + i, needle, (size_t)m)) return p_bool(1);
         return p_bool(0);
     }
-    if (c->tag == V_MODULE && k->tag == V_STRING)
+    if (tagof(c) == V_MODULE && tagof(k) == V_STRING)
         return p_bool(module_find_borrowed(c, string_data(k)) != NULL);
     return p_bool(0);
 }
@@ -3099,14 +3396,14 @@ PValue *p_contains(PValue *item, PValue *container) {
 /* ============================ iteration ============================ */
 static long long count_raw(PValue *v) {
     if (!v) return 0;
-    if (v->tag == V_REF) v = cell_get_borrowed(v->as.reference.cell);
-    if (v->tag == V_LIST) { P_LOCK(valueMutex); long long n = (long long)v->as.list.len; P_UNLOCK(valueMutex); return n; }
-    if (v->tag == V_MAP) {
+    if (tagof(v) == V_REF) v = cell_get_borrowed(v->as.reference.cell);
+    if (tagof(v) == V_LIST) { P_LOCK(valueMutex); long long n = (long long)v->as.list.len; P_UNLOCK(valueMutex); return n; }
+    if (tagof(v) == V_MAP) {
         if (v->as.map.viewEnv) return env_visible_count(v->as.map.viewEnv);
         P_LOCK(valueMutex); long long n = (long long)v->as.map.len; P_UNLOCK(valueMutex); return n;
     }
-    if (v->tag == V_STRING) return string_size(v);
-    if (v->tag == V_MODULE) {
+    if (tagof(v) == V_STRING) return string_size(v);
+    if (tagof(v) == V_MODULE) {
         long long n = 0;
         P_LOCK(envMutex);
         for (EnvEntry *e = (EnvEntry *)v->as.module.exports->first; e; e = e->next) n++;
@@ -3123,7 +3420,7 @@ long long p_count(PValue *v) {
         PValue *args[1] = {c};
         PValue *r = meta_invoke(h, args, 1);
         long long n = r ? integer(r) : 0;
-        if (r && r->rc >= 0) p_release(r);
+        if (r) ref_or_release(r);
         return n;
     }
     return count_raw(v);
@@ -3135,13 +3432,13 @@ long long p_iter_count(PValue *v) { return count_raw(v); }
 /* Owned, unregistered key/value for position `i` (0-based). */
 static PValue *iter_key_fresh(PValue *v, long long i) {
     if (!v) return p_nil();
-    if (v->tag == V_REF) v = cell_get_borrowed(v->as.reference.cell);
-    if (v->tag == V_LIST) {
+    if (tagof(v) == V_REF) v = cell_get_borrowed(v->as.reference.cell);
+    if (tagof(v) == V_LIST) {
         long long n = p_count(v);
         if (i < 0 || i >= n) return p_nil();
         return raw_int(i + 1);
     }
-    if (v->tag == V_MAP) {
+    if (tagof(v) == V_MAP) {
         if (v->as.map.viewEnv) {
             EnvEntry *e = env_visible_entry(v->as.map.viewEnv, i);
             if (!e) return p_nil();
@@ -3151,11 +3448,11 @@ static PValue *iter_key_fresh(PValue *v, long long i) {
         Entry *e = v->as.map.first;
         for (long long n = 0; e && n < i; n++) e = e->next;
         PValue *key = e ? e->keyValue : p_nil();
-        if (key) p_retain(key);
+        if (key) ref_or_borrow(key);
         P_UNLOCK(valueMutex);
         return key ? key : p_nil();
     }
-    if (v->tag == V_MODULE) {
+    if (tagof(v) == V_MODULE) {
         long long n = 0;
         char *nameCopy = NULL;
         P_LOCK(envMutex);
@@ -3172,30 +3469,30 @@ static PValue *iter_key_fresh(PValue *v, long long i) {
 }
 static PValue *iter_value_fresh(PValue *v, long long i) {
     if (!v) return p_nil();
-    if (v->tag == V_REF) v = cell_get_borrowed(v->as.reference.cell);
-    if (v->tag == V_LIST) return list_get_fresh(v, i + 1);
-    if (v->tag == V_MAP) {
+    if (tagof(v) == V_REF) v = cell_get_borrowed(v->as.reference.cell);
+    if (tagof(v) == V_LIST) return list_get_fresh(v, i + 1);
+    if (tagof(v) == V_MAP) {
         if (v->as.map.viewEnv) {
             EnvEntry *e = env_visible_entry(v->as.map.viewEnv, i);
             if (!e) return p_nil();
             PValue *val = env_get_borrowed(v->as.map.viewEnv, e->key);
-            return p_retain(val ? val : p_nil());
+            return ref_or_borrow(val ? val : p_nil());
         }
         P_LOCK(valueMutex);
         Entry *e = v->as.map.first;
         for (long long n = 0; e && n < i; n++) e = e->next;
         PValue *val = e ? e->value : p_nil();
-        if (val) p_retain(val);
+        if (val) ref_or_borrow(val);
         P_UNLOCK(valueMutex);
         return val ? val : p_nil();
     }
-    if (v->tag == V_MODULE) {
+    if (tagof(v) == V_MODULE) {
         long long n = 0;
         PValue *val = NULL;
         P_LOCK(envMutex);
         EnvEntry *e = (EnvEntry *)v->as.module.exports->first;
         while (e && n < i) { e = e->next; n++; }
-        if (e) val = p_retain(cell_get_borrowed(e->cell));
+        if (e) val = ref_or_borrow(cell_get_borrowed(e->cell));
         P_UNLOCK(envMutex);
         return val ? val : p_nil();
     }
@@ -3205,14 +3502,14 @@ PValue *p_iter_key(PValue *v, long long i) { return own(iter_key_fresh(v, i)); }
 PValue *p_iter_value(PValue *v, long long i) { return own(iter_value_fresh(v, i)); }
 PValue *p_iter_unpack(PValue *v, long long i, long long target) {
     if (!v) return p_nil();
-    if (v->tag == V_REF) v = cell_get_borrowed(v->as.reference.cell);
-    if (v->tag == V_MAP || v->tag == V_MODULE) return target == 0 ? p_iter_key(v, i) : target == 1 ? p_iter_value(v, i) : p_nil();
-    if (v->tag == V_LIST) {
+    if (tagof(v) == V_REF) v = cell_get_borrowed(v->as.reference.cell);
+    if (tagof(v) == V_MAP || tagof(v) == V_MODULE) return target == 0 ? p_iter_key(v, i) : target == 1 ? p_iter_value(v, i) : p_nil();
+    if (tagof(v) == V_LIST) {
         PValue *item = iter_value_fresh(v, i);
         PValue *key = raw_int(target + 1);
         PValue *out = index_fresh(item, key);
-        p_release(key);
-        p_release(item);
+        ref_or_release(key);
+        ref_or_release(item);
         return own(out);
     }
     return p_nil();
@@ -3224,21 +3521,21 @@ PValue *p_print_values(long argc, PValue **argv) {
     for (long i = 0; i < argc; i++) {
         if (i) fputc('\t', stdout);
         PValue *v = p_deref(argv[i]);
-        if (!v || v->tag == V_NIL) fputs("nil", stdout);
-        else if (v->tag == V_STRING) fwrite(v->as.string.data, 1, (size_t)v->as.string.len, stdout);
-        else if (v->tag == V_INT) printf("%lld", v->as.integer);
-        else if (v->tag == V_FLOAT) printf("%.15g", v->as.real);
-        else if (v->tag == V_BOOL) fputs(v->as.boolean ? "true" : "false", stdout);
-        else if (v->tag == V_LIST) fputs("<list>", stdout);
-        else if (v->tag == V_MAP) {
+        if (!v || tagof(v) == V_NIL) fputs("nil", stdout);
+        else if (tagof(v) == V_STRING) fwrite(v->as.string.data, 1, (size_t)v->as.string.len, stdout);
+        else if (p_is_int(v)) printf("%lld", integer(v));
+        else if (tagof(v) == V_FLOAT) printf("%.15g", v->as.real);
+        else if (tagof(v) == V_BOOL) fputs(v->as.boolean ? "true" : "false", stdout);
+        else if (tagof(v) == V_LIST) fputs("<list>", stdout);
+        else if (tagof(v) == V_MAP) {
             PValue *s = meta_string_or_null(v);
             if (s) {
                 fwrite(string_data(s), 1, (size_t)string_size(s), stdout);
-                if (s->rc >= 0) p_release(s);
+                ref_or_release(s);
             } else fputs("<map>", stdout);
         }
-        else if (v->tag == V_TASK) fputs("<task>", stdout);
-        else if (v->tag == V_MODULE) {
+        else if (tagof(v) == V_TASK) fputs("<task>", stdout);
+        else if (tagof(v) == V_MODULE) {
             const char *disp = module_display_name(v);
             if (disp && *disp) printf("<module %s>", disp);
             else fputs("<module>", stdout);
@@ -3262,18 +3559,18 @@ static PValue *copy_entry(PValue *value) {
     return out;
 }
 static PValue *copy_impl(PValue *value, CopyMemo *memo) {
-    if (!value) return p_retain(p_nil());
-    if (value->tag == V_FUNCTION || value->tag == V_TASK || value->tag == V_REF) return p_retain(value);
-    if (value->tag == V_INT || value->tag == V_FLOAT || value->tag == V_BOOL || value->tag == V_NIL) {
+    if (!value) return ref_or_borrow(p_nil());
+    if (tagof(value) == V_FUNCTION || tagof(value) == V_TASK || tagof(value) == V_REF) return ref_or_borrow(value);
+    if (p_is_int(value) || tagof(value) == V_FLOAT || tagof(value) == V_BOOL || tagof(value) == V_NIL) {
         /* scalars are immutable; share the boxed value with an owned retain */
-        return p_retain(value);
+        return ref_or_borrow(value);
     }
-    if (value->tag == V_STRING) return raw_string_len(value->as.string.data, value->as.string.len);
-    for (size_t i = 0; i < memo->len; i++) if (memo->from[i] == value) return p_retain(memo->to[i]);
+    if (tagof(value) == V_STRING) return raw_string_len(value->as.string.data, value->as.string.len);
+    for (size_t i = 0; i < memo->len; i++) if (memo->from[i] == value) return ref_or_borrow(memo->to[i]);
     PValue *copy = NULL;
-    if (value->tag == V_LIST) copy = raw_list();
-    else if (value->tag == V_MAP) copy = raw_map();
-    else return p_retain(value);
+    if (tagof(value) == V_LIST) copy = raw_list();
+    else if (tagof(value) == V_MAP) copy = raw_map();
+    else return ref_or_borrow(value);
     if (memo->len == memo->cap) {
         size_t cap = memo->cap ? memo->cap * 2 : 16;
         memo->from = (PValue **)xrealloc(memo->from, cap * sizeof(PValue *));
@@ -3282,17 +3579,17 @@ static PValue *copy_impl(PValue *value, CopyMemo *memo) {
     }
     memo->from[memo->len] = value;
     memo->to[memo->len++] = copy;
-    if (value->tag == V_LIST) {
+    if (tagof(value) == V_LIST) {
         size_t n = value->as.list.len;
         if (value->as.list.storageKind==P_LIST_INT) {
             for (size_t i = 0; i < n; i++) list_add_long(copy,list_load_int(value,i));
         } else if(value->as.list.storageKind) {
-            for(size_t i=0;i<n;i++){PValue*item=list_packed_value(value,i);list_add_impl(copy,item);if(item&&item->rc>=0)p_release(item);}
+            for(size_t i=0;i<n;i++){PValue*item=list_packed_value(value,i);list_add_impl(copy,item);if(item&&item->rc>=0)ref_or_release(item);}
         } else {
             for (size_t i = 0; i < n; i++) {
                 PValue *el = copy_impl(value->as.list.items[i], memo);
                 list_add_impl(copy, el);
-                p_release(el);
+                ref_or_release(el);
             }
         }
     } else {
@@ -3302,22 +3599,22 @@ static PValue *copy_impl(PValue *value, CopyMemo *memo) {
                 EnvEntry *e = env_visible_entry(value->as.map.viewEnv, i);
                 if (!e) continue;
                 PValue *key = raw_string(e->key);
-                PValue *val = p_retain(env_get_borrowed(value->as.map.viewEnv, e->key));
+                PValue *val = ref_or_borrow(env_get_borrowed(value->as.map.viewEnv, e->key));
                 map_set_value(copy, key, val);
-                p_release(key);
-                p_release(val);
+                ref_or_release(key);
+                ref_or_release(val);
             }
         } else {
             for (Entry *e = value->as.map.first; e; e = e->next) {
                 PValue *key = copy_impl(e->keyValue, memo);
                 PValue *val = copy_impl(e->value, memo);
                 map_set_value(copy, key, val);
-                p_release(key);
-                p_release(val);
+                ref_or_release(key);
+                ref_or_release(val);
             }
         }
     }
-    if (value->tag == V_MAP && value->meta) copy->meta = meta_clone(value->meta);
+    if (tagof(value) == V_MAP && value->meta) copy->meta = meta_clone(value->meta);
     return copy;
 }
 PValue *p_copy_value(PValue *value) { return own(copy_entry(value)); }
@@ -3345,9 +3642,9 @@ PValue *p_arg_raw(PValue **argv, long index, long argc) {
    is unregistered), registers the result and returns it. Every generated
    function returns through this helper. */
 PValue *p_exit(PValue *result, long mark) {
-    PValue *keep = p_retain(result ? result : p_nil());
+    PValue *keep = ref_or_borrow(result ? result : p_nil());
     pop_to(mark, 0);
-    if (keep && keep->rc >= 0) res_push(thread_state(), RES_VALUE, keep);
+    if (keep && !p_value_is_tagged_int(keep) && keep->rc >= 0) res_push(thread_state(), RES_VALUE, keep);
     return keep;
 }
 static PValue *p_spawn_async(PValue *fnValue, long argc, PValue **argv);
@@ -3365,7 +3662,7 @@ PValue *p_call(PValue *fnValue, long argc, PValue **argv) {
             return own(r);
         }
     }
-    if (!fn || fn->tag != V_FUNCTION || !fn->as.function.call) {
+    if (!fn || tagof(fn) != V_FUNCTION || !fn->as.function.call) {
         raise_error(P_ERR_TYPE, "attempt to call a non-function");
         return p_nil();
     }
@@ -3376,21 +3673,21 @@ PValue *p_call(PValue *fnValue, long argc, PValue **argv) {
 }
 /* Prints an uncaught runtime error in a readable `type: message` form. */
 static void report_error(PValue *error) {
-    PValue *msg = (error && error->tag == V_MAP) ? field_fresh(error, "message") : NULL;
-    PValue *ty = (error && error->tag == V_MAP) ? field_fresh(error, "type") : NULL;
+    PValue *msg = (error && tagof(error) == V_MAP) ? field_fresh(error, "message") : NULL;
+    PValue *ty = (error && tagof(error) == V_MAP) ? field_fresh(error, "type") : NULL;
     const char *m = msg ? string_data(msg) : string_data(error);
-    const char *t = ty && ty->tag == V_STRING ? string_data(ty) : "Error";
+    const char *t = ty && tagof(ty) == V_STRING ? string_data(ty) : "Error";
     fprintf(stderr, "piskra: %s: %s\n", t, m);
     fflush(stderr);
-    if (msg && msg->rc >= 0) p_release(msg);
-    if (ty && ty->rc >= 0) p_release(ty);
+    if (msg) ref_or_release(msg);
+    if (ty) ref_or_release(ty);
 }
 PValue *p_call_top(PValue *fn, long argc, PValue **argv) {
     PValue *result = p_nil();
     PValue *error = NULL;
     if (!call_guarded(fn, argc, argv, &result, &error)) return result;
     report_error(error);
-    if (error && error->rc >= 0) p_release(error);
+    if (error) ref_or_release(error);
     fflush(NULL);
     exit(1);
 }
@@ -3408,7 +3705,7 @@ static void run_task_body(PTask *task) {
         task->failed = 1;
         task->error = error; /* owned by task, unregistered */
     } else {
-        task->result = result ? p_retain(result) : p_nil();
+        task->result = result ? ref_or_borrow(result) : p_nil();
     }
     task->finished = 1;
     Fiber *waiters = task->waiters;
@@ -3492,7 +3789,7 @@ static void *pool_worker_main(void *unused) {
         state.gcDisabled++;
         pop_to(0, 0); /* release job temporaries; the task holds its own refs */
         state.gcDisabled--;
-        if (state.flowValue) { p_release(state.flowValue); state.flowValue = NULL; }
+        if (state.flowValue) { ref_or_release(state.flowValue); state.flowValue = NULL; }
         state.flowKind = 0;
         state.excTop = NULL;
         __atomic_sub_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
@@ -3528,7 +3825,7 @@ static int pool_help_one(void) {
     savedExc = st->excTop;
     run_task_body(job);
     pop_to(savedLen, 0); /* release the helped job's temporaries */
-    if (st->flowValue) { p_release(st->flowValue); st->flowValue = NULL; }
+    if (st->flowValue) { ref_or_release(st->flowValue); st->flowValue = NULL; }
     st->flowKind = savedFlowKind;
     st->flowValue = savedFlow;
     st->excTop = savedExc;
@@ -3864,7 +4161,7 @@ static void fiber_trampoline(Fiber *f) {
         task->failed = 1;
         task->error = error; /* owned by task, unregistered */
     } else {
-        task->result = result ? p_retain(result) : p_nil();
+        task->result = result ? ref_or_borrow(result) : p_nil();
     }
     task->finished = 1;
     Fiber *waiters = task->waiters;
@@ -3952,7 +4249,7 @@ static void event_loop_stop(void) {
    and the fiber's ThreadState/stack keep its temporaries intact. */
 static PValue *fiber_await(PValue *value) {
     PValue *taskValue = p_deref(value);
-    if (!taskValue || taskValue->tag != V_TASK || !taskValue->as.task) {
+    if (!taskValue || tagof(taskValue) != V_TASK || !taskValue->as.task) {
         raise_error(P_ERR_TYPE, "await expects a task");
         return p_nil();
     }
@@ -3973,7 +4270,7 @@ static PValue *fiber_await(PValue *value) {
 static PValue *p_spawn_async(PValue *fnValue, long argc, PValue **argv) {
     p_locks_active = 1;
     PValue *fn = p_deref(fnValue);
-    if (!fn || fn->tag != V_FUNCTION || !fn->as.function.call) {
+    if (!fn || tagof(fn) != V_FUNCTION || !fn->as.function.call) {
         raise_error(P_ERR_TYPE, "spawn expects a function call");
         return p_nil();
     }
@@ -3981,12 +4278,12 @@ static PValue *p_spawn_async(PValue *fnValue, long argc, PValue **argv) {
     PValue **args = argc ? (PValue **)xmalloc((size_t)argc * sizeof(PValue *)) : NULL;
     for (long i = 0; i < argc; i++) {
         PValue *arg = argv ? p_deref(argv[i]) : p_nil();
-        args[i] = p_retain(arg);
+        args[i] = ref_or_borrow(arg);
     }
     PTask *task = (PTask *)xcalloc(1, sizeof(PTask));
     pthread_mutex_init(&task->mutex, NULL);
     pthread_cond_init(&task->completed, NULL);
-    task->function = p_retain(fn);
+    task->function = ref_or_borrow(fn);
     task->args = args;
     task->argc = argc;
     task->isAsync = 1;
@@ -4007,13 +4304,13 @@ static PValue *p_spawn_async(PValue *fnValue, long argc, PValue **argv) {
     if (refused) {
         fiber_state_unlink(&f->state);
         free(f);
-        p_release(task->function);
-        for (long i = 0; i < argc; i++) p_release(task->args[i]);
+        ref_or_release(task->function);
+        for (long i = 0; i < argc; i++) ref_or_release(task->args[i]);
         free(task->args);
         pthread_cond_destroy(&task->completed);
         pthread_mutex_destroy(&task->mutex);
         free(task);
-        p_release(handle);
+        ref_or_release(handle);
         raise_error(P_ERR_TYPE, refused == 2 ? "failed to create event loop" : "cannot spawn while shutting down");
         return p_nil();
     }
@@ -4026,7 +4323,7 @@ static PValue *p_spawn_async(PValue *fnValue, long argc, PValue **argv) {
 PValue *p_spawn(PValue *fnValue, long argc, PValue **argv, long parallel) {
     p_locks_active = 1;
     PValue *fn = p_deref(fnValue);
-    if (!fn || fn->tag != V_FUNCTION || !fn->as.function.call) {
+    if (!fn || tagof(fn) != V_FUNCTION || !fn->as.function.call) {
         raise_error(P_ERR_TYPE, "spawn expects a function call");
         return p_nil();
     }
@@ -4035,12 +4332,12 @@ PValue *p_spawn(PValue *fnValue, long argc, PValue **argv, long parallel) {
     PValue **args = argc ? (PValue **)xmalloc((size_t)argc * sizeof(PValue *)) : NULL;
     for (long i = 0; i < argc; i++) {
         PValue *arg = argv ? p_deref(argv[i]) : p_nil();
-        args[i] = p_retain(arg);
+        args[i] = ref_or_borrow(arg);
     }
     PTask *task = (PTask *)xcalloc(1, sizeof(PTask));
     pthread_mutex_init(&task->mutex, NULL);
     pthread_cond_init(&task->completed, NULL);
-    task->function = p_retain(fn);
+    task->function = ref_or_borrow(fn);
     task->args = args;
     task->argc = argc;
     task->parallel = !!parallel;
@@ -4073,8 +4370,8 @@ PValue *p_spawn(PValue *fnValue, long argc, PValue **argv, long parallel) {
             P_UNLOCK(taskMutex);
             if (status != 0) {
                 __atomic_sub_fetch(&activeTasks, 1, __ATOMIC_ACQ_REL);
-                p_release(task->function);
-                for (long i = 0; i < argc; i++) p_release(task->args[i]);
+                ref_or_release(task->function);
+                for (long i = 0; i < argc; i++) ref_or_release(task->args[i]);
                 free(task->args);
                 pthread_cond_destroy(&task->completed);
                 pthread_mutex_destroy(&task->mutex);
@@ -4141,32 +4438,32 @@ static PValue *await_finish(PTask *task) {
     PValue *result = task->result;
     PValue *error = task->error;
     PValue *held = NULL;
-    if (failed) held = error ? p_retain(error) : NULL;
+    if (failed) held = error ? ref_or_borrow(error) : NULL;
     pthread_mutex_unlock(&task->mutex);
     if (failed) {
         PValue *err;
-        if (held && held->tag == V_MAP) {
+        if (held && tagof(held) == V_MAP) {
             PValue *msg = field_fresh(held, "message");
             PValue *ty = field_fresh(held, "type");
             err = make_error_map_owned(msg, ty);
-            if (msg->rc >= 0) p_release(msg);
-            if (ty->rc >= 0) p_release(ty);
+            ref_or_release(msg);
+            ref_or_release(ty);
         } else {
             PValue *m = held ? to_string_fresh(held) : raw_string("task failed");
             err = make_error_map_owned(m, raw_string("Error"));
-            if (m->rc >= 0) p_release(m);
+            ref_or_release(m);
         }
-        if (held && held->rc >= 0) p_release(held);
+        if (held) ref_or_release(held);
         raise_value_owned(err);
         return p_nil();
     }
-    return own(p_retain(result ? result : p_nil()));
+    return own(ref_or_borrow(result ? result : p_nil()));
 }
 
 PValue *p_await(PValue *value) {
     if (currentFiber) return fiber_await(value);
     PValue *taskValue = p_deref(value);
-    if (!taskValue || taskValue->tag != V_TASK || !taskValue->as.task) {
+    if (!taskValue || tagof(taskValue) != V_TASK || !taskValue->as.task) {
         raise_error(P_ERR_TYPE, "await expects a task");
         return p_nil();
     }
@@ -4179,6 +4476,7 @@ PValue *p_await(PValue *value) {
 typedef struct MarkStack { PValue **values; size_t vlen, vcap; PEnv **envs; size_t elen, ecap; PCell **cells; size_t clen, ccap; } MarkStack;
 static void ms_value(MarkStack *ms, PValue *v) {
     if (!v) return;
+    if (p_value_is_tagged_int(v)) return;
     if (v->rc < 0) return;
     if (!value_is_gc(v)) return;
     if (v->gcMark) return;
@@ -4232,7 +4530,7 @@ static void gc_mark_all(MarkStack *ms) {
     while (ms->vlen || ms->elen || ms->clen) {
         while (ms->vlen) {
             PValue *v = ms->values[--ms->vlen];
-            switch (v->tag) {
+            switch (tagof(v)) {
                 case V_LIST:
                     if (!v->as.list.storageKind)
                         for (size_t i = 0; i < v->as.list.len; i++) ms_value(ms, v->as.list.items[i]);
@@ -4269,22 +4567,22 @@ static void gc_mark_all(MarkStack *ms) {
    freed) dead object. Incoming references from live objects cannot exist:
    marking would have reached anything a live object points at. */
 static void gc_sever_value(PValue *v) {
-    switch (v->tag) {
+    switch (tagof(v)) {
         case V_LIST:
             if (!v->as.list.storageKind && v->as.list.items) {
                 for (size_t i = 0; i < v->as.list.len; i++) {
                     PValue *item = v->as.list.items[i];
-                    if (item && !item->gcGone && item->rc >= 0) continue;
-                    if (item && (item->gcGone || item->rc < 0)) v->as.list.items[i] = NULL;
+                    if (item && !value_is_gone(item)) continue;
+                    if (item && value_is_gone(item)) v->as.list.items[i] = NULL;
                 }
             }
             break;
         case V_MAP: {
             for (Entry *e = v->as.map.first; e; e = e->next) {
-                if (e->keyValue && (e->keyValue->gcGone || e->keyValue->rc < 0)) e->keyValue = NULL;
-                if (e->value && (e->value->gcGone || e->value->rc < 0)) e->value = NULL;
+                if (e->keyValue && value_is_gone(e->keyValue)) e->keyValue = NULL;
+                if (e->value && value_is_gone(e->value)) e->value = NULL;
             }
-            if (v->as.map.viewEnv && (v->as.map.viewEnv->gcGone || v->as.map.viewEnv->rc < 0)) v->as.map.viewEnv = NULL;
+            if (v->as.map.viewEnv && value_is_gone((PValue *)v->as.map.viewEnv)) v->as.map.viewEnv = NULL;
             break;
         }
         case V_FUNCTION:
@@ -4312,11 +4610,12 @@ static void gc_sever_env(PEnv *env) {
     if (env->parent && (env->parent->gcGone || env->parent->rc < 0)) env->parent = NULL;
 }
 static void gc_sever_cell(PCell *cell) {
-    if (cell->value && (cell->value->gcGone || cell->value->rc < 0)) cell->value = NULL;
+    if (cell->value && value_is_gone(cell->value)) cell->value = NULL;
 }
 
 static void gc_collect(int all) {
     (void)all;
+    profile_add(&profGcRuns, 1);
     if (gcCollecting) return;
     if (p_locks_active && __atomic_load_n(&activeTasks, __ATOMIC_ACQUIRE) != 0) return; /* defer while workers run */
     gcCollecting = 1;
@@ -4418,8 +4717,9 @@ static PValue typeFunction = { .tag = V_STRING, .rc = -1, .as.string = { (char *
 static PValue typeTask = { .tag = V_STRING, .rc = -1, .as.string = { (char *)"task", 4, 5 } };
 static PValue typeModule = { .tag = V_STRING, .rc = -1, .as.string = { (char *)"Module", 6, 7 } };
 PValue *p_type_of(PValue *v) {
+    if (p_value_is_tagged_int(v)) return &typeNumber;
     v = p_deref(v);
-    switch (v ? v->tag : V_NIL) {
+    switch (v ? tagof(v) : V_NIL) {
         case V_INT: case V_FLOAT: return &typeNumber;
         case V_BOOL: return &typeBoolean;
         case V_STRING: return &typeString;
@@ -4433,9 +4733,10 @@ PValue *p_type_of(PValue *v) {
 }
 PValue *p_type_of_int(long long v) { (void)v; return &typeNumber; }
 int p_type_matches(PValue *v, const char *name) {
+    if (p_value_is_tagged_int(v)) return strcmp(name, "number") == 0;
     v = p_deref(v);
     if (!name) return 0;
-    switch (v ? v->tag : V_NIL) {
+    switch (v ? tagof(v) : V_NIL) {
         case V_INT: case V_FLOAT: return strcmp(name, "number") == 0;
         case V_BOOL: return strcmp(name, "boolean") == 0;
         case V_STRING: return strcmp(name, "string") == 0;
@@ -4452,21 +4753,21 @@ static void check_descriptor(PValue *value, const char *desc) {
     if (!desc || !strcmp(desc, "any") || !strcmp(desc, "Any") || !*desc) return;
     int ok = 1;
     if (!strcmp(desc, "Int") || !strcmp(desc, "int") || !strcmp(desc, "Integer")) {
-        ok = value && value->tag == V_INT;
+        ok = value && p_is_int(value);
     } else if (!strcmp(desc, "Float") || !strcmp(desc, "float") || !strcmp(desc, "Number") || !strcmp(desc, "number")) {
-        ok = value && (value->tag == V_INT || value->tag == V_FLOAT);
+        ok = value && (p_is_int(value) || tagof(value) == V_FLOAT);
     } else if (!strcmp(desc, "String") || !strcmp(desc, "string")) {
-        ok = value && value->tag == V_STRING;
+        ok = value && tagof(value) == V_STRING;
     } else if (!strcmp(desc, "Boolean") || !strcmp(desc, "Bool") || !strcmp(desc, "bool") || !strcmp(desc, "boolean")) {
-        ok = value && value->tag == V_BOOL;
+        ok = value && tagof(value) == V_BOOL;
     } else if (!strncmp(desc, "Array<", 6) || !strncmp(desc, "List<", 5) || !strcmp(desc, "List") || !strcmp(desc, "list")) {
-        ok = value && value->tag == V_LIST;
+        ok = value && tagof(value) == V_LIST;
     } else if (!strcmp(desc, "Map") || !strcmp(desc, "map") || !strncmp(desc, "Map<", 4)) {
-        ok = value && value->tag == V_MAP;
+        ok = value && tagof(value) == V_MAP;
     } else if (!strcmp(desc, "Module") || !strcmp(desc, "module")) {
-        ok = value && value->tag == V_MODULE;
+        ok = value && tagof(value) == V_MODULE;
     } else if (!strcmp(desc, "Function") || !strcmp(desc, "function") || !strncmp(desc, "function(", 9) || !strncmp(desc, "Function(", 9)) {
-        ok = value && value->tag == V_FUNCTION;
+        ok = value && tagof(value) == V_FUNCTION;
     } else {
         /* unknown/struct/named/nullable descriptors are accepted dynamically */
         return;
@@ -4487,24 +4788,24 @@ void p_check_type(PValue *value, const char *descriptor) { check_descriptor(p_de
    Globals-view maps are flagged but not descended into (their entries are
    live environment cells, not owned contents). */
 void p_freeze(PValue *value) {
-    if (!value || value->rc < 0) return; /* immortal singletons need no flag */
+    if (!value || p_value_is_tagged_int(value) || value->rc < 0) return; /* immortal singletons and SMIs need no flag */
     PValue **stack = NULL;
     size_t len = 0, cap = 0;
     if (len == cap) { cap = cap ? cap * 2 : 64; stack = (PValue **)xrealloc(stack, cap * sizeof(PValue *)); }
     stack[len++] = value;
     while (len) {
         PValue *v = stack[--len];
-        if (!v || v->rc < 0 || v->frozen) continue;
-        if (v->tag == V_REF) continue;
+        if (!v || p_value_is_tagged_int(v) || v->rc < 0 || v->frozen) continue;
+        if (tagof(v) == V_REF) continue;
         v->frozen = 1;
-        if (v->tag == V_LIST) {
+        if (tagof(v) == V_LIST) {
             if (!v->as.list.storageKind) {
                 for (size_t i = 0; i < v->as.list.len; i++) {
                     if (len == cap) { cap = cap ? cap * 2 : 64; stack = (PValue **)xrealloc(stack, cap * sizeof(PValue *)); }
                     stack[len++] = v->as.list.items[i];
                 }
             }
-        } else if (v->tag == V_MAP && !v->as.map.viewEnv) {
+        } else if (tagof(v) == V_MAP && !v->as.map.viewEnv) {
             for (Entry *e = v->as.map.first; e; e = e->next) {
                 if (len + 2 > cap) { cap = cap ? cap * 2 : 64; while (len + 2 > cap) cap *= 2; stack = (PValue **)xrealloc(stack, cap * sizeof(PValue *)); }
                 stack[len++] = e->keyValue;
@@ -4563,7 +4864,7 @@ static PValue *bi_input(PEnv *e, long n, PValue **a) {
     (void)e;
     if (n) {
         PValue *prompt = p_deref(a[0]);
-        if (prompt && prompt->tag == V_STRING) { fputs(prompt->as.string.data, stdout); fflush(stdout); }
+        if (prompt && tagof(prompt) == V_STRING) { fputs(prompt->as.string.data, stdout); fflush(stdout); }
     }
     /* Portable line reader (no getline dependency): growable buffer,
        stops at '\n' or EOF, strips one trailing '\r'. */
@@ -4609,7 +4910,7 @@ static PValue *bi_globals(PEnv *e, long n, PValue **a) { (void)n; (void)a; retur
 
 static PValue *require_list(PValue *v, const char *who) {
     v = p_deref(v);
-    if (!v || v->tag != V_LIST) {
+    if (!v || tagof(v) != V_LIST) {
         char msg[64]; snprintf(msg, sizeof msg, "%s expects a list", who);
         raise_error(P_ERR_TYPE, msg);
         return NULL;
@@ -4621,15 +4922,15 @@ static int pvalue_order(PValue *a, PValue *b) {
     a = p_deref(a); b = p_deref(b);
     if (!a) a = p_nil();
     if (!b) b = p_nil();
-    int an = a->tag == V_INT || a->tag == V_FLOAT;
-    int bn = b->tag == V_INT || b->tag == V_FLOAT;
+    int an = p_is_int(a) || tagof(a) == V_FLOAT;
+    int bn = p_is_int(b) || tagof(b) == V_FLOAT;
     if (an && bn) { double x = number(a), y = number(b); return x < y ? -1 : x > y ? 1 : 0; }
     if (an) return -1;
     if (bn) return 1;
-    if (a->tag == V_STRING && b->tag == V_STRING) return strcmp(a->as.string.data, b->as.string.data);
+    if (tagof(a) == V_STRING && tagof(b) == V_STRING) return strcmp(a->as.string.data, b->as.string.data);
     static const int rank[] = {0,1,1,2,3,4,5,6,7};
-    int ra = (a->tag >= 0 && a->tag <= V_REF) ? rank[a->tag] : 7;
-    int rb = (b->tag >= 0 && b->tag <= V_REF) ? rank[b->tag] : 7;
+    int ra = (tagof(a) >= 0 && tagof(a) <= V_REF) ? rank[tagof(a)] : 7;
+    int rb = (tagof(b) >= 0 && tagof(b) <= V_REF) ? rank[tagof(b)] : 7;
     return ra < rb ? -1 : ra > rb ? 1 : 0;
 }
 static void pswap_val(PValue **x, PValue **y) { PValue *t = *x; *x = *y; *y = t; }
@@ -4688,13 +4989,13 @@ static void list_append_all(PValue *out, PValue *src) {
     for (long long i = 0; i < n; i++) {
         PValue *item = iter_value_fresh(src, i);
         list_add_impl(out, item);
-        if (item->rc >= 0) p_release(item);
+        ref_or_release(item);
     }
 }
 static long long list_index_of(PValue *list, PValue *needle) {
     needle = p_deref(needle);
-                if (list->as.list.storageKind == P_LIST_INT && needle && needle->tag == V_INT) {
-        long long want = needle->as.integer, n = p_count(list);
+                if (list->as.list.storageKind == P_LIST_INT && needle && p_is_int(needle)) {
+        long long want = integer(needle), n = p_count(list);
         for (long long i = 0; i < n; i++) if (list_load_int(list, (size_t)i) == want) return i + 1;
         return 0;
     }
@@ -4702,7 +5003,7 @@ static long long list_index_of(PValue *list, PValue *needle) {
     for (long long i = 0; i < n; i++) {
         PValue *item = list_get_fresh(list, i + 1);
         int hit = equal(item, needle);
-        if (item->rc >= 0) p_release(item);
+        ref_or_release(item);
         if (hit) return i + 1;
     }
     return 0;
@@ -4721,9 +5022,9 @@ static PValue *bi_sort(PEnv *e, long n, PValue **a) {
         free(tmp);
     } else {
         PValue **tmp = len ? (PValue **)xmalloc((size_t)len * sizeof(PValue *)) : NULL;
-        for (long long i = 0; i < len; i++) tmp[i] = p_retain(iter_value_fresh(src, i)); /* temp owned refs */
+        for (long long i = 0; i < len; i++) tmp[i] = ref_or_borrow(iter_value_fresh(src, i)); /* temp owned refs */
         psort_values(tmp, (long)len);
-        for (long long i = 0; i < len; i++) { list_add_impl(out, tmp[i]); p_release(tmp[i]); }
+        for (long long i = 0; i < len; i++) { list_add_impl(out, tmp[i]); ref_or_release(tmp[i]); }
         free(tmp);
     }
     return own(out);
@@ -4737,7 +5038,7 @@ static PValue *bi_reverse(PEnv *e, long n, PValue **a) {
     for (long long i = len; i >= 1; i--) {
         PValue *item = list_get_fresh(src, i);
         list_add_impl(out, item);
-        if (item->rc >= 0) p_release(item);
+        ref_or_release(item);
     }
     return own(out);
 }
@@ -4754,7 +5055,7 @@ static PValue *bi_slice(PEnv *e, long n, PValue **a) {
     for (long long i = from; i <= to; i++) {
         PValue *item = list_get_fresh(src, i);
         list_add_impl(out, item);
-        if (item->rc >= 0) p_release(item);
+        ref_or_release(item);
     }
     return own(out);
 }
@@ -4762,8 +5063,8 @@ static PValue *bi_concat(PEnv *e, long n, PValue **a) {
     (void)e;
     if (n < 2) { raise_error(P_ERR_TYPE, "concat expects two lists or two strings"); return p_nil(); }
     PValue *x = p_deref(a[0]), *y = p_deref(a[1]);
-    if (x && x->tag == V_STRING && y && y->tag == V_STRING) return own(concat_impl(x, y));
-    if (x && x->tag == V_LIST && y && y->tag == V_LIST) {
+    if (x && tagof(x) == V_STRING && y && tagof(y) == V_STRING) return own(concat_impl(x, y));
+    if (x && tagof(x) == V_LIST && y && tagof(y) == V_LIST) {
         PValue *out = raw_list();
         list_append_all(out, x);
         list_append_all(out, y);
@@ -4776,14 +5077,14 @@ static PValue *bi_indexOf(PEnv *e, long n, PValue **a) {
     (void)e;
     if (n < 2) return p_nil();
     PValue *x = p_deref(a[0]);
-    if (x && x->tag == V_STRING) {
+    if (x && tagof(x) == V_STRING) {
         PValue *nd = to_string_fresh(a[1]);
         const char *hit = strstr(x->as.string.data, string_data(nd));
         PValue *r = hit ? own(raw_int((long long)(hit - x->as.string.data) + 1)) : p_nil();
-        if (nd->rc >= 0) p_release(nd);
+        ref_or_release(nd);
         return r;
     }
-    if (x && x->tag == V_LIST) {
+    if (x && tagof(x) == V_LIST) {
         long long idx = list_index_of(x, a[1]);
         return idx ? own(raw_int(idx)) : p_nil();
     }
@@ -4793,11 +5094,11 @@ static PValue *bi_has(PEnv *e, long n, PValue **a) {
     (void)e;
     if (n < 2) return p_bool(0);
     PValue *x = p_deref(a[0]);
-    if (x && x->tag == V_MAP) {
+    if (x && tagof(x) == V_MAP) {
         if (x->as.map.viewEnv) {
             PValue *k = to_string_fresh(a[1]);
             int found = env_find_any(x->as.map.viewEnv, string_data(k)) != NULL;
-            if (k->rc >= 0) p_release(k);
+            ref_or_release(k);
             return p_bool(found);
         }
         P_LOCK(valueMutex);
@@ -4805,7 +5106,7 @@ static PValue *bi_has(PEnv *e, long n, PValue **a) {
         P_UNLOCK(valueMutex);
         return p_bool(found);
     }
-    if (x && x->tag == V_LIST) return p_bool(list_index_of(x, a[1]) > 0);
+    if (x && tagof(x) == V_LIST) return p_bool(list_index_of(x, a[1]) > 0);
     return p_bool(0);
 }
 static PValue *bi_join(PEnv *e, long n, PValue **a) {
@@ -4820,10 +5121,10 @@ static PValue *bi_join(PEnv *e, long n, PValue **a) {
         PValue *v = iter_value_fresh(src, i);
         PValue *sv = to_string_fresh(v);
         string_append_raw(out, string_data(sv), string_size(sv));
-        if (sv->rc >= 0) p_release(sv);
-        if (v->rc >= 0) p_release(v);
+        ref_or_release(sv);
+        ref_or_release(v);
     }
-    if (sep->rc >= 0) p_release(sep);
+    ref_or_release(sep);
     return own(out);
 }
 static PValue *bi_map_fn(PEnv *e, long n, PValue **a) {
@@ -4841,7 +5142,7 @@ static PValue *bi_map_fn(PEnv *e, long n, PValue **a) {
         PValue *r = p_call(fn, 1, argv);
         list_add_impl(out, r);
         p_pop(m);
-        if (item->rc >= 0) p_release(item);
+        ref_or_release(item);
     }
     return own(out);
 }
@@ -4860,7 +5161,7 @@ static PValue *bi_filter(PEnv *e, long n, PValue **a) {
         int keep = p_truthy(p_call(fn, 1, argv));
         if (keep) list_add_impl(out, item);
         p_pop(m);
-        if (item->rc >= 0) p_release(item);
+        ref_or_release(item);
     }
     return own(out);
 }
@@ -4870,18 +5171,18 @@ static PValue *bi_reduce(PEnv *e, long n, PValue **a) {
     if (!src) return p_nil();
     if (n < 3) { raise_error(P_ERR_TYPE, "reduce expects a list, a function and an initial value"); return p_nil(); }
     PValue *fn = a[1];
-    PValue *acc = p_retain(p_deref(a[2])); /* owned, unregistered */
+    PValue *acc = ref_or_borrow(p_deref(a[2])); /* owned, unregistered */
     long long count = p_count(src);
     for (long long i = 0; i < count; i++) {
         PValue *item = iter_value_fresh(src, i);
         PValue *argv[2] = { acc, item };
         long m = p_mark();
         PValue *r = p_call(fn, 2, argv);
-        PValue *next = p_retain(r);
+        PValue *next = ref_or_borrow(r);
         p_pop(m);
-        if (acc->rc >= 0) p_release(acc);
+        ref_or_release(acc);
         acc = next;
-        if (item->rc >= 0) p_release(item);
+        ref_or_release(item);
     }
     return own(acc);
 }
@@ -4898,7 +5199,7 @@ static PValue *bi_any(PEnv *e, long n, PValue **a) {
         long m = p_mark();
         int truth = p_truthy(p_call(fn, 1, argv));
         p_pop(m);
-        if (item->rc >= 0) p_release(item);
+        ref_or_release(item);
         if (truth) return p_bool(1);
     }
     return p_bool(0);
@@ -4916,7 +5217,7 @@ static PValue *bi_all(PEnv *e, long n, PValue **a) {
         long m = p_mark();
         int truth = p_truthy(p_call(fn, 1, argv));
         p_pop(m);
-        if (item->rc >= 0) p_release(item);
+        ref_or_release(item);
         if (!truth) return p_bool(0);
     }
     return p_bool(1);
@@ -4936,12 +5237,12 @@ static PValue *bi_sum(PEnv *e, long n, PValue **a) {
     int seenFloat = 0;
     for (long long i = 0; i < len; i++) {
         PValue *v = list_get_fresh(src, i + 1);
-        if (!seenFloat && v && v->tag == V_INT) si += (unsigned long long)v->as.integer;
+        if (!seenFloat && v && p_is_int(v)) si += (unsigned long long)integer(v);
         else {
             if (!seenFloat) { seenFloat = 1; d = (double)(long long)si; }
             d += number(v);
         }
-        if (v->rc >= 0) p_release(v);
+        ref_or_release(v);
     }
     return seenFloat ? own(p_float(d)) : own(raw_int((long long)si));
 }
@@ -4949,63 +5250,63 @@ static PValue *bi_min(PEnv *e, long n, PValue **a) {
     (void)e;
     if (n < 1) return p_nil();
     PValue *first = p_deref(a[0]);
-    if (n == 1 && first && first->tag == V_LIST) {
+    if (n == 1 && first && tagof(first) == V_LIST) {
         long long count = p_count(first);
         if (count < 1) return p_nil();
         PValue *best = iter_value_fresh(first, 0);
         for (long long i = 1; i < count; i++) {
             PValue *v = iter_value_fresh(first, i);
-            if (pvalue_order(v, best) < 0) { if (best->rc >= 0) p_release(best); best = v; }
-            else if (v->rc >= 0) p_release(v);
+            if (pvalue_order(v, best) < 0) { ref_or_release(best); best = v; }
+            else ref_or_release(v);
         }
         return own(best);
     }
     PValue *best = p_deref(a[0]);
     for (long long i = 1; i < n; i++) if (pvalue_order(a[i], best) < 0) best = p_deref(a[i]);
-    return own(p_retain(best));
+    return own(ref_or_borrow(best));
 }
 static PValue *bi_max(PEnv *e, long n, PValue **a) {
     (void)e;
     if (n < 1) return p_nil();
     PValue *first = p_deref(a[0]);
-    if (n == 1 && first && first->tag == V_LIST) {
+    if (n == 1 && first && tagof(first) == V_LIST) {
         long long count = p_count(first);
         if (count < 1) return p_nil();
         PValue *best = iter_value_fresh(first, 0);
         for (long long i = 1; i < count; i++) {
             PValue *v = iter_value_fresh(first, i);
-            if (pvalue_order(v, best) > 0) { if (best->rc >= 0) p_release(best); best = v; }
-            else if (v->rc >= 0) p_release(v);
+            if (pvalue_order(v, best) > 0) { ref_or_release(best); best = v; }
+            else ref_or_release(v);
         }
         return own(best);
     }
     PValue *best = p_deref(a[0]);
     for (long long i = 1; i < n; i++) if (pvalue_order(a[i], best) > 0) best = p_deref(a[i]);
-    return own(p_retain(best));
+    return own(ref_or_borrow(best));
 }
 static PValue *bi_keys(PEnv *e, long n, PValue **a) {
     (void)e; (void)n;
     PValue *x = p_deref(a[0]);
-    if (!x || (x->tag != V_LIST && x->tag != V_MAP)) { raise_error(P_ERR_TYPE, "keys expects a list or map"); return p_nil(); }
+    if (!x || (tagof(x) != V_LIST && tagof(x) != V_MAP)) { raise_error(P_ERR_TYPE, "keys expects a list or map"); return p_nil(); }
     PValue *out = raw_list();
     long long count = p_count(x);
     for (long long i = 0; i < count; i++) {
         PValue *k = iter_key_fresh(x, i);
         list_add_impl(out, k);
-        if (k->rc >= 0) p_release(k);
+        ref_or_release(k);
     }
     return own(out);
 }
 static PValue *bi_values(PEnv *e, long n, PValue **a) {
     (void)e; (void)n;
     PValue *x = p_deref(a[0]);
-    if (!x || (x->tag != V_LIST && x->tag != V_MAP)) { raise_error(P_ERR_TYPE, "values expects a list or map"); return p_nil(); }
+    if (!x || (tagof(x) != V_LIST && tagof(x) != V_MAP)) { raise_error(P_ERR_TYPE, "values expects a list or map"); return p_nil(); }
     PValue *out = raw_list();
     long long count = p_count(x);
     for (long long i = 0; i < count; i++) {
         PValue *v = iter_value_fresh(x, i);
         list_add_impl(out, v);
-        if (v->rc >= 0) p_release(v);
+        ref_or_release(v);
     }
     return own(out);
 }
@@ -5013,7 +5314,7 @@ static PValue *bi_delete(PEnv *e, long n, PValue **a) {
     (void)e;
     if (n < 2) { raise_error(P_ERR_TYPE, "delete expects a map and a key"); return p_nil(); }
     PValue *m = p_deref(a[0]);
-    if (!m || m->tag != V_MAP) { raise_error(P_ERR_TYPE, "delete expects a map"); return p_nil(); }
+    if (!m || tagof(m) != V_MAP) { raise_error(P_ERR_TYPE, "delete expects a map"); return p_nil(); }
     if (m->as.map.viewEnv) { raise_error(P_ERR_TYPE, "cannot delete from the globals view"); return p_nil(); }
     check_not_frozen(m);
     PValue *key = p_deref(a[1]);
@@ -5023,7 +5324,7 @@ static PValue *bi_merge(PEnv *e, long n, PValue **a) {
     (void)e;
     if (n < 2) { raise_error(P_ERR_TYPE, "merge expects two maps"); return p_nil(); }
     PValue *x = p_deref(a[0]), *y = p_deref(a[1]);
-    if (!x || x->tag != V_MAP || !y || y->tag != V_MAP) { raise_error(P_ERR_TYPE, "merge expects two maps"); return p_nil(); }
+    if (!x || tagof(x) != V_MAP || !y || tagof(y) != V_MAP) { raise_error(P_ERR_TYPE, "merge expects two maps"); return p_nil(); }
     PValue *out = raw_map();
     for (int which = 0; which < 2; which++) {
         PValue *m = which == 0 ? x : y;
@@ -5032,8 +5333,8 @@ static PValue *bi_merge(PEnv *e, long n, PValue **a) {
             PValue *k = iter_key_fresh(m, i);
             PValue *v = iter_value_fresh(m, i);
             map_set_value(out, k, v);
-            if (k->rc >= 0) p_release(k);
-            if (v->rc >= 0) p_release(v);
+            ref_or_release(k);
+            ref_or_release(v);
         }
     }
     return own(out);
@@ -5043,31 +5344,31 @@ static PValue *bi_get(PEnv *e, long n, PValue **a) {
     if (n < 2) { raise_error(P_ERR_TYPE, "get expects a container and a key"); return p_nil(); }
     PValue *c = p_deref(a[0]), *k = p_deref(a[1]);
     PValue *dflt = n > 2 ? p_deref(a[2]) : p_nil();
-    if (c && c->tag == V_MAP) {
+    if (c && tagof(c) == V_MAP) {
         if (c->as.map.viewEnv) {
             PValue *ks = to_string_fresh(k);
             EnvEntry *hit = env_find_any(c->as.map.viewEnv, string_data(ks));
-            PValue *r = hit ? own(p_retain(cell_get_borrowed(hit->cell))) : own(p_retain(dflt));
-            if (ks->rc >= 0) p_release(ks);
+            PValue *r = hit ? own(ref_or_borrow(cell_get_borrowed(hit->cell))) : own(ref_or_borrow(dflt));
+            ref_or_release(ks);
             return r;
         }
         P_LOCK(valueMutex);
         Entry *hit = map_find_key(c, k);
-        PValue *r = hit ? p_retain(hit->value) : p_retain(dflt);
+        PValue *r = hit ? ref_or_borrow(hit->value) : ref_or_borrow(dflt);
         P_UNLOCK(valueMutex);
         return own(r);
     }
-    if (c && c->tag == V_LIST) {
+    if (c && tagof(c) == V_LIST) {
         long long idx = integer(k), len = p_count(c);
         if (idx >= 1 && idx <= len) return own(list_get_fresh(c, idx));
-        return own(p_retain(dflt));
+        return own(ref_or_borrow(dflt));
     }
-    if (c && c->tag == V_STRING) {
+    if (c && tagof(c) == V_STRING) {
         long long idx = integer(k), len = string_size(c);
         if (idx >= 1 && idx <= len) return own(string_from_range(c->as.string.data + idx - 1, 1));
-        return own(p_retain(dflt));
+        return own(ref_or_borrow(dflt));
     }
-    return own(p_retain(dflt));
+    return own(ref_or_borrow(dflt));
 }
 static PValue *bi_split(PEnv *e, long n, PValue **a) {
     (void)e;
@@ -5080,7 +5381,7 @@ static PValue *bi_split(PEnv *e, long n, PValue **a) {
         for (const char *p = s; *p; p++) {
             PValue *ch = string_from_range(p, 1);
             list_add_impl(out, ch);
-            if (ch->rc >= 0) p_release(ch);
+            ref_or_release(ch);
         }
     } else {
         size_t seplen = strlen(sep);
@@ -5090,17 +5391,17 @@ static PValue *bi_split(PEnv *e, long n, PValue **a) {
             if (!hit) {
                 PValue *tail = raw_string(p);
                 list_add_impl(out, tail);
-                if (tail->rc >= 0) p_release(tail);
+                ref_or_release(tail);
                 break;
             }
             PValue *part = string_from_range(p, (size_t)(hit - p));
             list_add_impl(out, part);
-            if (part->rc >= 0) p_release(part);
+            ref_or_release(part);
             p = hit + seplen;
         }
     }
-    if (sv->rc >= 0) p_release(sv);
-    if (sepv->rc >= 0) p_release(sepv);
+    ref_or_release(sv);
+    ref_or_release(sepv);
     return own(out);
 }
 static int is_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
@@ -5113,7 +5414,7 @@ static PValue *bi_trim(PEnv *e, long n, PValue **a) {
     while (start < end && is_space(s[start])) start++;
     while (end > start && is_space(s[end - 1])) end--;
     PValue *r = string_from_range(s + start, (size_t)(end - start));
-    if (sv->rc >= 0) p_release(sv);
+    ref_or_release(sv);
     return own(r);
 }
 static PValue *bi_replace(PEnv *e, long n, PValue **a) {
@@ -5136,9 +5437,9 @@ static PValue *bi_replace(PEnv *e, long n, PValue **a) {
             p = hit + fromlen;
         }
     }
-    if (sv->rc >= 0) p_release(sv);
-    if (fv->rc >= 0) p_release(fv);
-    if (tv->rc >= 0) p_release(tv);
+    ref_or_release(sv);
+    ref_or_release(fv);
+    ref_or_release(tv);
     return own(out);
 }
 static PValue *bi_startsWith(PEnv *e, long n, PValue **a) {
@@ -5147,8 +5448,8 @@ static PValue *bi_startsWith(PEnv *e, long n, PValue **a) {
     PValue *sv = to_string_fresh(a[0]), *pv = to_string_fresh(a[1]);
     size_t sl = (size_t)string_size(sv), pl = (size_t)string_size(pv);
     int ok = sl >= pl && memcmp(string_data(sv), string_data(pv), pl) == 0;
-    if (sv->rc >= 0) p_release(sv);
-    if (pv->rc >= 0) p_release(pv);
+    ref_or_release(sv);
+    ref_or_release(pv);
     return p_bool(ok);
 }
 static PValue *bi_endsWith(PEnv *e, long n, PValue **a) {
@@ -5157,8 +5458,8 @@ static PValue *bi_endsWith(PEnv *e, long n, PValue **a) {
     PValue *sv = to_string_fresh(a[0]), *pv = to_string_fresh(a[1]);
     size_t sl = (size_t)string_size(sv), pl = (size_t)string_size(pv);
     int ok = sl >= pl && memcmp(string_data(sv) + (sl - pl), string_data(pv), pl) == 0;
-    if (sv->rc >= 0) p_release(sv);
-    if (pv->rc >= 0) p_release(pv);
+    ref_or_release(sv);
+    ref_or_release(pv);
     return p_bool(ok);
 }
 static PValue *bi_case(PEnv *e, long n, PValue **a, int upper) {
@@ -5171,7 +5472,7 @@ static PValue *bi_case(PEnv *e, long n, PValue **a, int upper) {
         if (upper && c >= 'a' && c <= 'z') out->as.string.data[i] = (char)(c - 32);
         if (!upper && c >= 'A' && c <= 'Z') out->as.string.data[i] = (char)(c + 32);
     }
-    if (sv->rc >= 0) p_release(sv);
+    ref_or_release(sv);
     return own(out);
 }
 static PValue *bi_toLower(PEnv *e, long n, PValue **a) { return bi_case(e, n, a, 0); }
@@ -5185,14 +5486,14 @@ static PValue *bi_repeat(PEnv *e, long n, PValue **a) {
     PValue *out = raw_string_len("", 0);
     if (times > 0 && len) {
         if ((unsigned long long)len * (unsigned long long)times > (unsigned long long)LONG_MAX - 1) {
-            if (sv->rc >= 0) p_release(sv);
+            ref_or_release(sv);
             raise_error(P_ERR_MEMORY, "repeat result too large");
             return p_nil();
         }
         string_reserve(out, (long)(len * times));
         for (long long i = 0; i < times; i++) string_append_raw(out, string_data(sv), len);
     }
-    if (sv->rc >= 0) p_release(sv);
+    ref_or_release(sv);
     return own(out);
 }
 static PValue *bi_substring(PEnv *e, long n, PValue **a) {
@@ -5205,7 +5506,7 @@ static PValue *bi_substring(PEnv *e, long n, PValue **a) {
     if (from < 1) from = 1;
     if (to > len) to = len;
     PValue *r = from <= to ? string_from_range(string_data(sv) + from - 1, (size_t)(to - from + 1)) : raw_string_len("", 0);
-    if (sv->rc >= 0) p_release(sv);
+    ref_or_release(sv);
     return own(r);
 }
 static PValue *bi_ord(PEnv *e, long n, PValue **a) {
@@ -5215,7 +5516,7 @@ static PValue *bi_ord(PEnv *e, long n, PValue **a) {
     long long len = string_size(sv);
     long long idx = n > 1 ? integer(p_deref(a[1])) : 1;
     PValue *r = (idx >= 1 && idx <= len) ? own(raw_int((unsigned char)string_data(sv)[idx - 1])) : p_nil();
-    if (sv->rc >= 0) p_release(sv);
+    ref_or_release(sv);
     return r;
 }
 static PValue *bi_chr(PEnv *e, long n, PValue **a) {
@@ -5230,9 +5531,9 @@ static PValue *bi_abs(PEnv *e, long n, PValue **a) {
     (void)e;
     if (n < 1) { raise_error(P_ERR_TYPE, "abs expects a number"); return p_nil(); }
     PValue *v = p_deref(a[0]);
-    if (v && v->tag == V_INT) {
-        long long x = v->as.integer;
-        if (x >= 0) return own(p_retain(v));
+    if (v && p_is_int(v)) {
+        long long x = integer(v);
+        if (x >= 0) return own(ref_or_borrow(v));
         return own(raw_int((long long)(0ULL - (unsigned long long)x)));
     }
     return own(p_float(fabs(number(v))));
@@ -5241,7 +5542,7 @@ static PValue *bi_floor(PEnv *e, long n, PValue **a) {
     (void)e;
     if (n < 1) { raise_error(P_ERR_TYPE, "floor expects a number"); return p_nil(); }
     PValue *v = p_deref(a[0]);
-    if (v && v->tag == V_INT) return own(p_retain(v));
+    if (v && p_is_int(v)) return own(ref_or_borrow(v));
     double d = number(v);
     if (!isfinite(d) || fabs(d) >= 9.2e18) return own(p_float(d));
     return own(raw_int((long long)floor(d)));
@@ -5250,7 +5551,7 @@ static PValue *bi_ceil(PEnv *e, long n, PValue **a) {
     (void)e;
     if (n < 1) { raise_error(P_ERR_TYPE, "ceil expects a number"); return p_nil(); }
     PValue *v = p_deref(a[0]);
-    if (v && v->tag == V_INT) return own(p_retain(v));
+    if (v && p_is_int(v)) return own(ref_or_borrow(v));
     double d = number(v);
     if (!isfinite(d) || fabs(d) >= 9.2e18) return own(p_float(d));
     return own(raw_int((long long)ceil(d)));
@@ -5259,7 +5560,7 @@ static PValue *bi_round(PEnv *e, long n, PValue **a) {
     (void)e;
     if (n < 1) { raise_error(P_ERR_TYPE, "round expects a number"); return p_nil(); }
     PValue *v = p_deref(a[0]);
-    if (v && v->tag == V_INT) return own(p_retain(v));
+    if (v && p_is_int(v)) return own(ref_or_borrow(v));
     double d = number(v);
     if (!isfinite(d) || fabs(d) >= 9.2e18) return own(p_float(d));
     return own(raw_int((long long)round(d)));
@@ -5279,7 +5580,7 @@ static PValue *bi_pow(PEnv *e, long n, PValue **a) {
 static void install(PEnv *env, const char *name, PFunction fn, long params, const char *refFlags) {
     PValue *f = raw_function(fn, env, refFlags, params, 0);
     p_env_define(env, name, f);
-    p_release(f);
+    ref_or_release(f);
 }
 PValue *p_memory_stats(void) {
     gcAllocSinceCollect = 0;
@@ -5290,11 +5591,11 @@ PValue *p_memory_stats(void) {
     long envs = 0;
     for (PEnv *e = gcEnvs; e; e = e->gcNext) envs++;
     PValue *tmp;
-    tmp = raw_int(values); map_set_string(m, "liveObjects", tmp); p_release(tmp);
-    tmp = raw_int(envs); map_set_string(m, "liveEnvironments", tmp); p_release(tmp);
-    tmp = raw_int(gcCollections); map_set_string(m, "collections", tmp); p_release(tmp);
-    tmp = raw_int(gcCollectedValues); map_set_string(m, "collectedObjects", tmp); p_release(tmp);
-    tmp = raw_int(gcCollectedEnvs); map_set_string(m, "collectedEnvironments", tmp); p_release(tmp);
+    tmp = raw_int(values); map_set_string(m, "liveObjects", tmp); ref_or_release(tmp);
+    tmp = raw_int(envs); map_set_string(m, "liveEnvironments", tmp); ref_or_release(tmp);
+    tmp = raw_int(gcCollections); map_set_string(m, "collections", tmp); ref_or_release(tmp);
+    tmp = raw_int(gcCollectedValues); map_set_string(m, "collectedObjects", tmp); ref_or_release(tmp);
+    tmp = raw_int(gcCollectedEnvs); map_set_string(m, "collectedEnvironments", tmp); ref_or_release(tmp);
     return own(m);
 }
 static PValue *bi_memoryStats(PEnv *e, long n, PValue **a) { (void)e; (void)n; (void)a; return p_memory_stats(); }
@@ -5369,15 +5670,15 @@ void p_extension_register(const char *name, PValue *function) {
     P_LOCK(extensionMutex);
     for (Extension *e = extensions; e; e = e->next) {
         if (!strcmp(e->name, name)) {
-            p_release(e->function);
-            e->function = p_retain(function);
+            ref_or_release(e->function);
+            e->function = ref_or_borrow(function);
             P_UNLOCK(extensionMutex);
             return;
         }
     }
     Extension *e = (Extension *)xmalloc(sizeof(Extension));
     e->name = copy_cstr(name);
-    e->function = p_retain(function);
+    e->function = ref_or_borrow(function);
     e->next = extensions;
     extensions = e;
     P_UNLOCK(extensionMutex);
@@ -5388,7 +5689,7 @@ PValue *p_extension_call(PValue *receiverRef, const char *name, long argc, PValu
     for (Extension *e = extensions; e; e = e->next) {
         if (!strcmp(e->name, name)) { function = e->function; break; }
     }
-    PValue *fn = function ? p_retain(function) : NULL;
+    PValue *fn = function ? ref_or_borrow(function) : NULL;
     P_UNLOCK(extensionMutex);
     if (!fn) { raise_error(P_ERR_TYPE, "unknown extension method"); return p_nil(); }
     own(fn);
@@ -5401,39 +5702,96 @@ PValue *p_extension_call(PValue *receiverRef, const char *name, long argc, PValu
 
 /* ============================ inline caches ============================ */
 PValue *p_ic_index(PValue *obj, const char *key, MapIC *ic) {
-    if (obj && obj->tag == V_MAP && !obj->as.map.viewEnv) {
+
+    profile_add(&profCallIcIndex, 1);
+    profile_add(&profICIndex, 1);
+    if (obj && tagof(obj) == V_MAP && !obj->as.map.viewEnv) {
+        if (obj->as.map.shape) {
+            /* Shape-keyed fast path: the cached (shape, slot) pair is valid
+               across every record of the same shape, so the per-row cost
+               collapses to one pointer compare instead of a key scan. This
+               mirrors the inlined assembly fast path: a lock-free borrowed
+               read retained via p_own_borrowed (no valueMutex taken). */
+            if (ic->shape == obj->as.map.shape && ic->slot >= 0) {
+                Entry *e = obj->as.map.slots[ic->slot];
+                if (e) return p_own_borrowed(e->value);
+            }
+            P_LOCK(valueMutex);
+            Shape *s = obj->as.map.shape;
+            long slot = shape_slot(s, key);
+            if (slot >= 0) {
+                ic->shape = s; ic->slot = slot;
+                ic->map = obj; ic->entry = obj->as.map.slots[slot]; ic->gen = obj->as.map.gen;
+                PValue *v = ic->entry ? ref_or_borrow(ic->entry->value) : NULL;
+                P_UNLOCK(valueMutex);
+                if (!v) { PValue *bk = own(raw_string(key ? key : "")); PValue *r = index_fresh(obj, bk); return own(r); }
+                return own(v);
+            }
+            /* key absent from this shape: fall back to generic scan */
+            ic->shape = NULL; ic->slot = -1;
+            Entry *e = map_find_string(obj, key);
+            ic->map = obj; ic->entry = e; ic->gen = obj->as.map.gen;
+            PValue *v = e ? ref_or_borrow(e->value) : NULL;
+            P_UNLOCK(valueMutex);
+            if (!v) { PValue *bk = own(raw_string(key ? key : "")); PValue *r = index_fresh(obj, bk); return own(r); }
+            return own(v);
+        }
+        /* Generic (unshaped) map: original per-map inline cache. */
         P_LOCK(valueMutex);
         if (ic->map == obj && ic->entry && ic->gen == obj->as.map.gen) {
-            PValue *v = p_retain(ic->entry->value);
+            PValue *v = ref_or_borrow(ic->entry->value);
             P_UNLOCK(valueMutex);
             return own(v);
         }
         Entry *e = map_find_string(obj, key);
+        ic->shape = NULL; ic->slot = -1;
         ic->map = obj; ic->entry = e; ic->gen = obj->as.map.gen;
-        PValue *v = e ? p_retain(e->value) : NULL;
+        PValue *v = e ? ref_or_borrow(e->value) : NULL;
         P_UNLOCK(valueMutex);
-        if (!v) {
-            /* Misses go through the generic path so metatable hooks
-               (onIndex) and registrars apply. */
-            PValue *bk = own(raw_string(key ? key : ""));
-            PValue *r = index_fresh(obj, bk);
-            return own(r);
-        }
+        if (!v) { PValue *bk = own(raw_string(key ? key : "")); PValue *r = index_fresh(obj, bk); return own(r); }
         return own(v);
     }
     return p_index_string(obj, key);
 }
 PValue *p_ic_field(PValue *obj, const char *key, MapIC *ic) {
-    if (obj && obj->tag == V_MAP && !obj->as.map.viewEnv && strcmp(key, "count")) {
+
+    profile_add(&profCallIcField, 1);
+    profile_add(&profICField, 1);
+    if (obj && tagof(obj) == V_MAP && !obj->as.map.viewEnv && strcmp(key, "count")) {
+        if (obj->as.map.shape) {
+            if (ic->shape == obj->as.map.shape && ic->slot >= 0) {
+                Entry *e = obj->as.map.slots[ic->slot];
+                if (e) return p_own_borrowed(e->value);
+            }
+            P_LOCK(valueMutex);
+            Shape *s = obj->as.map.shape;
+            long slot = shape_slot(s, key);
+            if (slot >= 0) {
+                ic->shape = s; ic->slot = slot;
+                ic->map = obj; ic->entry = obj->as.map.slots[slot]; ic->gen = obj->as.map.gen;
+                PValue *v = ic->entry ? ref_or_borrow(ic->entry->value) : NULL;
+                P_UNLOCK(valueMutex);
+                if (!v) return own(field_fresh(obj, key));
+                return own(v);
+            }
+            ic->shape = NULL; ic->slot = -1;
+            Entry *e = map_find_string(obj, key);
+            ic->map = obj; ic->entry = e; ic->gen = obj->as.map.gen;
+            PValue *v = e ? ref_or_borrow(e->value) : NULL;
+            P_UNLOCK(valueMutex);
+            if (!v) return own(field_fresh(obj, key));
+            return own(v);
+        }
         P_LOCK(valueMutex);
         if (ic->map == obj && ic->entry && ic->gen == obj->as.map.gen) {
-            PValue *v = p_retain(ic->entry->value);
+            PValue *v = ref_or_borrow(ic->entry->value);
             P_UNLOCK(valueMutex);
             return own(v);
         }
         Entry *e = map_find_string(obj, key);
+        ic->shape = NULL; ic->slot = -1;
         ic->map = obj; ic->entry = e; ic->gen = obj->as.map.gen;
-        PValue *v = e ? p_retain(e->value) : NULL;
+        PValue *v = e ? ref_or_borrow(e->value) : NULL;
         P_UNLOCK(valueMutex);
         if (!v) return own(field_fresh(obj, key));
         return own(v);
@@ -5591,6 +5949,165 @@ static PValue *bi_math_atan2(PEnv *e, long n, PValue **a) {
     return own(p_float(atan2(number(p_deref(a[0])), number(p_deref(a[1])))));
 }
 
+/* ============================ time module ============================ */
+/* A small, dependency-free wall/monotonic clock and calendar helper, available
+   without importing `raw`. Mirrors the convenience of `raw.os` time functions
+   but is always linked into the runtime. */
+
+static double time_wall(void) {
+#if defined(_WIN32)
+    FILETIME ft; GetSystemTimeAsFileTime(&ft);
+    unsigned long long t = ((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    const unsigned long long epochDelta = 116444736000000000ULL; /* 100-ns between 1601 and 1970 */
+    if (t < epochDelta) return 0.0;
+    return (double)(t - epochDelta) / 1e7;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+#endif
+}
+
+static double time_mono(void) {
+#if defined(_WIN32)
+    LARGE_INTEGER c, f;
+    if (!QueryPerformanceFrequency(&f) || f.QuadPart == 0) return 0.0;
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)f.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+#endif
+}
+
+/* If a numeric argument is present use it as the epoch (seconds); otherwise
+   fall back to the current wall-clock time. */
+static double time_opt_epoch(PValue **a, long n) {
+    if (n > 0) {
+        PValue *v = p_deref(a[0]);
+        if (v && (tagof(v) == V_INT || tagof(v) == V_FLOAT)) return number(v);
+    }
+    return time_wall();
+}
+
+static PValue *bi_time_now(PEnv *e, long n, PValue **a) {
+    (void)e; (void)n; (void)a;
+    return p_float(time_wall());
+}
+static PValue *bi_time_mono(PEnv *e, long n, PValue **a) {
+    (void)e; (void)n; (void)a;
+    return p_float(time_mono());
+}
+/* time.sleep reuses the global wait() implementation (handles fibers too). */
+static PValue *bi_time_utc(PEnv *e, long n, PValue **a) {
+    (void)e;
+    double epoch = time_opt_epoch(a, n);
+    time_t t = (time_t)epoch;
+    struct tm tmv;
+#if defined(_WIN32)
+    gmtime_s(&tmv, &t);
+#else
+    gmtime_r(&t, &tmv);
+#endif
+    PValue *map = p_map();
+    p_index_set_string(map, "year", p_int((long long)tmv.tm_year + 1900));
+    p_index_set_string(map, "month", p_int((long long)tmv.tm_mon + 1));
+    p_index_set_string(map, "day", p_int((long long)tmv.tm_mday));
+    p_index_set_string(map, "hour", p_int((long long)tmv.tm_hour));
+    p_index_set_string(map, "minute", p_int((long long)tmv.tm_min));
+    p_index_set_string(map, "second", p_int((long long)tmv.tm_sec));
+    p_index_set_string(map, "wday", p_int((long long)tmv.tm_wday));   /* 0 = Sunday */
+    p_index_set_string(map, "yday", p_int((long long)tmv.tm_yday));   /* 0-based */
+    return map;
+}
+static PValue *bi_time_local(PEnv *e, long n, PValue **a) {
+    (void)e;
+    double epoch = time_opt_epoch(a, n);
+    time_t t = (time_t)epoch;
+    struct tm tmv;
+#if defined(_WIN32)
+    localtime_s(&tmv, &t);
+#else
+    localtime_r(&t, &tmv);
+#endif
+    PValue *map = p_map();
+    p_index_set_string(map, "year", p_int((long long)tmv.tm_year + 1900));
+    p_index_set_string(map, "month", p_int((long long)tmv.tm_mon + 1));
+    p_index_set_string(map, "day", p_int((long long)tmv.tm_mday));
+    p_index_set_string(map, "hour", p_int((long long)tmv.tm_hour));
+    p_index_set_string(map, "minute", p_int((long long)tmv.tm_min));
+    p_index_set_string(map, "second", p_int((long long)tmv.tm_sec));
+    p_index_set_string(map, "wday", p_int((long long)tmv.tm_wday));
+    p_index_set_string(map, "yday", p_int((long long)tmv.tm_yday));
+    return map;
+}
+static PValue *bi_time_dateString(PEnv *e, long n, PValue **a) {
+    (void)e;
+    double epoch = time_opt_epoch(a, n);
+    time_t t = (time_t)epoch;
+    struct tm tmv;
+#if defined(_WIN32)
+    localtime_s(&tmv, &t);
+#else
+    localtime_r(&t, &tmv);
+#endif
+    char buf[64];
+    size_t r = strftime(buf, sizeof buf, "%Y-%m-%d %H:%M:%S", &tmv);
+    return p_string_len(buf, (long)r);
+}
+static PValue *bi_time_format(PEnv *e, long n, PValue **a) {
+    (void)e;
+    if (n < 1) { raise_error(P_ERR_TYPE, "time.format: expects (format[, epoch])"); return p_nil(); }
+    PValue *f = p_deref(a[0]);
+    if (!f || tagof(f) != V_STRING) { raise_error(P_ERR_TYPE, "time.format: format must be a string"); return p_nil(); }
+    double epoch = time_wall();
+    if (n > 1) { PValue *v = p_deref(a[1]); if (v && (tagof(v) == V_INT || tagof(v) == V_FLOAT)) epoch = number(v); }
+    time_t t = (time_t)epoch;
+    struct tm tmv;
+#if defined(_WIN32)
+    localtime_s(&tmv, &t);
+#else
+    localtime_r(&t, &tmv);
+#endif
+    char buf[256];
+    size_t r = strftime(buf, sizeof buf, string_data(f), &tmv);
+    if (r == 0) { raise_error(P_ERR_TYPE, "time.format: format produced no output (empty or too large)"); return p_nil(); }
+    return p_string_len(buf, (long)r);
+}
+static PValue *bi_time_parse(PEnv *e, long n, PValue **a) {
+    (void)e;
+    if (n < 1) { raise_error(P_ERR_TYPE, "time.parse: expects a date string"); return p_nil(); }
+    PValue *sv = p_deref(a[0]);
+    if (!sv || tagof(sv) != V_STRING) { raise_error(P_ERR_TYPE, "time.parse: expects a date string"); return p_nil(); }
+    const char *p = string_data(sv);
+    struct tm tmv;
+    memset(&tmv, 0, sizeof tmv);
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
+    if (sscanf(p, "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &s) >= 3 ||
+        sscanf(p, "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &s) >= 3) {
+        tmv.tm_year = y - 1900; tmv.tm_mon = mo - 1; tmv.tm_mday = d;
+        tmv.tm_hour = h; tmv.tm_min = mi; tmv.tm_sec = s; tmv.tm_isdst = -1;
+        time_t t = mktime(&tmv);
+        if (t == (time_t)-1) { raise_error(P_ERR_TYPE, "time.parse: invalid date"); return p_nil(); }
+        return p_float((double)t);
+    }
+    raise_error(P_ERR_TYPE, "time.parse: expected 'YYYY-MM-DD[ HH:MM:SS]'");
+    return p_nil();
+}
+static PValue *builtin_time_init(PEnv *env, long argc, PValue **argv) {
+    (void)argc; (void)argv;
+    install(env, "now", bi_time_now, 0, "");
+    install(env, "monotonic", bi_time_mono, 0, "");
+    install(env, "sleep", bi_wait, 1, "");
+    install(env, "utc", bi_time_utc, 0, "");
+    install(env, "local", bi_time_local, 0, "");
+    install(env, "format", bi_time_format, 1, "");
+    install(env, "dateString", bi_time_dateString, 0, "");
+    install(env, "parse", bi_time_parse, 1, "");
+    return p_nil();
+}
+
 static PValue *builtin_math_init(PEnv *env, long argc, PValue **argv) {
     (void)argc; (void)argv;
     p_env_define(env, "PI", p_float(3.14159265358979323846));
@@ -5637,7 +6154,7 @@ static ModuleEntry *module_find(const char *key) {
 }
 
 static const char *module_display_name(PValue *v) {
-    if (!v || v->tag != V_MODULE || !v->as.module.exports) return "";
+    if (!v || tagof(v) != V_MODULE || !v->as.module.exports) return "";
     for (ModuleEntry *e = moduleList; e; e = e->next)
         if (e->exportsEnv == v->as.module.exports) return e->display;
     return "";
@@ -5645,7 +6162,7 @@ static const char *module_display_name(PValue *v) {
 
 static PValue *module_find_borrowed(PValue *c, const char *key) {
     EnvEntry *e;
-    if (!c || c->tag != V_MODULE || !key) return NULL;
+    if (!c || tagof(c) != V_MODULE || !key) return NULL;
     e = env_find_local(c->as.module.exports, key);
     return e ? cell_get_borrowed(e->cell) : NULL;
 }
@@ -5654,7 +6171,7 @@ static PValue *module_no_export(PValue *c, const char *key) {
     char buf[1024];
     const char *disp = module_display_name(c);
     snprintf(buf, sizeof buf, "module '%s' has no export '%s'", disp, key ? key : "?");
-    if (c && c->tag == V_MODULE && c->as.module.exports) {
+    if (c && tagof(c) == V_MODULE && c->as.module.exports) {
         long total = 0;
         size_t len = strlen(buf);
         const char *sep = " (exports: ";
@@ -5679,13 +6196,13 @@ static PValue *module_no_export(PValue *c, const char *key) {
 
 static PValue *module_get_fresh(PValue *c, const char *key) {
     PValue *v = module_find_borrowed(c, key);
-    if (v) return p_retain(v);
+    if (v) return ref_or_borrow(v);
     return module_no_export(c, key);
 }
 
 static void module_set(PValue *c, const char *key, PValue *value) {
     (void)value;
-    if (!c || c->tag != V_MODULE || !key) return;
+    if (!c || tagof(c) != V_MODULE || !key) return;
     /* Namespaces are read-only views: assigning through one would rewrite
        the exporting module's bindings (including its consts) behind its
        back. The exporter itself writes via its own environment cells. */
@@ -5750,8 +6267,8 @@ static PValue *module_load(ModuleEntry *entry, int guarded) {
     long mark;
     P_LOCK(moduleMutex); /* recursive: nested requires re-enter on this thread */
     PValue *closure, *result = NULL;
-    if (entry->state == 2) { PValue *r = p_retain(entry->initResult ? entry->initResult : p_nil()); P_UNLOCK(moduleMutex); return r; }
-    if (entry->state == 1) { P_UNLOCK(moduleMutex); return p_retain(p_nil()); } /* cycle: init in progress */
+    if (entry->state == 2) { PValue *r = ref_or_borrow(entry->initResult ? entry->initResult : p_nil()); P_UNLOCK(moduleMutex); return r; }
+    if (entry->state == 1) { P_UNLOCK(moduleMutex); return ref_or_borrow(p_nil()); } /* cycle: init in progress */
     /* Everything created here lands on this thread's resource stack; the
        registry keeps its own retains and the pop releases the temporaries
        (exactly one release per registered reference). */
@@ -5801,7 +6318,7 @@ static PValue *module_load(ModuleEntry *entry, int guarded) {
         PValue *error = NULL;
         if (call_guarded(closure, 0, NULL, &result, &error)) {
             report_error(error);
-            if (error && error->rc >= 0) p_release(error);
+            if (error) ref_or_release(error);
             fflush(NULL);
             exit(1);
         }
@@ -5816,10 +6333,10 @@ static PValue *module_load(ModuleEntry *entry, int guarded) {
         }
         if (!result) result = p_nil();
     }
-    entry->initResult = p_retain(result);
+    entry->initResult = ref_or_borrow(result);
     entry->state = 2;
     p_pop(mark);
-    { PValue *loaded = p_retain(entry->initResult); P_UNLOCK(moduleMutex); return loaded; }
+    { PValue *loaded = ref_or_borrow(entry->initResult); P_UNLOCK(moduleMutex); return loaded; }
 }
 
 static ModuleEntry *module_lookup_or_raise(const char *key) {
@@ -5873,8 +6390,8 @@ void p_module_register_shared(const char *key, const char *display, const char *
 PValue *p_require(const char *key) {
     ModuleEntry *entry = module_lookup_or_raise(key);
     PValue *result = module_load(entry, 0);
-    if (result && result->rc >= 0) p_release(result);
-    return own(p_retain(entry->value));
+    if (result) ref_or_release(result);
+    return own(ref_or_borrow(entry->value));
 }
 
 PValue *p_module_run(const char *key) {
@@ -5884,7 +6401,7 @@ PValue *p_module_run(const char *key) {
 
 void p_module_bind(PValue *module, const char *origName, PEnv *env, const char *alias) {
     PCell *cell;
-    if (!module || module->tag != V_MODULE) {
+    if (!module || tagof(module) != V_MODULE) {
         raise_error(P_ERR_TYPE, "import expects a module value");
         return;
     }
@@ -5898,7 +6415,7 @@ void p_module_bind(PValue *module, const char *origName, PEnv *env, const char *
    exports environment (same shared cell: live binding, cycle-safe). */
 void p_module_reexport(PValue *module, const char *origName, PEnv *exportsEnv, const char *alias) {
     PCell *cell;
-    if (!module || module->tag != V_MODULE || !exportsEnv || !alias) {
+    if (!module || tagof(module) != V_MODULE || !exportsEnv || !alias) {
         raise_error(P_ERR_TYPE, "re-export expects a module value");
         return;
     }
@@ -5922,8 +6439,8 @@ static void modules_shutdown(void) {
     while (moduleList) {
         ModuleEntry *e = moduleList;
         moduleList = e->next;
-        if (e->value && e->value->rc >= 0) p_release(e->value);
-        if (e->initResult && e->initResult->rc >= 0) p_release(e->initResult);
+        if (e->value && e->value->rc >= 0) ref_or_release(e->value);
+        if (e->initResult && e->initResult->rc >= 0) ref_or_release(e->initResult);
         if (e->moduleEnv) release_env_impl(e->moduleEnv);
         if (e->exportsEnv) release_env_impl(e->exportsEnv);
         free(e->key);
@@ -5947,10 +6464,10 @@ void p_shutdown(void) {
         join_task(task);
         pthread_cond_destroy(&task->completed);
         pthread_mutex_destroy(&task->mutex);
-        if (task->function) p_release(task->function);
-        if (task->result) p_release(task->result);
-        if (task->error) p_release(task->error);
-        for (long i = 0; i < task->argc; i++) if (task->args[i]) p_release(task->args[i]);
+        if (task->function) ref_or_release(task->function);
+        if (task->result) ref_or_release(task->result);
+        if (task->error) ref_or_release(task->error);
+        for (long i = 0; i < task->argc; i++) if (task->args[i]) ref_or_release(task->args[i]);
         free(task->args);
         free(task);
         task = next;
@@ -5962,7 +6479,7 @@ void p_shutdown(void) {
     event_loop_stop();
     for (Extension *ex = extensions; ex; ex = ex->next) {
         free(ex->name);
-        if (ex->function) p_release(ex->function);
+        if (ex->function) ref_or_release(ex->function);
     }
     Extension *ex = extensions;
     while (ex) { Extension *nx = ex->next; free(ex); ex = nx; }
@@ -5970,7 +6487,7 @@ void p_shutdown(void) {
     ThreadState *st = t_state;
     if (st) {
         pop_to(0, 0);
-        if (st->flowValue) { p_release(st->flowValue); st->flowValue = NULL; }
+        if (st->flowValue) { ref_or_release(st->flowValue); st->flowValue = NULL; }
         st->flowKind = 0;
     }
     modules_shutdown();
@@ -5981,9 +6498,47 @@ void p_shutdown(void) {
     slabs_free_orphans();
     shuttingDown = 0;
     if (runtimeProfileEnabled) {
-        fprintf(stderr, "Piskra runtime profile: alloc_calls=%llu requested_bytes=%llu retains=%llu releases=%llu\n",
+        fprintf(stderr, "Piskra runtime profile:\n");
+        fprintf(stderr, "  alloc_calls=%llu requested_bytes=%llu retains=%llu releases=%llu\n",
                 __atomic_load_n(&profAllocCalls, __ATOMIC_RELAXED),
                 __atomic_load_n(&profAllocBytes, __ATOMIC_RELAXED),
+                __atomic_load_n(&profRetains, __ATOMIC_RELAXED),
+                __atomic_load_n(&profReleases, __ATOMIC_RELAXED));
+        fprintf(stderr, "  ops: add=%llu sub=%llu mul=%llu div=%llu mod=%llu neg=%llu\n",
+                __atomic_load_n(&profOpAdd, __ATOMIC_RELAXED),
+                __atomic_load_n(&profOpSub, __ATOMIC_RELAXED),
+                __atomic_load_n(&profOpMul, __ATOMIC_RELAXED),
+                __atomic_load_n(&profOpDiv, __ATOMIC_RELAXED),
+                __atomic_load_n(&profOpMod, __ATOMIC_RELAXED),
+                __atomic_load_n(&profOpNeg, __ATOMIC_RELAXED));
+        fprintf(stderr, "  map: find_key=%llu find_string=%llu ic_index=%llu ic_field=%llu\n",
+                __atomic_load_n(&profMapFindKey, __ATOMIC_RELAXED),
+                __atomic_load_n(&profMapFindString, __ATOMIC_RELAXED),
+                __atomic_load_n(&profICIndex, __ATOMIC_RELAXED),
+                __atomic_load_n(&profICField, __ATOMIC_RELAXED));
+        fprintf(stderr, "  strhash: compute=%llu hit=%llu\n",
+                __atomic_load_n(&profHashStrCompute, __ATOMIC_RELAXED),
+                __atomic_load_n(&profHashStrHit, __ATOMIC_RELAXED));
+        fprintf(stderr, "  string: concat=%llu compare=%llu   gc: runs=%llu collected_values=%ld\n",
+                __atomic_load_n(&profStrConcat, __ATOMIC_RELAXED),
+                __atomic_load_n(&profStrCmp, __ATOMIC_RELAXED),
+                __atomic_load_n(&profGcRuns, __ATOMIC_RELAXED),
+                gcCollectedValues);
+        fprintf(stderr, "  calls: env_store=%llu ic_index=%llu ic_field=%llu index=%llu index_int=%llu index_str=%llu field=%llu index_set=%llu index_set_int=%llu index_set_str=%llu concat=%llu\n",
+                __atomic_load_n(&profCallEnvStore, __ATOMIC_RELAXED),
+                __atomic_load_n(&profCallIcIndex, __ATOMIC_RELAXED),
+                __atomic_load_n(&profCallIcField, __ATOMIC_RELAXED),
+                __atomic_load_n(&profCallIndex, __ATOMIC_RELAXED),
+                __atomic_load_n(&profCallIndexInt, __ATOMIC_RELAXED),
+                __atomic_load_n(&profCallIndexStr, __ATOMIC_RELAXED),
+                __atomic_load_n(&profCallField, __ATOMIC_RELAXED),
+                __atomic_load_n(&profCallIndexSet, __ATOMIC_RELAXED),
+                __atomic_load_n(&profCallIndexSetInt, __ATOMIC_RELAXED),
+                __atomic_load_n(&profCallIndexSetStr, __ATOMIC_RELAXED),
+                __atomic_load_n(&profCallConcat, __ATOMIC_RELAXED));
+        fprintf(stderr, "  real (non-SMI) retains=%llu releases=%llu   [of %llu/%llu total calls]\n",
+                __atomic_load_n(&profRetainsReal, __ATOMIC_RELAXED),
+                __atomic_load_n(&profReleasesReal, __ATOMIC_RELAXED),
                 __atomic_load_n(&profRetains, __ATOMIC_RELAXED),
                 __atomic_load_n(&profReleases, __ATOMIC_RELAXED));
     }
@@ -6034,6 +6589,12 @@ extern void piskra_register_json_builtin(void);
 #ifdef PISKRA_REQUESTS_MODULE
 extern void piskra_register_requests_builtin(void);
 #endif
+#ifdef PISKRA_CRYPTO_MODULE
+extern void piskra_register_crypto_builtin(void);
+#endif
+#ifdef PISKRA_REGEX_MODULE
+extern void piskra_register_regex_builtin(void);
+#endif
 void p_init(void) {
     if (initRegistered) return;
     init_recursive_mutex(&valueMutex);
@@ -6042,6 +6603,8 @@ void p_init(void) {
     init_recursive_mutex(&moduleMutex);
     p_module_register("math", "math", builtin_math_init,
                       "PI,E,TAU,sqrt,pow,abs,floor,ceil,round,sin,cos,tan,asin,acos,atan,atan2,exp,log,log10,min,max,random,randomseed", 1);
+    p_module_register("time", "time", builtin_time_init,
+                      "now,monotonic,sleep,utc,local,format,dateString,parse", 1);
 #ifdef PISKRA_RAW_MEMORY
     /* The C++ `raw` module (runtime/raw_memory.cpp) is linked in by the
        driver only when the program imports "raw". */
@@ -6055,6 +6618,12 @@ void p_init(void) {
 #endif
 #ifdef PISKRA_REQUESTS_MODULE
     piskra_register_requests_builtin();
+#endif
+#ifdef PISKRA_CRYPTO_MODULE
+    piskra_register_crypto_builtin();
+#endif
+#ifdef PISKRA_REGEX_MODULE
+    piskra_register_regex_builtin();
 #endif
     const char *profile = getenv("PISKRA_PROFILE_RUNTIME");
     runtimeProfileEnabled = profile && profile[0] && strcmp(profile, "0") != 0;

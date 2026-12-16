@@ -319,8 +319,8 @@ PValue *bi_mkdir(PEnv *, long n, PValue **a) {
     bool recursive = false;
     if (n > 1) {
         PValue *v = deref(a[1]);
-        recursive = v && v->tag == V_BOOL && v->as.boolean;
-        if (!recursive && v && v->tag == V_INT) recursive = v->as.integer != 0;
+        recursive = v && tagof(v) == V_BOOL && v->as.boolean;
+        if (!recursive && v && p_is_int(v)) recursive = p_as_int(v) != 0;
     }
     if (recursive) return p_bool(mkdirP(path) ? 1 : 0);
     return p_bool(mkdirOne(path) ? 1 : 0);

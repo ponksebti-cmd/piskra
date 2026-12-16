@@ -519,10 +519,13 @@ struct BuiltinModuleInfo {
 
 static const BuiltinModuleInfo kBuiltinModules[] = {
     {"math", "PI,E,TAU,sqrt,pow,abs,floor,ceil,round,sin,cos,tan,asin,acos,atan,atan2,exp,log,log10,min,max,random,randomseed"},
+    {"time", "now,monotonic,sleep,utc,local,format,dateString,parse"},
     {"raw", "memory,os,fs,ffi,net,sync"},
     {"fs", "readFile,writeFile,appendFile,readLines,writeLines,readJson,writeJson,open,exists,isDir,isFile,stat,size,list,cwd,chdir,home,mkdir,removeFile,removeDir,removeAll,move,rename,copy,tempDir,tempFile,join,basename,dirname,ext,norm,abs,SEEK_SET,SEEK_CUR,SEEK_END"},
     {"json", "parse,stringify,validate,minify,pretty,typeOf,isObject,isArray"},
-    {"requests", "request,get,post,put,patch,delete,head,options,session"},
+    {"requests", "request,get,post,put,patch,delete,head,options,session,raw,connect,poolStats,poolDrain"},
+    {"crypto", "hexEncode,hexDecode,base64Encode,base64Decode,base64UrlEncode,base64UrlDecode,hash,md5,sha1,sha224,sha256,sha384,sha512,sha3_256,sha3_512,blake2b,blake2s,hmac,pbkdf2,newHash,aesGcmEncrypt,aesGcmDecrypt,aesCbcEncrypt,aesCbcDecrypt,aesCtrEncrypt,aesCtrDecrypt,randomBytes,randomInt,uuid4,constantTimeCompare"},
+    {"regex", "compile,escape,match,search,find,findall,finditer,split,replace"},
 };
 
 const BuiltinModuleInfo* findBuiltinModule(const std::string& name) {
@@ -780,14 +783,18 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
     bool wantFs = false;
     bool wantJson = false;
     bool wantRequests = false;
+    bool wantCrypto = false;
+    bool wantRegex = false;
     for (const auto& mi : modules) {
         if (mi.builtin && mi.key == "raw") wantRaw = true;
         if (mi.builtin && mi.key == "fs") wantFs = true;
         if (mi.builtin && mi.key == "json") wantJson = true;
         if (mi.builtin && mi.key == "requests") wantRequests = true;
+        if (mi.builtin && mi.key == "crypto") wantCrypto = true;
+        if (mi.builtin && mi.key == "regex") wantRegex = true;
     }
     bool wantJsonCore = wantJson || wantRequests;
-    bool wantCxx = wantRaw || wantFs || wantJsonCore;
+    bool wantCxx = wantRaw || wantFs || wantJsonCore || wantCrypto || wantRegex;
     if (wantCxx) {
         std::ostringstream log;
         static const char *rawSources[] = {"raw_memory", "raw_os", "raw_fs", "raw_sync", "raw_net", "raw_ffi"};
@@ -832,6 +839,29 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
                 return failWith("failed to compile built-in requests module\n" + log.str());
             extraObjects.push_back(reqObj);
             cleanup.push_back(reqObj);
+            // Low-level, dependency-free HTTP/1.1 engine that requests builds on.
+            std::string hlObj = "piskra_http_lib.o";
+            std::string hlCmd = shellQuote(cxxCompiler()) + " -O3 -DNDEBUG -c " + shellQuote(runtimeDir + "/http_lib.cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(hlObj);
+            if (runCommand(hlCmd, log) != 0)
+                return failWith("failed to compile low-level http library\n" + log.str());
+            extraObjects.push_back(hlObj);
+            cleanup.push_back(hlObj);
+        }
+        if (wantCrypto) {
+            std::string co = "piskra_crypto_module.o";
+            std::string ccmd = shellQuote(cxxCompiler()) + " -O3 -DNDEBUG -c " + shellQuote(runtimeDir + "/crypto_module.cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(co);
+            if (runCommand(ccmd, log) != 0)
+                return failWith("failed to compile built-in crypto module\n" + log.str());
+            extraObjects.push_back(co);
+            cleanup.push_back(co);
+        }
+        if (wantRegex) {
+            std::string ro = "piskra_regex_module.o";
+            std::string rcmd = shellQuote(cxxCompiler()) + " -O3 -DNDEBUG -c " + shellQuote(runtimeDir + "/regex_module.cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(ro);
+            if (runCommand(rcmd, log) != 0)
+                return failWith("failed to compile built-in regex module\n" + log.str());
+            extraObjects.push_back(ro);
+            cleanup.push_back(ro);
         }
         // The final link runs under c++ (for raw_memory.o), which would
         // compile piskra_dynamic.c as C++; precompile it as C instead.
@@ -841,6 +871,8 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
         if (wantFs) builtinDefs += " -DPISKRA_FS_MODULE";
         if (wantJson) builtinDefs += " -DPISKRA_JSON_MODULE";
         if (wantRequests) builtinDefs += " -DPISKRA_REQUESTS_MODULE";
+        if (wantCrypto) builtinDefs += " -DPISKRA_CRYPTO_MODULE";
+        if (wantRegex) builtinDefs += " -DPISKRA_REGEX_MODULE";
         std::string cmd2 = shellQuote(cCompiler()) + " -O2" + builtinDefs + " -c " + shellQuote(runtimeC) + " -o " + shellQuote(runtimeObj);
         if (runCommand(cmd2, log) != 0)
             return failWith("failed to compile runtime for raw module\n" + log.str());

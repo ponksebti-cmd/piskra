@@ -1,0 +1,78 @@
+import crypto from "crypto"
+
+def check(name, got, want) {
+    if got == want {
+        print(name + " OK")
+    } else {
+        print(name + " FAIL")
+        print("  got  =" + got)
+        print("  want =" + want)
+    }
+}
+
+-- Hashes (known test vectors)
+check("sha256 abc", crypto.sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+check("sha256 empty", crypto.sha256(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+check("sha224 abc", crypto.sha224("abc"), "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7")
+check("sha1 abc", crypto.sha1("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d")
+check("md5 abc", crypto.md5("abc"), "900150983cd24fb0d6963f7d28e17f72")
+check("sha512 abc", crypto.sha512("abc"), "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
+check("sha384 abc", crypto.sha384("abc"), "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7")
+check("sha3_256 abc", crypto.sha3_256("abc"), "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532")
+check("sha3_256 empty", crypto.sha3_256(""), "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a")
+check("sha3_512 abc", crypto.sha3_512("abc"), "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0")
+check("sha3_256 hello world", crypto.sha3_256("hello world"), "644bcc7e564373040999aac89e7622f3ca71fba1d972fd94a31c3bfbf24e3938")
+check("blake2b hello world", crypto.blake2b("hello world"), "021ced8799296ceca557832ab941a50b4a11f83478cf141f51f933f653ab9fbcc05a037cddbed06e309bf334942c4e58cdf1a46e237911ccd7fcf9787cbc7fd0")
+check("blake2s hello world", crypto.blake2s("hello world"), "9aec6806794561107e594b1f6a8a6b0c92a0cba9acf5e5e93cca06f781813b0b")
+check("blake2b abc", crypto.blake2b("abc"), "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923")
+check("blake2s abc", crypto.blake2s("abc"), "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982")
+
+-- Unified hash() dispatcher
+check("hash sha256", crypto.hash("sha256", "abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+-- HMAC (key="key", message from RFC 4231 example)
+check("hmac sha256", crypto.hmac("sha256", "key", "The quick brown fox jumps over the lazy dog"), "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8")
+
+-- PBKDF2-HMAC-SHA1 (RFC 6070 vectors)
+check("pbkdf2 sha1/1", crypto.pbkdf2("sha1", "password", "salt", 1), "0c60c80f961f0e71f3a9b524af6012062fe037a6")
+check("pbkdf2 sha1/2", crypto.pbkdf2("sha1", "password", "salt", 2), "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957")
+check("pbkdf2 sha1/4096", crypto.pbkdf2("sha1", "password", "salt", 4096), "4b007901b765489abead49d926f721d065a429c1")
+
+-- base64 / hex round-trips
+check("b64 enc", crypto.base64Encode("hello"), "aGVsbG8=")
+check("b64 dec", crypto.base64Decode("aGVsbG8="), "hello")
+check("hex enc", crypto.hexEncode("hi"), "6869")
+check("hex dec", crypto.hexDecode("6869"), "hi")
+
+-- AES-CBC NIST FIPS-197 vector (AES-128). The API applies PKCS7 padding, so a
+-- 16-byte block-aligned plaintext yields two ciphertext blocks; the first block
+-- (7649abac8119b246cee98e9b12e9197d) is exactly the official NIST test vector.
+cbcPt = crypto.hexDecode("6bc1bee22e409f96e93d7e117393172a")
+cbcCt = crypto.aesCbcEncrypt("2b7e151628aed2a6abf7158809cf4f3c", cbcPt, "000102030405060708090a0b0c0d0e0f")
+check("aes-cbc", cbcCt, "7649abac8119b246cee98e9b12e9197d8964e0b149c10b7b682e6e39aaeb731c")
+check("aes-cbc roundtrip", crypto.aesCbcDecrypt("2b7e151628aed2a6abf7158809cf4f3c", cbcCt, "000102030405060708090a0b0c0d0e0f"), cbcPt)
+
+-- AES-GCM authenticated round-trip
+g = crypto.aesGcmEncrypt("000102030405060708090a0b0c0d0e0f", "hello world")
+check("aes-gcm", crypto.aesGcmDecrypt("000102030405060708090a0b0c0d0e0f", g.ciphertext, g.tag, g.nonce), "hello world")
+-- wrong key must fail authentication
+bad = false
+try { crypto.aesGcmDecrypt("ff0102030405060708090a0b0c0d0e0f", g.ciphertext, g.tag, g.nonce) } catch e { bad = true }
+check("aes-gcm rejects bad key", bad, true)
+
+-- AES-CTR (symmetric) round-trip with fixed IV
+iv = "00000000000000000000000000000000"
+ct = crypto.aesCtrEncrypt("000102030405060708090a0b0c0d0e0f", "hello world", iv)
+pt = crypto.aesCtrDecrypt("000102030405060708090a0b0c0d0e0f", ct, iv)
+check("aes-ctr", pt, "hello world")
+
+-- Streaming newHash
+h = crypto.newHash("sha256")
+h.update("ab")
+h.update("c")
+check("newHash sha256", h.hexdigest(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+-- UUID format + constant-time compare
+print("uuid=" + crypto.uuid4())
+print("cts same=" + crypto.constantTimeCompare("secret", "secret"))
+print("cts diff=" + crypto.constantTimeCompare("secret", "other"))

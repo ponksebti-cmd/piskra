@@ -400,7 +400,7 @@ PValue *bi_close(PEnv *, long n, PValue **a) {
 PValue *bi_setNonBlocking(PEnv *, long n, PValue **a) {
     sock_t s = sockArg(a, n, 0, "setNonBlocking");
     PValue *v = n > 1 ? deref(a[1]) : nullptr;
-    bool on = v && ((v->tag == V_BOOL && v->as.boolean) || (v->tag == V_INT && v->as.integer != 0));
+    bool on = v && ((tagof(v) == V_BOOL && v->as.boolean) || (p_is_int(v) && p_as_int(v) != 0));
 #if RAW_WINDOWS
     u_long mode = on ? 1 : 0;
     if (ioctlsocket(s, FIONBIO, &mode) != 0)

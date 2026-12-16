@@ -379,15 +379,15 @@ bool toStorage(PValue *value, int kind, unsigned char *dst, std::vector<char *> 
     switch (kind) {
         case AK_VOID: return true;
         case AK_BOOL: {
-            if (v->tag == V_BOOL) { unsigned char b = v->as.boolean ? 1 : 0; std::memcpy(dst, &b, 1); return true; }
-            if (v->tag == V_INT) { unsigned char b = v->as.integer != 0 ? 1 : 0; std::memcpy(dst, &b, 1); return true; }
+            if (tagof(v) == V_BOOL) { unsigned char b = v->as.boolean ? 1 : 0; std::memcpy(dst, &b, 1); return true; }
+            if (p_is_int(v)) { unsigned char b = p_as_int(v) != 0 ? 1 : 0; std::memcpy(dst, &b, 1); return true; }
             return false;
         }
         case AK_I8: case AK_U8: case AK_I16: case AK_U16:
         case AK_I32: case AK_U32: case AK_I64: case AK_U64: {
             long long iv;
-            if (v->tag == V_INT) iv = v->as.integer;
-            else if (v->tag == V_BOOL) iv = v->as.boolean ? 1 : 0;
+            if (p_is_int(v)) iv = p_as_int(v);
+            else if (tagof(v) == V_BOOL) iv = v->as.boolean ? 1 : 0;
             else return false;
             switch (kind) {
                 case AK_I8: { int8_t x = (int8_t)iv; std::memcpy(dst, &x, 1); break; }
@@ -403,8 +403,8 @@ bool toStorage(PValue *value, int kind, unsigned char *dst, std::vector<char *> 
         }
         case AK_F32: case AK_F64: {
             double d;
-            if (v->tag == V_INT) d = (double)v->as.integer;
-            else if (v->tag == V_FLOAT) d = v->as.real;
+            if (p_is_int(v)) d = (double)p_as_int(v);
+            else if (tagof(v) == V_FLOAT) d = v->as.real;
             else return false;
             if (kind == AK_F32) { float f = (float)d; std::memcpy(dst, &f, 4); }
             else std::memcpy(dst, &d, 8);
@@ -412,9 +412,9 @@ bool toStorage(PValue *value, int kind, unsigned char *dst, std::vector<char *> 
         }
         case AK_PTR: {
             intptr_t p = 0;
-            if (v->tag == V_INT) p = (intptr_t)v->as.integer;
-            else if (v->tag == V_NIL) p = 0;
-            else if (v->tag == V_STRING) {
+            if (p_is_int(v)) p = (intptr_t)p_as_int(v);
+            else if (tagof(v) == V_NIL) p = 0;
+            else if (tagof(v) == V_STRING) {
                 char *copy = arenaCopy(v, arena);
                 if (!copy) return false;
                 p = (intptr_t)copy;
@@ -424,12 +424,12 @@ bool toStorage(PValue *value, int kind, unsigned char *dst, std::vector<char *> 
         }
         case AK_STR: {
             intptr_t p = 0;
-            if (v->tag == V_STRING) {
+            if (tagof(v) == V_STRING) {
                 char *copy = arenaCopy(v, arena);
                 if (!copy) return false;
                 p = (intptr_t)copy;
-            } else if (v->tag == V_INT) p = (intptr_t)v->as.integer;
-            else if (v->tag == V_NIL) p = 0;
+            } else if (p_is_int(v)) p = (intptr_t)p_as_int(v);
+            else if (tagof(v) == V_NIL) p = 0;
             else return false;
             std::memcpy(dst, &p, sizeof(p));
             return true;
@@ -466,7 +466,7 @@ PValue *fromStorage(const void *src, int kind) {
 int inferVariadic(PValue *value) {
     PValue *v = deref(value);
     if (!v) return -1;
-    switch (v->tag) {
+    switch (tagof(v)) {
         case V_INT: return AK_I64;
         case V_FLOAT: return AK_F64;
         case V_STRING: return AK_STR;
@@ -549,7 +549,7 @@ PValue *bi_cbInvoke(PEnv *env, long, PValue **) {
     PValue *nv = p_env_get(env, "nargs");
     long nargs = 0;
     PValue *nd = deref(nv);
-    if (nd && nd->tag == V_INT) nargs = (long)nd->as.integer;
+    if (nd && p_is_int(nd)) nargs = (long)p_as_int(nd);
     PValue **argv = (PValue **)std::malloc(sizeof(PValue *) * (size_t)(nargs > 0 ? nargs : 1));
     char nm[24];
     for (long i = 0; i < nargs; i++) {
@@ -563,16 +563,16 @@ PValue *bi_cbInvoke(PEnv *env, long, PValue **) {
 
 std::string errorMessageOf(PValue *err) {
     PValue *d = deref(err);
-    if (d && d->tag == V_MAP) {
+    if (d && tagof(d) == V_MAP) {
         long mark = p_mark();
         PValue *mv = p_index(d, p_string("message"));
         PValue *md = deref(mv);
         std::string s;
-        if (md && md->tag == V_STRING) s.assign(md->as.string.data, (size_t)md->as.string.len);
+        if (md && tagof(md) == V_STRING) s.assign(md->as.string.data, (size_t)md->as.string.len);
         p_pop(mark);
         if (!s.empty()) return s;
     }
-    if (d && d->tag == V_STRING) return std::string(d->as.string.data, (size_t)d->as.string.len);
+    if (d && tagof(d) == V_STRING) return std::string(d->as.string.data, (size_t)d->as.string.len);
     return "exception in callback";
 }
 
@@ -614,7 +614,7 @@ void cbHandler(void *cif_, void *ret, void **args, void *userdata) {
     {
         PValue *ev = p_env_get(cap, "cbError");
         PValue *ed = deref(ev);
-        if (ed && ed->tag == V_STRING) {
+        if (ed && tagof(ed) == V_STRING) {
             failed = true;
             msg.assign(ed->as.string.data, (size_t)ed->as.string.len);
         }
@@ -708,15 +708,15 @@ PValue *bi_bound(PEnv *env, long n, PValue **a) {
     std::string sig, name = "call";
     {
         PValue *d = deref(p_env_get(env, "addr"));
-        if (d && d->tag == V_INT) addr = d->as.integer;
+        if (d && p_is_int(d)) addr = p_as_int(d);
     }
     {
         PValue *d = deref(p_env_get(env, "sig"));
-        if (d && d->tag == V_STRING) sig.assign(d->as.string.data, (size_t)d->as.string.len);
+        if (d && tagof(d) == V_STRING) sig.assign(d->as.string.data, (size_t)d->as.string.len);
     }
     {
         PValue *d = deref(p_env_get(env, "name"));
-        if (d && d->tag == V_STRING) name.assign(d->as.string.data, (size_t)d->as.string.len);
+        if (d && tagof(d) == V_STRING) name.assign(d->as.string.data, (size_t)d->as.string.len);
     }
     return invokeCall(addr, sig, name.c_str(), a, n);
 }
@@ -783,7 +783,7 @@ PValue *bi_callback(PEnv *, long n, PValue **a) {
     if (!rawi::strArg(a, n, 0, &d, &len) || n < 2)
         rawi::fail(P_ERR_TYPE, "raw.ffi.callback: expects (signature, function)");
     PValue *fn = deref(a[1]);
-    if (!fn || fn->tag != V_FUNCTION)
+    if (!fn || tagof(fn) != V_FUNCTION)
         rawi::fail(P_ERR_TYPE, "raw.ffi.callback: expects (signature, function)");
     std::string sigText(d, len);
     std::string perr;

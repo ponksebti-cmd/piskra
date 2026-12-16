@@ -15,16 +15,16 @@ using rawi::deref;
 
 bool getText(PValue *v, std::string &s) {
     v = deref(v);
-    if (!v || v->tag != V_STRING) return false;
+    if (!v || tagof(v) != V_STRING) return false;
     s.assign(v->as.string.data, (size_t)v->as.string.len);
     return true;
 }
 PValue *arg(PValue **a, long n, long i) { return i < n ? deref(a[i]) : nullptr; }
 bool option(PValue *opts, const char *key) {
     opts = deref(opts);
-    if (!opts || opts->tag != V_MAP) return false;
+    if (!opts || tagof(opts) != V_MAP) return false;
     PValue *v = deref(p_map_get_string_unlocked(opts, key));
-    return v && ((v->tag == V_BOOL && v->as.boolean) || (v->tag == V_INT && v->as.integer));
+    return v && ((tagof(v) == V_BOOL && v->as.boolean) || (p_is_int(v) && p_as_int(v)));
 }
 int readFlags(PValue *opts) {
     int f = 0;
@@ -77,6 +77,7 @@ PValue *convert(yyjson_val *v, int depth) {
                 if (!pv) return nullptr;
                 p_index_set_string(map, k.c_str(), pv);
             }
+            p_map_make_record_sealed(map); /* attach a hidden class for fast field access; parsed records are immutable */
             return map;
         }
         default: jsonFail("json.parse: unsupported JSON value");
@@ -91,10 +92,10 @@ struct Writer {
         if (++depth > 512) { --depth; return nullptr; }
         PValue *v = deref(input);
         yyjson_mut_val *out = nullptr;
-        if (!v || v->tag == V_NIL) out = yyjson_mut_null(doc);
-        else switch (v->tag) {
+        if (!v || tagof(v) == V_NIL) out = yyjson_mut_null(doc);
+        else switch (tagof(v)) {
             case V_BOOL: out = yyjson_mut_bool(doc, v->as.boolean != 0); break;
-            case V_INT: out = yyjson_mut_int(doc, v->as.integer); break;
+            case V_INT: out = yyjson_mut_int(doc, p_as_int(v)); break;
             case V_FLOAT:
                 if (!std::isfinite(v->as.real)) out = yyjson_mut_null(doc);
                 else out = yyjson_mut_real(doc, v->as.real);
@@ -120,7 +121,7 @@ struct Writer {
                 out = yyjson_mut_obj(doc);
                 for (Entry *e = v->as.map.first; out && e; e = e->next) {
                     PValue *k = deref(e->keyValue);
-                    if (!k || k->tag != V_STRING) { out = nullptr; break; }
+                    if (!k || tagof(k) != V_STRING) { out = nullptr; break; }
                     yyjson_mut_val *key = yyjson_mut_strncpy(doc, k->as.string.data, (size_t)k->as.string.len);
                     yyjson_mut_val *child = value(e->value);
                     if (!key || !child || !yyjson_mut_obj_add(out, key, child)) out = nullptr;
@@ -157,9 +158,9 @@ PValue *bi_validate(PEnv *, long n, PValue **a) {
 }
 unsigned writeFlags(PValue *opts) {
     unsigned f = 0;
-    if (opts && deref(opts)->tag == V_BOOL) {
+    if (opts && tagof(deref(opts)) == V_BOOL) {
         if (deref(opts)->as.boolean) f |= YYJSON_WRITE_PRETTY_TWO_SPACES;
-    } else if (opts && deref(opts)->tag == V_MAP) {
+    } else if (opts && tagof(deref(opts)) == V_MAP) {
         if (option(opts, "pretty")) f |= YYJSON_WRITE_PRETTY_TWO_SPACES;
         if (option(opts, "escapeUnicode")) f |= YYJSON_WRITE_ESCAPE_UNICODE;
         if (option(opts, "newline")) f |= YYJSON_WRITE_NEWLINE_AT_END;
@@ -212,8 +213,8 @@ PValue *bi_pretty(PEnv *, long n, PValue **a) {
 }
 const char *valueType(PValue *v) {
     v = deref(v);
-    if (!v || v->tag == V_NIL) return "null";
-    switch (v->tag) {
+    if (!v || tagof(v) == V_NIL) return "null";
+    switch (tagof(v)) {
         case V_BOOL: return "boolean";
         case V_INT: case V_FLOAT: return "number";
         case V_STRING: return "string";
@@ -227,10 +228,10 @@ PValue *bi_typeOf(PEnv *, long n, PValue **a) {
     return rawi::makeStr(valueType(a[0]));
 }
 PValue *bi_isObject(PEnv *, long n, PValue **a) {
-    return p_bool(n && deref(a[0]) && deref(a[0])->tag == V_MAP);
+    return p_bool(n && deref(a[0]) && tagof(deref(a[0])) == V_MAP);
 }
 PValue *bi_isArray(PEnv *, long n, PValue **a) {
-    return p_bool(n && deref(a[0]) && deref(a[0])->tag == V_LIST);
+    return p_bool(n && deref(a[0]) && tagof(deref(a[0])) == V_LIST);
 }
 PValue *json_init(PEnv *env, long, PValue **) {
     auto def = [&](const char *name, PFunction fn, long arity) { p_env_define(env, name, p_function(fn, env, "", arity, 0, 0)); };
