@@ -1,0 +1,23 @@
+import requests from "requests"
+
+-- raw() validates the method token before any network I/O
+try {
+    requests.raw("BAD METHOD", "http://example.com/")
+    print("method-missed")
+} catch e {
+    print("method-caught")
+}
+
+-- connect() validates the port range before any network I/O
+try {
+    requests.connect("127.0.0.1", 70000)
+    print("port-missed")
+} catch e {
+    print("port-caught")
+}
+
+-- poolStats() returns a map of live/idle connection counters
+ps = requests.poolStats()
+print("total=" + ps.total)
+print("live=" + ps.live)
+print("has-perHost=" + (ps.perHost != nil))

@@ -1,6 +1,7 @@
 #ifndef PISKRA_DYNAMIC_H
 #define PISKRA_DYNAMIC_H
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,8 +35,34 @@ typedef struct PEnv PEnv;
 typedef struct PCell PCell;
 typedef struct Entry Entry;
 typedef struct PTask PTask;
+typedef struct Shape Shape; /* hidden class for record-shaped maps (defined in piskra_dynamic.c) */
 typedef struct PStringBuilder PStringBuilder;
 typedef PValue *(*PFunction)(PEnv *, long, PValue **);
+
+/* Tagged small integers (SMI): a PValue* whose low bit is set encodes a signed
+   integer in the remaining bits, so the common case of small integers needs no
+   heap allocation at all. Out-of-range integers fall back to a heap V_INT box.
+   Every retain/release/mark/ownership path must treat a tagged-int pointer as
+   an opaque value (never dereference it). */
+#define P_VALUE_TAG_INT 1u
+#define P_TAGGED_INT_MIN (-(1LL << 61))
+#define P_TAGGED_INT_MAX  ((1LL << 61) - 1)
+static inline int p_value_is_tagged_int(const PValue *p) {
+    return ((uintptr_t)(p) & (uintptr_t)P_VALUE_TAG_INT) != 0;
+}
+static inline PValue *p_value_make_tagged_int(long long n) {
+    return (PValue *)(((intptr_t)n << 1) | (intptr_t)P_VALUE_TAG_INT);
+}
+static inline long long p_value_tagged_int_value(const PValue *p) {
+    return (long long)((intptr_t)(p) >> 1);
+}
+/* Safe tag reader used throughout the runtime: a tagged small integer has no
+   real PValue memory behind it, so reading `v->tag` would fault. Map it to
+   V_INT instead; every switch's V_INT case then uses the tag-aware integer()/
+   number() accessors. Never dereferences a tagged-int pointer. Defined in
+   piskra_dynamic.c (where PValue is complete); declared here for all TUs. */
+int p_value_tagof(PValue *v);
+#define tagof(v) p_value_tagof(v)
 
 /* A binding cell is one mutable variable slot. It is owned by an environment
    entry, a closure reference value, or the resource stack. */
@@ -88,7 +115,7 @@ struct PValue {
         long long integer;
         double real;
         int boolean;
-        struct { char *data; long len; long cap; } string; /* mutable, NUL-terminated */
+        struct { char *data; long len; long cap; unsigned long long strHash; int strHashReady; } string; /* mutable, NUL-terminated; strHash caches value_hash for string-keyed maps */
         struct {
             PValue **items;
             long long *intItems;
@@ -103,6 +130,9 @@ struct PValue {
             size_t len;
             PEnv *viewEnv;
             unsigned long long gen;
+            Shape *shape;     /* hidden class for record-shaped maps; NULL = generic */
+            Entry **slots;    /* shape->nkeys Entry* slots when shape != NULL; NULL otherwise */
+            unsigned char sealed; /* 1 = shape is immutable (e.g. a literal / parsed record): no transition checks needed */
         } map;
         struct {
             PFunction call;
@@ -158,6 +188,16 @@ PValue *p_string_len(const char *s, long len);
 PValue *p_literal_string(const char *text);
 PValue *p_list(void);
 PValue *p_map(void);
+/* Promote a fully-constructed, string-keyed map into a record-shaped map by
+   attaching a hidden class (interning its key set) and a slot cache of
+   Entry* pointers. No-op (and safe) for maps with a viewEnv, metatable
+   hooks, non-string keys, or an already-attached shape. The Entry chain
+   remains the source of truth, so all existing map operations keep working. */
+void p_map_make_record(PValue *map);
+/* Like p_map_make_record, but also marks the resulting record as sealed: its
+   shape is known to be immutable, so the read paths can skip transition
+   bookkeeping. Safe no-op if the map cannot be shaped. */
+void p_map_make_record_sealed(PValue *map);
 PValue *p_function(PFunction fn, PEnv *env, const char *referenceFlags, long paramCount, long copyArgs, long kind);
 PValue *p_copy_value(PValue *value); /* explicit deep copy (.copy()) */
 
@@ -250,7 +290,18 @@ PValue *p_contains(PValue *item, PValue *container); /* `item in container` */
 PValue *p_iter_resolve(PValue *value); /* effective iterable (onIterate) */
 long p_truthy(PValue *v);
 long long p_as_int(PValue *v);
+/* Tag-aware type predicates. A tagged small integer is ONLY an integer, so it
+   is never float/string/bool/list/map/etc. Use these instead of raw tag
+   comparisons wherever a value may carry a tagged integer. */
 long p_is_int(PValue *v);
+long p_is_float(PValue *v);
+long p_is_string(PValue *v);
+long p_is_bool(PValue *v);
+long p_is_list(PValue *v);
+long p_is_map(PValue *v);
+long p_is_nil(PValue *v);
+long p_is_function(PValue *v);
+long p_is_ref(PValue *v);
 PValue *p_to_string(PValue *v);
 PValue *p_concat(PValue *a, PValue *b);
 void p_string_append_inplace(PValue *s, PValue *text); /* append in place (shared alias semantics) */
@@ -260,6 +311,8 @@ PValue *p_int_unchecked(long long n); /* same as p_int; no range check needed */
 /* ---------- containers, strings, misc ---------- */
 PValue *p_index(PValue *container, PValue *key);
 PValue *p_index_int(PValue *container, long long key); /* p_index with a proven-native integer key */
+long long p_index_int_truthy(PValue *container, long long key); /* truthiness of list[i] without boxing the element */
+long long p_index_is_nil(PValue *container, PValue *key); /* 1 if container[key] is absent, without boxing the result */
 PValue *p_index_string(PValue *container, const char *key);
 PValue *p_map_get_string_unlocked(PValue *map, const char *key);
 PValue *p_list_push_int(PValue *list, long long value);
@@ -279,6 +332,10 @@ void p_index_add_string(PValue *container, const char *key, PValue *delta, long 
    on a raw long long inside the runtime, so no boxed length temporary is
    created on the fast path. */
 void p_index_add_string_len(PValue *container, const char *key, PValue *value, long subtract);
+/* Same as p_index_add_string but for a runtime PValue key (looked up with
+   map_find_key instead of a compile-time C string). delta is a raw long long
+   so the increment never boxes a temporary. */
+void p_index_add(PValue *container, PValue *key, long long delta, long subtract);
 PValue *p_field(PValue *container, const char *key);
 void p_field_set(PValue *container, const char *key, PValue *value);
 void p_list_add(PValue *list, PValue *value);
@@ -347,8 +404,13 @@ void p_module_bind(PValue *module, const char *origName, PEnv *env, const char *
 void p_module_reexport(PValue *module, const char *origName, PEnv *exportsEnv, const char *alias);
 PEnv *p_module_exports_env(PEnv *moduleEnv); /* borrowed; registry-owned */
 
-/* ---------- inline cache helpers for constant-key reads ---------- */
-typedef struct { PValue *map; Entry *entry; unsigned long long gen; } MapIC;
+/* ---------- inline cache helpers for constant-key reads ----------
+   The first three fields (map, entry, gen) match the inline-assembly fast
+   path emitted by the codegen (it reads them at offsets 0/8/16). `shape`
+   and `slot` extend the cache for the hidden-class fast path: when the map
+   carries a Shape, a cached (shape, slot) pair reads the field directly
+   across every record of that shape. */
+typedef struct { PValue *map; Entry *entry; unsigned long long gen; Shape *shape; long slot; } MapIC;
 PValue *p_ic_index(PValue *obj, const char *key, MapIC *ic);
 PValue *p_ic_field(PValue *obj, const char *key, MapIC *ic);
 PValue *p_own_cached(PValue *value); /* register a borrowed cached value */

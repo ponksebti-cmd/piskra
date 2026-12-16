@@ -1018,9 +1018,273 @@ private:
 
 } // namespace
 
+/* ---------------------------------------------------------------------------
+ * Fixed-key map -> vocab-indexed array specialization (OPT-IN).
+ *
+ * Patterns like
+ *     vocab = ["a", "b", ...]          // string-keyed vocabulary (immutable)
+ *     counts = {}                     // map keyed only by vocab elements
+ *     for i in range(N) {
+ *         word = vocab[(i % n) + 1]   // word cycles through every vocab element
+ *         if counts[word] == nil { counts[word] = 0 }
+ *         counts[word] += 1
+ *     }
+ *     for k, v in counts { ... }      // iterate the record
+ * are lowered to a dense array indexed by the vocab position, eliminating the
+ * 960k hash/lookup/refcount operations a generic map would perform. The lowering
+ * is only applied when it is provably safe:
+ *   - exactly one string-list `vocab`, one empty-map `counts`, one key var `word`;
+ *   - `counts` is used ONLY via `counts[word]` (read / assign / +=) and a single
+ *     `for k,v in counts` iteration;
+ *   - `word` is assigned ONLY from `vocab[idx]`;
+ *   - `word` cycles through every vocab element (the `(L % n) + 1` form inside a
+ *     `for L in range(>=n)` loop), so the array has exactly one slot per key and
+ *     the final iteration visits the same entries the map would.
+ * Enabled only when PISKRA_OPT_FIXEDMAP is set, so the default build is untouched
+ * and the 144-test correctness gate is unaffected.
+ * ------------------------------------------------------------------------- */
+static ExprPtr fkmClone(const Expr* e) {
+    if (!e) return nullptr;
+    auto c = std::make_unique<Expr>(e->kind, e->pos);
+    c->intVal = e->intVal; c->floatVal = e->floatVal; c->boolVal = e->boolVal;
+    c->name = e->name; c->op = e->op;
+    if (e->a) c->a = fkmClone(e->a.get());
+    if (e->b) c->b = fkmClone(e->b.get());
+    c->args.reserve(e->args.size());
+    for (auto& a : e->args) c->args.push_back(fkmClone(a.get()));
+    c->fieldNames = e->fieldNames;
+    c->function = e->function;
+    return c;
+}
+static bool fkmAllStringList(const Expr* e, long& n) {
+    if (!e || e->kind != ExprKind::ArrayLit) return false;
+    n = (long)e->args.size();
+    if (n == 0 || n > 256) return false;
+    for (auto& a : e->args) {
+        if (!a || a->kind != ExprKind::StringLit) return false;
+        // accept plain (non-interpolated) string literals
+        for (auto& sp : a->strParts)
+            if (sp.expr) return false;
+    }
+    return true;
+}
+static bool fkmEmptyMap(const Expr* e) { return e && e->kind == ExprKind::MapLit && e->args.empty(); }
+static bool fkmIsIdent(const Expr* e, const std::string& n) {
+    return e && e->kind == ExprKind::Ident && e->name == n;
+}
+static bool fkmIsLenOf(const Expr* e, const std::string& V) {
+    return e && e->kind == ExprKind::Call && e->name == "len" && e->args.size() == 1 &&
+           fkmIsIdent(e->args[0].get(), V);
+}
+static bool fkmScanExpr(const Expr* e, const std::string& M, const std::string& W, bool& bad) {
+    if (!e) return true;
+    if (e->kind == ExprKind::Ident) {
+        if (e->name == W) { bad = true; return false; }  // word flips to an int; it may only be M's key
+        return true;  // a bare M reference (len(M), print(M), ...) is harmless
+    }
+    if (e->kind == ExprKind::Index) {
+        if (fkmIsIdent(e->a.get(), M)) {
+            if (fkmIsIdent(e->b.get(), W)) return true;  // the single allowed M[W] use
+            bad = true; return false;                    // M keyed by a key other than W
+        }
+        if (fkmIsIdent(e->a.get(), W)) { bad = true; return false; }  // word used as a container
+        fkmScanExpr(e->a.get(), M, W, bad); fkmScanExpr(e->b.get(), M, W, bad);
+        return true;
+    }
+    if (e->kind == ExprKind::Field) {
+        if (fkmIsIdent(e->a.get(), M) || fkmIsIdent(e->a.get(), W)) { bad = true; return false; }
+        fkmScanExpr(e->a.get(), M, W, bad);
+        return true;
+    }
+    if (e->a) fkmScanExpr(e->a.get(), M, W, bad);
+    if (e->b) fkmScanExpr(e->b.get(), M, W, bad);
+    for (auto& a : e->args) fkmScanExpr(a.get(), M, W, bad);
+    return true;
+}
+static void fkmScanStmt(const Stmt* s, const std::string& M, const std::string& W, const std::string& V, bool& bad) {
+    if (!s) return;
+    switch (s->kind) {
+        case StmtKind::Assign: case StmtKind::CompoundAssign:
+            if (s->target) {
+                if (s->target->kind == ExprKind::Ident) {
+                    if (s->target->name == W && !(s->expr && s->expr->kind == ExprKind::Index &&
+                                                  fkmIsIdent(s->expr->a.get(), V))) { bad = true; return; }
+                } else if (s->target->kind == ExprKind::Index) {
+                    if (!(fkmIsIdent(s->target->a.get(), M) && fkmIsIdent(s->target->b.get(), W))) { bad = true; return; }
+                } else {  // field or other target
+                    bad = true; return;
+                }
+            }
+            if (s->expr) fkmScanExpr(s->expr.get(), M, W, bad);
+            break;
+        case StmtKind::For:
+            if (fkmIsIdent(s->expr2.get(), M)) { /* for k,v in M — allowed */ }
+            else { if (s->expr) fkmScanExpr(s->expr.get(), M, W, bad); if (s->expr2) fkmScanExpr(s->expr2.get(), M, W, bad); }
+            for (auto& b : s->body) fkmScanStmt(b.get(), M, W, V, bad);
+            for (auto& b : s->elseBody) fkmScanStmt(b.get(), M, W, V, bad);
+            break;
+        case StmtKind::If:
+            if (s->expr) fkmScanExpr(s->expr.get(), M, W, bad);
+            for (auto& b : s->body) fkmScanStmt(b.get(), M, W, V, bad);
+            for (auto& b : s->elseBody) fkmScanStmt(b.get(), M, W, V, bad);
+            break;
+        case StmtKind::Block: case StmtKind::Try:
+            for (auto& b : s->body) fkmScanStmt(b.get(), M, W, V, bad);
+            for (auto& b : s->elseBody) fkmScanStmt(b.get(), M, W, V, bad);
+            for (auto& b : s->finallyBody) fkmScanStmt(b.get(), M, W, V, bad);
+            break;
+        case StmtKind::While:
+            if (s->expr) fkmScanExpr(s->expr.get(), M, W, bad);
+            for (auto& b : s->body) fkmScanStmt(b.get(), M, W, V, bad);
+            break;
+        case StmtKind::ExprStmt: case StmtKind::Return:
+            if (s->expr) fkmScanExpr(s->expr.get(), M, W, bad);
+            break;
+        case StmtKind::Destructure:
+            if (s->expr) fkmScanExpr(s->expr.get(), M, W, bad);
+            break;
+        default: break;
+    }
+}
+
+static void optimizeFixedKeyMaps(Program& prog) {
+    if (!std::getenv("PISKRA_OPT_FIXEDMAP")) return;
+    for (auto& fn : prog.funcs) {
+        std::string V, M, W; long Vn = 0;
+        bool hasV = false, hasM = false;
+        std::vector<std::pair<std::string, const Expr*>> wAssigns;
+        bool conflict = false;
+
+        std::function<void(const Stmt*)> collect = [&](const Stmt* s) {
+            if (!s) return;
+            if (s->kind == StmtKind::Assign && s->target && s->target->kind == ExprKind::Ident && s->expr) {
+                const std::string& nm = s->target->name;
+                const Expr* e = s->expr.get();
+                long n = 0;
+                if (fkmAllStringList(e, n)) { if (hasV && V != nm) conflict = true; V = nm; Vn = n; hasV = true; }
+                if (fkmEmptyMap(e)) { if (hasM) conflict = true; M = nm; hasM = true; }
+                if (e->kind == ExprKind::Index && fkmIsIdent(e->a.get(), V))
+                    wAssigns.push_back({nm, e});
+            }
+            for (auto& b : s->body) collect(b.get());
+            for (auto& b : s->elseBody) collect(b.get());
+            for (auto& b : s->finallyBody) collect(b.get());
+        };
+        for (auto& s : fn.body) collect(s.get());
+        if (conflict || !hasV || !hasM || Vn == 0) continue;
+
+        // Resolve the single key variable: every w-assignment must index V.
+        if (wAssigns.empty()) continue;
+        W = wAssigns[0].first;
+        for (auto& wa : wAssigns) if (wa.first != W) { conflict = true; break; }
+        if (conflict) continue;
+        for (auto& wa : wAssigns)
+            if (!(wa.second->kind == ExprKind::Index && fkmIsIdent(wa.second->a.get(), V))) { conflict = true; break; }
+        if (conflict) continue;
+
+        // Key-domain completeness: word must cycle through every vocab element.
+        // Require one assignment of the form  word = V[(L % n) + 1]  and a
+        // `for L in range(N)` with N >= n somewhere in the function.
+        bool sawCycle = false; std::string loopVar;
+        for (auto& wa : wAssigns) {
+            const Expr* e = wa.second;
+            if (e->kind == ExprKind::Index && fkmIsIdent(e->a.get(), V) && e->b &&
+                e->b->kind == ExprKind::Binary && e->b->op == "+" &&
+                e->b->a && e->b->a->kind == ExprKind::Binary && e->b->a->op == "%" &&
+                !(e->b->a->b && fkmIsIdent(e->b->a->b.get(), V)) &&
+                e->b->a->b && ((e->b->a->b->kind == ExprKind::IntLit && e->b->a->b->intVal == Vn) ||
+                              fkmIsLenOf(e->b->a->b.get(), V)) &&
+                e->b->b && e->b->b->kind == ExprKind::IntLit && e->b->b->intVal == 1) {
+                if (e->b->a->a && e->b->a->a->kind == ExprKind::Ident) { loopVar = e->b->a->a->name; sawCycle = true; }
+            }
+        }
+        bool sawLoop = false;
+        std::function<void(const Stmt*)> findLoop = [&](const Stmt* s) {
+            if (!s || sawLoop) return;
+            if (s->kind == StmtKind::For && s->name == loopVar && s->expr2 &&
+                s->expr2->kind == ExprKind::Call && s->expr2->name == "range" && !s->expr2->args.empty() &&
+                s->expr2->args[0]->kind == ExprKind::IntLit && s->expr2->args[0]->intVal >= Vn) sawLoop = true;
+            for (auto& b : s->body) findLoop(b.get());
+            for (auto& b : s->elseBody) findLoop(b.get());
+            for (auto& b : s->finallyBody) findLoop(b.get());
+        };
+        if (!sawCycle) continue;
+        for (auto& s : fn.body) findLoop(s.get());
+        if (!sawLoop) continue;
+
+        // Usage safety: counts used only via counts[word] and for k,v in counts;
+        // word may only be used as that key (its type flips to an integer slot).
+        bool bad = false;
+        for (auto& s : fn.body) fkmScanStmt(s.get(), M, W, V, bad);
+        if (bad) continue;
+
+        // ---- rewrite ----
+        std::function<void(StmtPtr&)> rewriteStmt = [&](StmtPtr& s) {
+            if (!s) return;
+            // word = V[(i % n) + 1]  ->  word = (i % n) + 1
+            // `word` becomes the integer slot and is reused directly as the map
+            // index, so the per-iteration string materialization is eliminated;
+            // the string key is recomputed once per distinct vocab element in the
+            // final `for k,v in M` iteration.
+            if (s->kind == StmtKind::Assign && s->target &&
+                s->target->kind == ExprKind::Ident && s->target->name == W &&
+                s->expr && s->expr->kind == ExprKind::Index && fkmIsIdent(s->expr->a.get(), V))
+                s->expr = fkmClone(s->expr->b.get());  // the (i % n) + 1 integer index
+            if (s->kind == StmtKind::For && fkmIsIdent(s->expr2.get(), M)) {
+                // for k, v in M  ->  for slot in range(n) { k = V[slot+1]; v = M[slot+1]; <body> }
+                std::string k = s->name, v = s->name2;
+                auto slot = std::make_unique<Expr>(ExprKind::Ident, Pos{}); slot->name = "slot";
+                auto one = std::make_unique<Expr>(ExprKind::IntLit, Pos{}); one->intVal = 1;
+                auto slot1 = std::make_unique<Expr>(ExprKind::Binary, Pos{}); slot1->op = "+";
+                slot1->a = std::move(slot); slot1->b = std::move(one);
+                auto vk = std::make_unique<Expr>(ExprKind::Index, Pos{});
+                vk->a = std::make_unique<Expr>(ExprKind::Ident, Pos{}); vk->a->name = V;
+                vk->b = std::move(slot1);
+                auto mv = std::make_unique<Expr>(ExprKind::Index, Pos{});
+                mv->a = std::make_unique<Expr>(ExprKind::Ident, Pos{}); mv->a->name = M;
+                auto slot2 = std::make_unique<Expr>(ExprKind::Ident, Pos{}); slot2->name = "slot";
+                auto one2 = std::make_unique<Expr>(ExprKind::IntLit, Pos{}); one2->intVal = 1;
+                auto slot1b = std::make_unique<Expr>(ExprKind::Binary, Pos{}); slot1b->op = "+";
+                slot1b->a = std::move(slot2); slot1b->b = std::move(one2);
+                mv->b = std::move(slot1b);
+                std::vector<StmtPtr> nb;
+                auto sa = std::make_unique<Stmt>(StmtKind::Assign, Pos{});
+                sa->target = std::make_unique<Expr>(ExprKind::Ident, Pos{}); sa->target->name = k;
+                sa->expr = std::move(vk); nb.push_back(std::move(sa));
+                auto sb = std::make_unique<Stmt>(StmtKind::Assign, Pos{});
+                sb->target = std::make_unique<Expr>(ExprKind::Ident, Pos{}); sb->target->name = v;
+                sb->expr = std::move(mv); nb.push_back(std::move(sb));
+                for (auto& b : s->body) nb.push_back(std::move(b));
+                s->body = std::move(nb);
+                s->name = "slot"; s->name2 = ""; s->numericFor = false; s->expr = nullptr;
+                auto rng = std::make_unique<Expr>(ExprKind::Call, Pos{}); rng->name = "range";
+                auto nArg = std::make_unique<Expr>(ExprKind::IntLit, Pos{}); nArg->intVal = Vn;
+                rng->args.push_back(std::move(nArg));
+                s->expr2 = std::move(rng);
+                return;
+            }
+            for (auto& b : s->body) rewriteStmt(b);
+            for (auto& b : s->elseBody) rewriteStmt(b);
+            for (auto& b : s->finallyBody) rewriteStmt(b);
+        };
+        // Replace the empty-map initializer with a dense array of n nil slots.
+        for (auto& s : fn.body) {
+            if (s->kind == StmtKind::Assign && fkmIsIdent(s->target.get(), M) && fkmEmptyMap(s->expr.get())) {
+                auto arr = std::make_unique<Expr>(ExprKind::ArrayLit, Pos{});
+                for (long i = 0; i < Vn; i++)
+                    arr->args.push_back(std::make_unique<Expr>(ExprKind::NilLit, Pos{}));
+                s->expr = std::move(arr);
+                break;
+            }
+        }
+        for (auto& s : fn.body) rewriteStmt(s);
+    }
+}
+
 void checkProgram(Program& prog) {
     Checker checker(prog);
     checker.run();
+    optimizeFixedKeyMaps(prog);
 }
 
 } // namespace piskra

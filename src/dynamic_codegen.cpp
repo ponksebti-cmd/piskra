@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <climits>
+#include <cstdlib>
 #include <functional>
 #include <sstream>
 
@@ -196,7 +197,7 @@ std::string DynamicCodegen::dataString(const std::string& text) {
 
 std::string DynamicCodegen::icDataSlot() {
     std::string name = "$ic_" + symPrefix_ + std::to_string(icCounter_++);
-    data_ += "data " + name + " = { l 0, l 0, l 0 }\n";
+    data_ += "data " + name + " = { l 0, l 0, l 0, l 0, l 0 }\n";
     return name;
 }
 
@@ -216,7 +217,7 @@ void DynamicCodegen::emitICRead(const std::string& out, const std::string& obj, 
     emit("jnz " + la + ", @" + slow + ", @" + fast);
     emitLabel(fast);
     std::string tagw = temp(), isMap = temp();
-    emit(tagw + " =l loadw " + obj);
+    emitTagOf(tagw, obj);
     emit(isMap + " =l ceql " + tagw + ", " + std::to_string((int)V_MAP));
     std::string k1 = label("ic_k1");
     emit("jnz " + isMap + ", @" + k1 + ", @" + slow);
@@ -227,6 +228,71 @@ void DynamicCodegen::emitICRead(const std::string& out, const std::string& obj, 
     std::string k2 = label("ic_k2");
     emit("jnz " + venv + ", @" + slow + ", @" + k2);
     emitLabel(k2);
+
+    /* Shape fast path — the "illusion of dynamism": a monomorphic,
+       shape-indexed load emitted inline. When the map's shape matches the
+       IC's cached shape we read slots[slot]->value directly: no runtime
+       call, no mutex. Anything that breaks the assumption (first touch, a
+       shape transition, a missing key, a view) falls through to `slow`,
+       which re-caches the shape for next time. */
+    std::string icShapeAddr = temp(), icShape = temp();
+    emit(icShapeAddr + " =l add " + slot + ", 24");      // ic->shape
+    emit(icShape + " =l loadl " + icShapeAddr);
+    std::string hasShape = temp(), cont = label("ic_cont"), noShape = label("ic_noshape");
+    emit(hasShape + " =l cnel " + icShape + ", 0");
+    emit("jnz " + hasShape + ", @" + cont + ", @" + noShape);
+    emitLabel(cont);
+    std::string objShapeAddr = temp(), objShape = temp();
+    emit(objShapeAddr + " =l add " + obj + ", " + std::to_string((long long)offsetof(PValue, as.map.shape)));
+    emit(objShape + " =l loadl " + objShapeAddr);
+    std::string shapeEq = temp(), shapeHit = label("ic_shape_hit");
+    emit(shapeEq + " =l ceql " + icShape + ", " + objShape);
+    emit("jnz " + shapeEq + ", @" + shapeHit + ", @" + noShape);
+    emitLabel(shapeHit);
+    std::string icSlotAddr = temp(), icSlot = temp();
+    emit(icSlotAddr + " =l add " + slot + ", 32");       // ic->slot
+    emit(icSlot + " =l loadl " + icSlotAddr);
+    std::string slotsAddr = temp(), slotsPtr = temp();
+    emit(slotsAddr + " =l add " + obj + ", " + std::to_string((long long)offsetof(PValue, as.map.slots)));
+    emit(slotsPtr + " =l loadl " + slotsAddr);           // Entry**
+    std::string scaled = temp(), entryAddr = temp(), entry = temp();
+    emit(scaled + " =l shl " + icSlot + ", 3");          // slot*8
+    emit(entryAddr + " =l add " + slotsPtr + ", " + scaled);
+    emit(entry + " =l loadl " + entryAddr);              // Entry*
+    std::string entryNull = temp(), shapeOk = label("ic_shape_ok");
+    emit(entryNull + " =l ceql " + entry + ", 0");
+    emit("jnz " + entryNull + ", @" + slow + ", @" + shapeOk);
+    emitLabel(shapeOk);
+    std::string svfield = temp(), svraw = temp();
+    emit(svfield + " =l add " + entry + ", " + std::to_string((long long)offsetof(Entry, value)));
+    emit(svraw + " =l loadl " + svfield);
+    /* tagged-SMI fast path: a true tagged integer lives in the low bit of the
+       value pointer itself, so it is NOT a heap object — copy it raw, do not
+       own or retain it. */
+    std::string tagbits = temp(), isTagged = temp();
+    emit(tagbits + " =l and " + svraw + ", 1");
+    emit(isTagged + " =l cnel " + tagbits + ", 0");
+    std::string sDone = label("ic_sdone"), sImm = label("ic_simm"), sTag = label("ic_stag"), rcCheck = label("ic_rccheck");
+    emit("jnz " + isTagged + ", @" + sTag + ", @" + rcCheck);
+    emitLabel(sTag);
+    emit(out + " =l copy " + svraw);
+    emit("jmp @" + done);
+    emitLabel(rcCheck);
+    std::string srcaddr = temp(), src = temp(), snonImm = temp();
+    emit(srcaddr + " =l add " + svraw + ", " + std::to_string((long long)offsetof(PValue, rc)));
+    emit(src + " =l loadl " + srcaddr);
+    emit(snonImm + " =l csgel " + src + ", 0");
+    emit("jnz " + snonImm + ", @" + sDone + ", @" + sImm);
+    emitLabel(sDone);
+    emit(out + " =l call $p_own_cached(l " + svraw + ")");
+    emit("jmp @" + done);
+    emitLabel(sImm);
+    emit(out + " =l copy " + svraw);
+    emit("jmp @" + done);
+
+    emitLabel(noShape);
+    /* Same-instance fast path (original): valid only while the very same
+       map object is read again with an unchanged generation. */
     std::string icm = temp(), icmAddr = temp();
     emit(icmAddr + " =l copy " + slot);
     emit(icm + " =l loadl " + icmAddr);
@@ -254,12 +320,19 @@ void DynamicCodegen::emitICRead(const std::string& out, const std::string& obj, 
     std::string vfield = temp(), vraw = temp(), rcaddr = temp(), rc = temp(), nonImm = temp();
     emit(vfield + " =l add " + ientry + ", " + std::to_string((long long)offsetof(Entry, value)));
     emit(vraw + " =l loadl " + vfield);
+    /* A tagged small integer is encoded in the low bit of the value pointer
+       and is NOT a heap object, so reading its rc field would fault. If the
+       low bit is set the entry value is an immediate integer — jump straight
+       to the immediate path that copies it raw into `out`. */
+    std::string vlow = temp(), vtagged = temp(), vchk = label("ic_vchk");
+    std::string doneL = label("ic_fast_done"), immL = label("ic_imm");
+    emit(vlow + " =l and " + vraw + ", 1");
+    emit(vtagged + " =l cnel " + vlow + ", 0");
+    emit("jnz " + vtagged + ", @" + immL + ", @" + vchk);
+    emitLabel(vchk);
     emit(rcaddr + " =l add " + vraw + ", " + std::to_string((long long)offsetof(PValue, rc)));
     emit(rc + " =l loadl " + rcaddr);
     emit(nonImm + " =l csgel " + rc + ", 0");
-    std::string doneL = label("ic_fast_done"), immL = label("ic_imm");
-    emit("jnz " + nonImm + ", @" + doneL + ", @" + immL);
-    emitLabel(doneL);
     emit(out + " =l call $p_own_cached(l " + vraw + ")");
     emit("jmp @" + done);
     emitLabel(immL);
@@ -268,6 +341,90 @@ void DynamicCodegen::emitICRead(const std::string& out, const std::string& obj, 
     emitLabel(slow);
     emit(out + " =l call $" + helper + "(l " + obj + ", l " + dataString(key) + ", l " + slot + ")");
     emitLabel(done);
+}
+
+void DynamicCodegen::emitInlineArith(const std::string& out, const std::string& a, const std::string& b, char op) {
+    /* Smallest/maximum integer representable as a tagged SMI. Sum/difference of
+       two in-range SMIs can never machine-overflow (the widest result is 2^62-2
+       < 2^63), so a range check alone suffices for + and -; multiplication needs
+       an explicit overflow check because the true product can exceed 2^63. */
+    const long long MIN = -(1LL << 61);   // P_TAGGED_INT_MIN
+    const long long MAX =  (1LL << 61) - 1; // P_TAGGED_INT_MAX
+    const char *runtimeFn = op == '+' ? "p_add" : op == '-' ? "p_sub" : op == '*' ? "p_mul" :
+                            op == '/' ? "p_div" : "p_mod";
+    const char *inst = op == '+' ? "add" : op == '-' ? "sub" : op == '*' ? "mul" :
+                      op == '/' ? "div" : "rem";
+
+    std::string tagBoth = temp(), tagLo = temp(), isSmi = temp();
+    std::string lSmi = label("iadd_smi"), lFb = label("iadd_fb"), lEnc = label("iadd_enc"), lDone = label("iadd_done");
+    emit(tagBoth + " =l and " + a + ", " + b);
+    emit(tagLo + " =l and " + tagBoth + ", 1");
+    emit(isSmi + " =l cnel " + tagLo + ", 0");
+    emit("jnz " + isSmi + ", @" + lSmi + ", @" + lFb);
+
+    emitLabel(lSmi);
+    std::string av = temp(), bv = temp(), sv = temp();
+    emit(av + " =l sar " + a + ", 1");   // decode: (intptr_t)ptr >> 1
+    emit(bv + " =l sar " + b + ", 1");
+    if (op == '/' || op == '%') {
+        /* division/modulo by zero must reach the runtime to raise the error */
+        std::string isZero = temp(), lDo = label("iadd_do");
+        emit(isZero + " =l ceql " + bv + ", 0");
+        emit("jnz " + isZero + ", @" + lFb + ", @" + lDo);
+        emitLabel(lDo);
+        emit(sv + " =l " + inst + " " + av + ", " + bv);
+        emit("jmp @" + lEnc);
+    } else {
+        emit(sv + " =l " + inst + " " + av + ", " + bv);
+        std::string ovfLo = temp(), ovfHi = temp(), ovf = temp();
+        emit(ovfLo + " =l csltl " + sv + ", " + std::to_string(MIN));
+        emit(ovfHi + " =l csgtl " + sv + ", " + std::to_string(MAX));
+        emit(ovf + " =l or " + ovfLo + ", " + ovfHi);
+        if (op == '*') {
+            /* catch machine overflow that a range check would miss */
+            std::string x1 = temp(), x2 = temp(), xand = temp(), ovfM = temp();
+            emit(x1 + " =l xor " + av + ", " + sv);
+            emit(x2 + " =l xor " + bv + ", " + sv);
+            emit(xand + " =l and " + x1 + ", " + x2);
+            emit(ovfM + " =l csltl " + xand + ", 0");
+            std::string ovf2 = temp();
+            emit(ovf2 + " =l or " + ovf + ", " + ovfM);
+            ovf = ovf2;
+        }
+        emit("jnz " + ovf + ", @" + lFb + ", @" + lEnc);
+    }
+
+    emitLabel(lEnc);
+    std::string r1 = temp(), smiRes = temp();
+    emit(r1 + " =l shl " + sv + ", 1");
+    emit(smiRes + " =l or " + r1 + ", 1");   // re-encode: (n<<1)|1
+    emit("jmp @" + lDone);
+
+    emitLabel(lFb);
+    std::string callRes = temp();
+    emit(callRes + " =l call $" + runtimeFn + "(l " + a + ", l " + b + ")");
+    emit("jmp @" + lDone);
+
+    emitLabel(lDone);
+    emit(out + " =l phi @" + lEnc + " " + smiRes + ", @" + lFb + " " + callRes);
+}
+
+void DynamicCodegen::emitTagOf(const std::string& out, const std::string& obj) {
+    /* A true tagged small integer is encoded in the low bit of the value
+       pointer and is NOT a heap object, so reading its tag word (offset 0)
+       would dereference invalid memory. Test the low bit first: set => the
+       value is an integer (V_INT); otherwise load the heap tag word. */
+    std::string low = temp(), isTag = temp();
+    std::string lImm = label("tag_imm"), lHeap = label("tag_heap"), lDone = label("tag_done");
+    emit(low + " =l and " + obj + ", 1");
+    emit(isTag + " =l cnel " + low + ", 0");
+    emit("jnz " + isTag + ", @" + lImm + ", @" + lHeap);
+    emitLabel(lImm);
+    emit(out + " =l copy " + std::to_string((int)V_INT));
+    emit("jmp @" + lDone);
+    emitLabel(lHeap);
+    emit(out + " =l loadw " + obj);
+    emitLabel(lDone);
 }
 
 /* Width-aware packed-integer element load/store. `width` is a QBE temp
@@ -415,16 +572,18 @@ void DynamicCodegen::emitGuardedIntListIndex(const std::string& out, const std::
     emitLabel(c2);
     {
         std::string tagw = temp(), isList = temp();
-        emit(tagw + " =l loadw " + obj);
+        emitTagOf(tagw, obj);
         emit(isList + " =l ceql " + tagw + ", " + std::to_string((int)V_LIST));
         emit("jnz " + isList + ", @" + c3 + ", @" + slow);
     }
     emitLabel(c3);
     {
-        std::string addr = temp(), io = temp(), hasIo = temp();
+        std::string addr = temp(), io = temp(), isInt = temp(), isBool = temp(), hasIo = temp();
         emit(addr + " =l add " + obj + ", " + std::to_string((long long)offsetof(PValue, as.list.storageKind)));
         emit(io + " =l loadw " + addr);
-        emit(hasIo + " =l ceql " + io + ", 1");
+        emit(isInt + " =l ceql " + io + ", " + std::to_string((int)P_LIST_INT));
+        emit(isBool + " =l ceql " + io + ", " + std::to_string((int)P_LIST_BOOL));
+        emit(hasIo + " =l or " + isInt + ", " + isBool);
         emit("jnz " + hasIo + ", @" + c4 + ", @" + slow);
     }
     emitLabel(c4);
@@ -471,7 +630,7 @@ void DynamicCodegen::emitGuardedIntListPush(const std::string& out, const std::s
     emitLabel(c2);
     {
         std::string tagw = temp(), isList = temp();
-        emit(tagw + " =l loadw " + list);
+        emitTagOf(tagw, list);
         emit(isList + " =l ceql " + tagw + ", " + std::to_string((int)V_LIST));
         emit("jnz " + isList + ", @" + c2f + ", @" + slow);
     }
@@ -541,7 +700,7 @@ void DynamicCodegen::emitGuardedIntListIndexSet(const std::string& obj, const st
     emitLabel(c2);
     {
         std::string tagw = temp(), isList = temp();
-        emit(tagw + " =l loadw " + obj);
+        emitTagOf(tagw, obj);
         emit(isList + " =l ceql " + tagw + ", " + std::to_string((int)V_LIST));
         emit("jnz " + isList + ", @" + c2f + ", @" + slow);
     }
@@ -555,10 +714,12 @@ void DynamicCodegen::emitGuardedIntListIndexSet(const std::string& obj, const st
     }
     emitLabel(c3);
     {
-        std::string addr = temp(), io = temp(), hasIo = temp();
+        std::string addr = temp(), io = temp(), isInt = temp(), isBool = temp(), hasIo = temp();
         emit(addr + " =l add " + obj + ", " + std::to_string((long long)offsetof(PValue, as.list.storageKind)));
         emit(io + " =l loadw " + addr);
-        emit(hasIo + " =l ceql " + io + ", 1");
+        emit(isInt + " =l ceql " + io + ", " + std::to_string((int)P_LIST_INT));
+        emit(isBool + " =l ceql " + io + ", " + std::to_string((int)P_LIST_BOOL));
+        emit(hasIo + " =l or " + isInt + ", " + isBool);
         emit("jnz " + hasIo + ", @" + c4 + ", @" + slow);
     }
     emitLabel(c4);
@@ -832,6 +993,7 @@ bool DynamicCodegen::isNativeIntExpr(const Expr& e) const {
 }
 
 bool DynamicCodegen::isNativeBoolExpr(const Expr& e) const {
+    if (e.kind == ExprKind::Index && e.a && e.b && isNativeIntExpr(*e.b)) return true;
     if (e.kind != ExprKind::Binary || (e.op != "==" && e.op != "!=" && e.op != "<" &&
         e.op != "<=" && e.op != ">" && e.op != ">=")) return false;
     return isNativeIntExpr(*e.a) && isNativeIntExpr(*e.b);
@@ -907,7 +1069,28 @@ std::string DynamicCodegen::nativeIntExpr(const Expr& e) {
     return value;
 }
 
-std::string DynamicCodegen::nativeBoolExpr(const Expr& e) {
+bool DynamicCodegen::rangeForBounds(const Stmt& s, const Expr*& lo, const Expr*& hi) const {
+    lo = nullptr; hi = nullptr;
+    if (s.numericFor || !s.name2.empty() || s.name == "_" || !s.expr2) return false;
+    if (s.expr2->kind != ExprKind::Call || s.expr2->name != "range") return false;
+    if (!stableBuiltins_.count("range")) return false;
+    const auto& a = s.expr2->args;
+    if (a.size() == 1) { hi = a[0].get(); return true; }
+    if (a.size() == 2) { lo = a[0].get(); hi = a[1].get(); return true; }
+    if (a.size() == 3 && a[2] && a[2]->kind == ExprKind::IntLit && a[2]->intVal == 1) {
+        lo = a[0].get(); hi = a[1].get(); return true;
+    }
+    return false; /* step != 1 (or non-literal): keep the generic iterable path */
+}
+
+std::string DynamicCodegen::nativeBoolExpr(const Expr& e, const std::string& env) {
+    if (e.kind == ExprKind::Index && e.a && e.b && isNativeIntExpr(*e.b)) {
+        std::string obj = expr(*e.a, env);
+        std::string raw = nativeIntExpr(*e.b);
+        std::string truth = temp();
+        emit(truth + " =l call $p_index_int_truthy(l " + obj + ", l " + raw + ")");
+        return truth;
+    }
     std::string left = nativeIntExpr(*e.a), right = nativeIntExpr(*e.b), value = temp();
     const std::string op = e.op == "==" ? "ceql" : e.op == "!=" ? "cnel" : e.op == "<" ? "csltl" :
                            e.op == "<=" ? "cslel" : e.op == ">" ? "csgtl" : "csgel";
@@ -2711,8 +2894,24 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
                 std::string raw = nativeIntExpr(e);
                 emit(out + " =l call $p_int(l " + raw + ")"); return out;
             }
+            // Fast path for `m[k] == nil` / `m[k] != nil` (and reversed): ask the
+            // runtime whether the key is absent without materialising the result.
+            if (e.op == "==" || e.op == "!=") {
+                const Expr *idx = nullptr;
+                if (e.a->kind == ExprKind::Index && e.b->kind == ExprKind::NilLit) idx = e.a.get();
+                else if (e.b->kind == ExprKind::Index && e.a->kind == ExprKind::NilLit) idx = e.b.get();
+                if (idx) {
+                    std::string obj = expr(*idx->a, env);
+                    std::string key = expr(*idx->b, env);
+                    std::string res = temp();
+                    emit(res + " =l call $p_index_is_nil(l " + obj + ", l " + key + ")");
+                    if (e.op == "!=") emit(res + " =l sub 1, " + res);
+                    emit(out + " =l call $p_bool(l " + res + ")");
+                    return out;
+                }
+            }
             if (isNativeBoolExpr(e)) {
-                std::string raw = nativeBoolExpr(e);
+                std::string raw = nativeBoolExpr(e, env);
                 emit(out + " =l call $p_bool(l " + raw + ")"); return out;
             }
             if (e.op == "&&" || e.op == "and" || e.op == "||" || e.op == "or") {
@@ -2738,7 +2937,9 @@ std::string DynamicCodegen::expr(const Expr& e, const std::string& env) {
                 return out;
             }
             std::string a = expr(*e.a, env), b = expr(*e.b, env), fn;
-            if (e.op == "+" || e.op == "..") fn = "p_add";
+            if (e.op == "..") fn = "p_add";
+            else if (e.op == "+" || e.op == "-") { emitInlineArith(out, a, b, e.op[0]); return out; }
+            else if (e.op == "*" || e.op == "/" || e.op == "%") { emitInlineArith(out, a, b, e.op[0]); return out; }
             else if (e.op == "-") fn = "p_sub";
             else if (e.op == "*") fn = "p_mul";
             else if (e.op == "/") fn = "p_div";
@@ -3135,6 +3336,23 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                     break;
                 }
             }
+            /* Fused runtime-key indexed compound assignment (`state[word] += k`
+               with an integer RHS): the key is a boxed value (not a compile-time
+               string literal), so route through p_index_add, which performs the
+               read-add-store and mutates a solely-owned integer map entry in
+               place. Evaluation order matches the generic path (RHS, container,
+               key). Only fires when the RHS is a proven native integer, so delta
+               is passed unboxed. */
+            if (s.kind == StmtKind::CompoundAssign && (s.op == "+=" || s.op == "-=") &&
+                s.target && s.target->kind == ExprKind::Index && s.target->a && s.target->b &&
+                s.expr && isNativeIntExpr(*s.expr)) {
+                std::string value = nativeIntExpr(*s.expr);
+                std::string obj = expr(*s.target->a, env);
+                std::string key = expr(*s.target->b, env);
+                emit("call $p_index_add(l " + obj + ", l " + key + ", l " + value + ", l " +
+                     (s.op == "-=" ? "1" : "0") + ")");
+                break;
+            }
             /* Guarded integer indexed assignment (`xs[i] = v` with proven
                integer index and value): evaluation order matches the generic
                path (RHS, container, index); the fast path stores into the
@@ -3142,8 +3360,15 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                widening, promotion, non-list containers and errors. */
             if (s.kind == StmtKind::Assign && s.target && s.target->kind == ExprKind::Index &&
                 s.target->a && s.target->b && s.expr &&
-                isNativeIntExpr(*s.target->b) && isNativeIntExpr(*s.expr)) {
-                std::string value = nativeIntExpr(*s.expr);
+                isNativeIntExpr(*s.target->b) &&
+                (isNativeIntExpr(*s.expr) || s.expr->kind == ExprKind::BoolLit)) {
+                std::string value;
+                if (s.expr->kind == ExprKind::BoolLit) {
+                    value = temp();
+                    emit(value + " =l copy " + std::string(s.expr->boolVal ? "1" : "0"));
+                } else {
+                    value = nativeIntExpr(*s.expr);
+                }
                 std::string obj = expr(*s.target->a, env);
                 std::string rawIndex = nativeIntExpr(*s.target->b);
                 if (allowUnlockedMapReads_) emitGuardedIntListIndexSet(obj, rawIndex, value);
@@ -3220,7 +3445,7 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
         }
         case StmtKind::If: {
             std::string truth;
-            if (isNativeBoolExpr(*s.expr)) truth = nativeBoolExpr(*s.expr);
+            if (isNativeBoolExpr(*s.expr)) truth = nativeBoolExpr(*s.expr, env);
             else if (emitTypeTestTruth(*s.expr, env, truth)) {}
             else { std::string cond=expr(*s.expr,env);truth=temp();emit(truth+" =l call $p_truthy(l "+cond+")"); }
             std::string yes=label("if_yes"),no=label("if_no"),join=label("if_join");emit("jnz "+truth+", @"+yes+", @"+no);emitLabel(yes);
@@ -3292,7 +3517,7 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                and loop-exit edges below. */
             if (markBody) emit(iterMark+" =l call $p_mark()");
             std::string truth;
-            if (isNativeBoolExpr(*s.expr)) truth=nativeBoolExpr(*s.expr);
+            if (isNativeBoolExpr(*s.expr)) truth=nativeBoolExpr(*s.expr, env);
             else if (emitTypeTestTruth(*s.expr, env, truth)) {}
             else { std::string value=expr(*s.expr,env);truth=temp();emit(truth+" =l call $p_truthy(l "+value+")"); }
             emit("jnz "+truth+", @"+body+", @"+exit);emitLabel(body);
@@ -3314,9 +3539,20 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
             auto savedGuards = std::move(hoistedGuards_);
             hoistedGuards_.clear();
             fastOkTemp_.clear();
-            if (s.numericFor) {
-                std::string lo=expr(*s.expr,env),hi=expr(*s.expr2,env),start=temp(),limit=temp();
-                emit(start+" =l call $p_as_int(l "+lo+")");emit(limit+" =l call $p_as_int(l "+hi+")");
+            const Expr* rangeLo = nullptr, *rangeHi = nullptr;
+            const bool nativeRangeLoop = rangeForBounds(s, rangeLo, rangeHi);
+            if (s.numericFor || nativeRangeLoop) {
+                const Expr* loExpr = s.numericFor ? s.expr.get() : rangeLo;
+                const Expr* hiExpr = s.numericFor ? s.expr2.get() : rangeHi;
+                std::string start=temp(),limit=temp();
+                if (loExpr) { std::string lo=expr(*loExpr,env); emit(start+" =l call $p_as_int(l "+lo+")"); }
+                else emit(start+" =l copy 0");
+                std::string hi=expr(*hiExpr,env);
+                emit(limit+" =l call $p_as_int(l "+hi+")");
+                /* Python's range(a, b) is exclusive (i < b); Piskra's native
+                   for-counter is inclusive (i <= hi). Shift the upper bound down
+                   by one so iteration matches range() exactly. */
+                if (nativeRangeLoop) emit(limit+" =l sub "+limit+", 1");
                 std::string slot=temp();emit(slot+" =l alloc8 8");emit("storel "+start+", "+slot);
                 std::string child;
                 if (reuseEnvironment) { child=temp();emit(child+" =l call $p_env_new(l "+env+")"); }
@@ -3379,7 +3615,7 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                        Packed lists (width < 8) are widened once here so the
                        unboxed 8-byte element loads below are always valid. */
                     std::string tagw=temp(),isL=temp(),ioaddr=temp(),io=temp(),hasIo=temp(),ok=temp();
-                    emit(tagw+" =l loadw "+seq);
+                    emitTagOf(tagw, seq);
                     emit(isL+" =l ceql "+tagw+", "+std::to_string((int)V_LIST));
                     emit(ioaddr+" =l add "+seq+", "+std::to_string((long long)offsetof(PValue, as.list.storageKind)));
                     emit(io+" =l loadw "+ioaddr);
@@ -3401,7 +3637,7 @@ void DynamicCodegen::stmt(const Stmt& s, const std::string& env) {
                        being an integer-only list or the index leaves range. */
                     std::string k1=label("for_xchk1"),k2=label("for_xchk2"),fx=label("for_fastx"),sx=label("for_slowx"),xd=label("for_xdone");
                     std::string tagw=temp(),isL=temp();
-                    emit(tagw+" =l loadw "+seq);
+                    emitTagOf(tagw, seq);
                     emit(isL+" =l ceql "+tagw+", "+std::to_string((int)V_LIST));
                     emit("jnz "+isL+", @"+k1+", @"+sx);
                     emitLabel(k1);
@@ -3863,6 +4099,14 @@ std::string DynamicCodegen::emitProgram() {
     }
     for (const auto* fn : functions_)
         if (isIntegerSpecializable(*fn, globalNames, hasDynamicGlobals)) integerSpecializations_.insert(fn);
+    // Opt-in (PISKRA_OPT_NATIVEINT): also unbox the script entry's integer locals and
+    // exercise the existing int-container fast paths (p_index_add, p_index_is_nil,
+    // p_list_push_int, ...). The per-variable discoverNativeIntLocals analysis keeps
+    // this safe by only unboxing provably-integer locals and erring toward boxing.
+    if (std::getenv("PISKRA_OPT_NATIVEINT")) {
+        for (const auto& fn : program_.funcs)
+            if (fn.name == "main") integerSpecializations_.insert(&fn);
+    }
     std::string body;
     for(size_t fi = 0; fi < functions_.size(); ++fi) {
         const FuncDef* fn = functions_[fi];

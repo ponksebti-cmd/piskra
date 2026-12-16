@@ -1,6 +1,8 @@
-// requests: safe, buffered HTTP client backed by the host libcurl runtime.
+// requests: safe, buffered HTTP client backed by the host libcurl runtime,
+// extended with a low-level, dependency-free HTTP/1.1 engine (http_lib).
 #include "piskra_dynamic.h"
 #include "raw_internal.h"
+#include "http_lib.h"
 #include "vendor/yyjson/yyjson.h"
 #include <algorithm>
 #include <cctype>
@@ -96,29 +98,29 @@ constexpr int I_EFFECTIVE_URL=0x100001, I_RESPONSE_CODE=0x200002, I_TOTAL_TIME=0
 constexpr int CURLE_OK=0;
 
 [[noreturn]] void fail(const std::string &s) { rawi::fail(P_ERR_IO, s.c_str()); }
-PValue *get(PValue *map, const char *key) { map=deref(map); if(!map||map->tag!=V_MAP)return nullptr;PValue*v=deref(p_map_get_string_unlocked(map,key));return v&&v->tag!=V_NIL?v:nullptr; }
+PValue *get(PValue *map, const char *key) { map=deref(map); if(!map||tagof(map) != V_MAP)return nullptr;PValue*v=deref(p_map_get_string_unlocked(map,key));return v&&tagof(v) != V_NIL?v:nullptr; }
 PValue *getEither(PValue *primary,PValue *defaults,const char *key) { PValue *v=get(primary,key); return v?v:get(defaults,key); }
 bool truth(PValue *v, bool fallback) {
     v=deref(v); if(!v) return fallback;
-    if(v->tag==V_BOOL) return v->as.boolean!=0;
-    if(v->tag==V_INT) return v->as.integer!=0;
+    if(tagof(v) == V_BOOL) return v->as.boolean!=0;
+    if(p_is_int(v)) return p_as_int(v)!=0;
     return fallback;
 }
 bool stringValue(PValue *v, std::string &s) {
-    v=deref(v); if(!v||v->tag!=V_STRING) return false;
+    v=deref(v); if(!v||tagof(v) != V_STRING) return false;
     s.assign(v->as.string.data,(size_t)v->as.string.len); return true;
 }
 std::string valueString(PValue *v) {
-    v=deref(v); if(!v||v->tag==V_NIL) return "";
-    if(v->tag==V_STRING) return std::string(v->as.string.data,(size_t)v->as.string.len);
+    v=deref(v); if(!v||tagof(v) == V_NIL) return "";
+    if(tagof(v) == V_STRING) return std::string(v->as.string.data,(size_t)v->as.string.len);
     PValue *s=p_to_string(v); s=deref(s);
-    if(s&&s->tag==V_STRING) return std::string(s->as.string.data,(size_t)s->as.string.len);
+    if(s&&tagof(s) == V_STRING) return std::string(s->as.string.data,(size_t)s->as.string.len);
     return "";
 }
 long long intOption(PValue *opts,const char *name,long long fallback) {
     PValue *v=get(opts,name); if(!v) return fallback;
-    if(v->tag==V_INT) return v->as.integer;
-    if(v->tag==V_FLOAT && std::isfinite(v->as.real)) return (long long)v->as.real;
+    if(p_is_int(v)) return p_as_int(v);
+    if(tagof(v) == V_FLOAT && std::isfinite(v->as.real)) return (long long)v->as.real;
     return fallback;
 }
 std::string lower(std::string s) { for(char &c:s)c=(char)std::tolower((unsigned char)c); return s; }
@@ -199,10 +201,10 @@ bool validUtf8(const std::string &s) {
 }
 std::string jsonEncode(PValue *v,int depth,std::unordered_map<PValue*,bool>& active) {
     if(depth>256) fail("requests: JSON body nesting too deep");
-    v=deref(v); if(!v||v->tag==V_NIL)return "null";
-    switch(v->tag) {
+    v=deref(v); if(!v||tagof(v) == V_NIL)return "null";
+    switch (tagof(v)) {
         case V_BOOL:return v->as.boolean?"true":"false";
-        case V_INT:return std::to_string(v->as.integer);
+        case V_INT:return std::to_string(p_as_int(v));
         case V_FLOAT: {
             if(!std::isfinite(v->as.real))return "null";
             char b[64]; std::snprintf(b,sizeof b,"%.17g",v->as.real); return b;
@@ -222,7 +224,7 @@ std::string jsonEncode(PValue *v,int depth,std::unordered_map<PValue*,bool>& act
             if(active.count(v)) fail("requests: cyclic value cannot be JSON encoded");
             active[v]=true;
             std::string out="{"; bool first=true;
-            for(Entry *e=v->as.map.first;e;e=e->next){PValue*k=deref(e->keyValue);if(!k||k->tag!=V_STRING)fail("requests: JSON object keys must be strings");if(!first)out+=',';first=false;out+=jsonEncode(k,depth+1,active);out+=':';out+=jsonEncode(e->value,depth+1,active);}
+            for(Entry *e=v->as.map.first;e;e=e->next){PValue*k=deref(e->keyValue);if(!k||tagof(k) != V_STRING)fail("requests: JSON object keys must be strings");if(!first)out+=',';first=false;out+=jsonEncode(k,depth+1,active);out+=':';out+=jsonEncode(e->value,depth+1,active);}
             active.erase(v);return out+"}";
         }
         default: fail("requests: unsupported value in JSON body");
@@ -261,12 +263,12 @@ PValue *responseHeader(PEnv *env,long n,PValue **a) {
     return v?v:(n>1?deref(a[1]):p_nil());
 }
 PValue *responseRaise(PEnv *env,long,PValue**) {
-    PValue *v=deref(p_env_get(env,"status"));long code=v&&v->tag==V_INT?(long)v->as.integer:0;
+    PValue *v=deref(p_env_get(env,"status"));long code=v&&p_is_int(v)?(long)p_as_int(v):0;
     if(code>=400)fail("requests.Response: HTTP status "+std::to_string(code));
     return p_nil();
 }
 PValue *responseJson(PEnv *env,long n,PValue **a) {
-    PValue *v=deref(p_env_get(env,"body")); if(!v||v->tag!=V_STRING)fail("requests.Response.json: body is not text");
+    PValue *v=deref(p_env_get(env,"body")); if(!v||tagof(v) != V_STRING)fail("requests.Response.json: body is not text");
     yyjson_read_err err{}; yyjson_doc *doc=yyjson_read_opts(v->as.string.data,(size_t)v->as.string.len,0,nullptr,&err);
     if(!doc){std::string m="requests.Response.json: ";m+=err.msg?err.msg:"invalid JSON";m+=" at byte ";m+=std::to_string(err.pos);fail(m);}
     PValue *out=jsonDecode(yyjson_doc_get_root(doc),0); yyjson_doc_free(doc);if(!out)fail("requests.Response.json: nesting exceeds Piskra limit (256)");return out;
@@ -291,8 +293,8 @@ PValue *doRequest(const std::string &method,const std::string &inputUrl,PValue *
         bool first=url.find('?')==std::string::npos;
         auto addParam=[&](const std::string &k,PValue *v){url+=(first?"?":"&");first=false;url+=percentEncode(k);url+="=";url+=percentEncode(valueString(v));};
         PValue *pv=deref(params);
-        if(pv&&pv->tag==V_MAP)for(Entry*e=pv->as.map.first;e;e=e->next){PValue*k=deref(e->keyValue);if(k&&k->tag==V_STRING)addParam(std::string(k->as.string.data,(size_t)k->as.string.len),e->value);}
-        else if(pv&&pv->tag==V_LIST)for(size_t i=0;i<pv->as.list.len;i++){PValue*pair=deref(pv->as.list.items[i]);if(pair&&pair->tag==V_LIST&&pair->as.list.len>=2){PValue*k=deref(pair->as.list.items[0]);if(k&&k->tag==V_STRING)addParam(std::string(k->as.string.data,(size_t)k->as.string.len),pair->as.list.items[1]);}}
+        if(pv&&tagof(pv) == V_MAP)for(Entry*e=pv->as.map.first;e;e=e->next){PValue*k=deref(e->keyValue);if(k&&tagof(k) == V_STRING)addParam(std::string(k->as.string.data,(size_t)k->as.string.len),e->value);}
+        else if(pv&&tagof(pv) == V_LIST)for(size_t i=0;i<pv->as.list.len;i++){PValue*pair=deref(pv->as.list.items[i]);if(pair&&tagof(pair) == V_LIST&&pair->as.list.len>=2){PValue*k=deref(pair->as.list.items[0]);if(k&&tagof(k) == V_STRING)addParam(std::string(k->as.string.data,(size_t)k->as.string.len),pair->as.list.items[1]);}}
         url+=fragment;
     }
     std::string body;
@@ -302,16 +304,16 @@ PValue *doRequest(const std::string &method,const std::string &inputUrl,PValue *
     else if(PValue *b=getEither(opts,defaults,"body")){body=valueString(b);hasBody=true;}
     else if(PValue *form=getEither(opts,defaults,"form")) {
         form=deref(form); bool first=true;
-        if(form->tag==V_MAP)for(Entry*e=form->as.map.first;e;e=e->next){PValue*k=deref(e->keyValue);if(!k||k->tag!=V_STRING)continue;if(!first)body+='&';first=false;body+=percentEncode(std::string(k->as.string.data,(size_t)k->as.string.len));body+='=';body+=percentEncode(valueString(e->value));}
+        if(tagof(form) == V_MAP)for(Entry*e=form->as.map.first;e;e=e->next){PValue*k=deref(e->keyValue);if(!k||tagof(k) != V_STRING)continue;if(!first)body+='&';first=false;body+=percentEncode(std::string(k->as.string.data,(size_t)k->as.string.len));body+='=';body+=percentEncode(valueString(e->value));}
         hasBody=true;
     }
     std::map<std::string,std::string> requestHeaders;
-    auto collectHeaders=[&](PValue *h){h=deref(h);if(h&&h->tag==V_MAP)for(Entry*e=h->as.map.first;e;e=e->next){PValue*k=deref(e->keyValue);if(k&&k->tag==V_STRING)requestHeaders[lower(std::string(k->as.string.data,(size_t)k->as.string.len))]=valueString(e->value);}};
+    auto collectHeaders=[&](PValue *h){h=deref(h);if(h&&tagof(h) == V_MAP)for(Entry*e=h->as.map.first;e;e=e->next){PValue*k=deref(e->keyValue);if(k&&tagof(k) == V_STRING)requestHeaders[lower(std::string(k->as.string.data,(size_t)k->as.string.len))]=valueString(e->value);}};
     collectHeaders(get(defaults,"headers")); collectHeaders(get(opts,"headers"));
     if(jsonBody){bool found=false;for(auto&kv:requestHeaders)if(lower(kv.first)=="content-type")found=true;if(!found)requestHeaders["Content-Type"]="application/json";}
     if(getEither(opts,defaults,"form")){bool found=false;for(auto&kv:requestHeaders)if(lower(kv.first)=="content-type")found=true;if(!found)requestHeaders["Content-Type"]="application/x-www-form-urlencoded";}
     PValue *cookieMap=getEither(opts,defaults,"cookies");
-    if(cookieMap&&deref(cookieMap)->tag==V_MAP){std::string cookies;for(Entry*e=deref(cookieMap)->as.map.first;e;e=e->next){PValue*k=deref(e->keyValue);if(!k||k->tag!=V_STRING)continue;if(!cookies.empty())cookies+="; ";cookies+=k->as.string.data;cookies+="=";cookies+=valueString(e->value);}if(!cookies.empty())requestHeaders["Cookie"]=cookies;}
+    if(cookieMap&&tagof(deref(cookieMap))==V_MAP){std::string cookies;for(Entry*e=deref(cookieMap)->as.map.first;e;e=e->next){PValue*k=deref(e->keyValue);if(!k||tagof(k) != V_STRING)continue;if(!cookies.empty())cookies+="; ";cookies+=k->as.string.data;cookies+="=";cookies+=valueString(e->value);}if(!cookies.empty())requestHeaders["Cookie"]=cookies;}
     std::string bearer=valueString(getEither(opts,defaults,"bearer"));
     if(!bearer.empty()){bool found=false;for(auto&kv:requestHeaders)if(lower(kv.first)=="authorization")found=true;if(!found)requestHeaders["Authorization"]="Bearer "+bearer;}
     long long timeout=intOption(opts,"timeout",intOption(defaults,"timeout",30)); long long connectTimeout=intOption(opts,"connectTimeout",intOption(defaults,"connectTimeout",std::min<long long>(10,timeout)));
@@ -408,20 +410,25 @@ PValue *doRequest(const std::string &method,const std::string &inputUrl,PValue *
     p_index_set_string(res,"header",p_function(responseHeader,env,"",2,0,0));addMethod(res,"raiseForStatus",responseRaise,env);
     return res;
 }
+PValue *doRequestLow(const std::string &method, const std::string &url, PValue *opts);
+
 PValue *biRequest(PEnv *,long n,PValue **a){
     if(n<2)rawi::fail(P_ERR_TYPE,"requests.request: expects (method, url[, options])");
     std::string method,url;if(!stringValue(a[0],method)||!stringValue(a[1],url))rawi::fail(P_ERR_TYPE,"requests.request: method and URL must be strings");
-    return doRequest(method,url,n>2?deref(a[2]):nullptr,nullptr);
+    for(char &c:method)c=(char)std::toupper((unsigned char)c);
+    if(lower(url).rfind("https://",0)==0)return doRequest(method,url,n>2?deref(a[2]):nullptr,nullptr);
+    return doRequestLow(method,url,n>2?deref(a[2]):nullptr);
 }
 PValue *methodCall(const char *method,long n,PValue **a) {
     if(!n)rawi::fail(P_ERR_TYPE,"requests: expects a URL string");
     std::string url;
     if(!stringValue(a[0],url))rawi::fail(P_ERR_TYPE,"requests: URL must be a string");
-    return doRequest(method,url,n>1?deref(a[1]):nullptr,nullptr);
+    if(lower(url).rfind("https://",0)==0)return doRequest(method,url,n>1?deref(a[1]):nullptr,nullptr);
+    return doRequestLow(method,url,n>1?deref(a[1]):nullptr);
 }
 #define HTTP_METHOD_FN(name,verb) PValue *name(PEnv*,long n,PValue**a){return methodCall(verb,n,a);}
 HTTP_METHOD_FN(biGet,"GET") HTTP_METHOD_FN(biPost,"POST") HTTP_METHOD_FN(biPut,"PUT") HTTP_METHOD_FN(biPatch,"PATCH") HTTP_METHOD_FN(biDelete,"DELETE") HTTP_METHOD_FN(biHead,"HEAD") HTTP_METHOD_FN(biOptions,"OPTIONS")
-Session *sessionFromEnv(PEnv *env) { PValue *v=deref(p_env_get(env,"state")); return v&&v->tag==V_INT?(Session*)(intptr_t)v->as.integer:nullptr; }
+Session *sessionFromEnv(PEnv *env) { PValue *v=deref(p_env_get(env,"state")); return v&&p_is_int(v)?(Session*)(intptr_t)p_as_int(v):nullptr; }
 PValue *sessionRequest(PEnv *env,long n,PValue **a){
     if(n<2)rawi::fail(P_ERR_TYPE,"Session.request: expects (method, url[, options])");
     std::string method,url;if(!stringValue(a[0],method)||!stringValue(a[1],url))rawi::fail(P_ERR_TYPE,"Session.request: method and URL must be strings");
@@ -439,15 +446,280 @@ SESSION_FN(sessGet,"GET") SESSION_FN(sessPost,"POST") SESSION_FN(sessPut,"PUT") 
 PValue *sessionClose(PEnv *env,long,PValue**){Session*s=sessionFromEnv(env);std::lock_guard<std::mutex> l(s->mutex);if(s&&!s->closed){s->closed=true;g_curl.cleanup(s->easy);s->easy=nullptr;}return p_nil();}
 PValue *sessionIsClosed(PEnv *env,long,PValue**){Session*s=sessionFromEnv(env);if(!s)return p_bool(1);std::lock_guard<std::mutex> l(s->mutex);return p_bool(s->closed);}
 PValue *biSession(PEnv *,long n,PValue**a){
-    Session*s=newSession(); if(n&&deref(a[0])&&deref(a[0])->tag==V_MAP)s->defaults=p_retain(deref(a[0]));PValue*m=p_map();PEnv*e=p_env_new(nullptr);p_env_define(e,"state",p_int((long long)(intptr_t)s));
+    Session*s=newSession(); if(n&&deref(a[0])&&tagof(deref(a[0]))==V_MAP)s->defaults=p_retain(deref(a[0]));PValue*m=p_map();PEnv*e=p_env_new(nullptr);p_env_define(e,"state",p_int((long long)(intptr_t)s));
     p_index_set_string(m,"request",p_function(sessionRequest,e,"",3,0,0));
     p_index_set_string(m,"get",p_function(sessGet,e,"",2,0,0));p_index_set_string(m,"post",p_function(sessPost,e,"",2,0,0));p_index_set_string(m,"put",p_function(sessPut,e,"",2,0,0));p_index_set_string(m,"patch",p_function(sessPatch,e,"",2,0,0));p_index_set_string(m,"delete",p_function(sessDelete,e,"",2,0,0));p_index_set_string(m,"head",p_function(sessHead,e,"",2,0,0));p_index_set_string(m,"options",p_function(sessOptions,e,"",2,0,0));p_index_set_string(m,"close",p_function(sessionClose,e,"",0,0,0));p_index_set_string(m,"isClosed",p_function(sessionIsClosed,e,"",0,0,0));return m;
 }
+// ===================== low-level HTTP library integration =====================
+// The functions below build on piskra_http (runtime/http_lib.*): a from-scratch,
+// dependency-free HTTP/1.1 engine that does its own socket I/O, parsing, and
+// connection pooling. They give Piskra a controllable, inspectable HTTP path
+// that works even when libcurl is unavailable (plaintext http only).
+
+static std::mutex g_lowMtx;
+static long long g_lowNextId = 1;
+static std::map<long long, std::shared_ptr<piskra_http::Connection>> g_lowConns;
+
+// Build the same response-map shape as doRequest so callers can use .text/.json
+// /.header/.raiseForStatus uniformly.
+PValue *buildLowResponse(const piskra_http::HttpResponse &r) {
+    PValue *res = p_map(), *respHeaders = p_map(), *multi = p_map(), *responseCookies = p_map();
+    for (const auto &kv : r.headerValues) {
+        PValue *l = p_list();
+        for (const auto &v : kv.second) p_list_add(l, p_string_len(v.data(), (long)v.size()));
+        p_index_set_string(multi, kv.first.c_str(), l);
+        if (!kv.second.empty()) addHeader(respHeaders, kv.first, kv.second.back());
+    }
+    auto sc = r.headerValues.find("set-cookie");
+    if (sc != r.headerValues.end())
+        for (const std::string &c : sc->second) {
+            size_t semi = c.find(';'), eq = c.find('=');
+            if (eq != std::string::npos && (semi == std::string::npos || eq < semi)) {
+                std::string ck = trim(c.substr(0, eq)), cv = trim(c.substr(eq + 1, (semi == std::string::npos ? c.size() : semi) - eq - 1));
+                addHeader(responseCookies, ck, cv);
+            }
+        }
+    p_index_set_string(res, "headers", respHeaders);
+    p_index_set_string(res, "headerValues", multi);
+    p_index_set_string(res, "cookies", responseCookies);
+    p_index_set_string(res, "body", p_string_len(r.body.data(), (long)r.body.size()));
+    p_index_set_string(res, "status", p_int(r.statusCode));
+    p_index_set_string(res, "statusText", p_string_len(r.statusText.data(), (long)r.statusText.size()));
+    p_index_set_string(res, "url", p_string_len(r.url.data(), (long)r.url.size()));
+    p_index_set_string(res, "ok", p_bool(r.statusCode >= 200 && r.statusCode < 300));
+    p_index_set_string(res, "redirected", p_bool(r.redirectCount > 0));
+    p_index_set_string(res, "redirectCount", p_int(r.redirectCount));
+    p_index_set_string(res, "elapsed", p_float(r.elapsedSec));
+    p_index_set_string(res, "bytesReceived", p_int((long long)r.body.size()));
+    auto ct = r.headerMap.find("content-type");
+    addHeader(res, "contentType", ct != r.headerMap.end() ? ct->second : "");
+    PEnv *env = p_env_new(nullptr);
+    p_env_define(env, "body", p_index_string(res, "body"));
+    p_env_define(env, "headers", respHeaders);
+    p_env_define(env, "status", p_int(r.statusCode));
+    addMethod(res, "text", responseText, env);
+    addMethod(res, "bytes", responseBytes, env);
+    addMethod(res, "json", responseJson, env);
+    p_index_set_string(res, "header", p_function(responseHeader, env, "", 2, 0, 0));
+    addMethod(res, "raiseForStatus", responseRaise, env);
+    return res;
+}
+
+// Translate a Piskra options map into http_lib request/options.
+void applyLowOptions(PValue *opts, piskra_http::HttpOptions &ho, piskra_http::HttpRequest &req) {
+    opts = deref(opts);
+    if (opts && tagof(opts) == V_MAP) {
+        for (Entry *e = opts->as.map.first; e; e = e->next) {
+            PValue *k = deref(e->keyValue);
+            if (k && tagof(k) == V_STRING) {
+                std::string name = lower(std::string(k->as.string.data, (size_t)k->as.string.len));
+                std::string val = valueString(e->value);
+                if (!headerToken(name) || !safeHeaderValue(val)) fail("requests: invalid header name or value");
+                req.headers[name] = val;
+            }
+        }
+    }
+    PValue *params = get(opts, "params");
+    if (params) {
+        std::string q; bool first = req.path.find('?') == std::string::npos;
+        auto addParam = [&](const std::string &k, PValue *v) { q += (first ? "?" : "&"); first = false; q += percentEncode(k); q += "="; q += percentEncode(valueString(v)); };
+        PValue *pv = deref(params);
+        if (pv && tagof(pv) == V_MAP) for (Entry *e = pv->as.map.first; e; e = e->next) { PValue *k = deref(e->keyValue); if (k && tagof(k) == V_STRING) addParam(std::string(k->as.string.data, (size_t)k->as.string.len), e->value); }
+        else if (pv && tagof(pv) == V_LIST) for (size_t i = 0; i < pv->as.list.len; i++) { PValue *pair = deref(pv->as.list.items[i]); if (pair && tagof(pair) == V_LIST && pair->as.list.len >= 2) { PValue *k = deref(pair->as.list.items[0]); if (k && tagof(k) == V_STRING) addParam(std::string(k->as.string.data, (size_t)k->as.string.len), pair->as.list.items[1]); } }
+        req.path += q;
+    }
+    PValue *jsonBody = get(opts, "json");
+    if (jsonBody) { std::unordered_map<PValue*, bool> active; req.body = jsonEncode(jsonBody, 0, active); req.headers["content-type"] = "application/json"; }
+    else if (PValue *b = get(opts, "body")) { req.body = valueString(b); }
+    else if (PValue *form = get(opts, "form")) {
+        form = deref(form);
+        if (tagof(form) == V_MAP) {
+            std::string body; bool first = true;
+            for (Entry *e = form->as.map.first; e; e = e->next) {
+                PValue *k = deref(e->keyValue); if (!k || tagof(k) != V_STRING) continue;
+                if (!first) body += '&';
+                first = false;
+                body += percentEncode(std::string(k->as.string.data, (size_t)k->as.string.len)); body += '='; body += percentEncode(valueString(e->value));
+            }
+            req.body = body; req.headers["content-type"] = "application/x-www-form-urlencoded";
+        }
+    }
+    long long t = intOption(opts, "timeout", 30);
+    ho.totalTimeoutMs = (int)(t * 1000);
+    ho.connectTimeoutMs = (int)(intOption(opts, "connectTimeout", std::min<long long>(10, t)) * 1000);
+    ho.readTimeoutMs = (int)(intOption(opts, "readTimeout", t) * 1000);
+    ho.maxBodyBytes = intOption(opts, "maxBytes", 16 * 1024 * 1024);
+    ho.followRedirects = truth(get(opts, "followRedirects"), true);
+    ho.maxRedirects = (int)intOption(opts, "maxRedirects", 5);
+    ho.keepAlive = truth(get(opts, "keepAlive"), true);
+    std::string ua = valueString(get(opts, "userAgent")); if (!ua.empty()) ho.userAgent = ua;
+    std::string bearer = valueString(get(opts, "bearer")); if (!bearer.empty()) ho.bearer = bearer;
+    PValue *auth = get(opts, "auth"); std::string au = valueString(get(auth, "username")), ap = valueString(get(auth, "password"));
+    if (!au.empty() || !ap.empty()) { ho.username = au; ho.password = ap; }
+    std::string hv = valueString(get(opts, "httpVersion")); if (!hv.empty()) ho.httpVersion = hv;
+}
+
+// Pre-flight bounds validation for the low-level engine (mirrors the libcurl
+// path so behaviour stays consistent for http:// requests). Throws before any
+// network I/O, keeping requests.safety tests deterministic.
+void validateLowOptions(PValue *opts) {
+    opts = deref(opts);
+    if (!opts || tagof(opts) != V_MAP) return;
+    long long timeout = intOption(opts, "timeout", 30);
+    if (timeout < 1 || timeout > 3600) fail("requests: timeout must be 1..3600 seconds");
+    long long connectTimeout = intOption(opts, "connectTimeout", std::min<long long>(10, timeout));
+    if (connectTimeout < 1 || connectTimeout > timeout) fail("requests: connectTimeout must be 1..timeout seconds");
+    long long maxBytes = intOption(opts, "maxBytes", 16 * 1024 * 1024);
+    if (maxBytes < 1 || maxBytes > 1024LL * 1024 * 1024) fail("requests: maxBytes must be between 1 byte and 1 GiB");
+    long long maxRedirects = intOption(opts, "maxRedirects", 5);
+    if (maxRedirects < 0 || maxRedirects > 20) fail("requests: maxRedirects must be between 0 and 20");
+}
+
+PValue *doRequestLow(const std::string &method, const std::string &url, PValue *opts) {
+    if (method.empty() || !headerToken(method) || method.size() > 32) fail("requests: method must be a valid HTTP token of at most 32 characters");
+    std::string scheme, host, path; int port;
+    if (!piskra_http::parseUrl(url, scheme, host, port, path, nullptr)) fail("requests: invalid URL");
+    piskra_http::HttpRequest req; req.method = method; req.scheme = scheme; req.host = host; req.port = port; req.path = path;
+    validateLowOptions(opts);
+    piskra_http::HttpOptions ho;
+    applyLowOptions(opts, ho, req);
+    piskra_http::HttpResponse out; std::string err;
+    piskra_http::HttpErr e = piskra_http::exchange(req, ho, out, err);
+    if (e != piskra_http::HttpErr::None) fail("requests: " + std::string(piskra_http::errString(e)) + (err.empty() ? "" : (" (" + err + ")")));
+    return buildLowResponse(out);
+}
+
+PValue *biRaw(PEnv *, long n, PValue **a) {
+    if (n < 2) rawi::fail(P_ERR_TYPE, "requests.raw: expects (method, url[, options])");
+    std::string method, url;
+    if (!stringValue(a[0], method) || !stringValue(a[1], url)) rawi::fail(P_ERR_TYPE, "requests.raw: method and URL must be strings");
+    for (char &c : method) c = (char)std::toupper((unsigned char)c);
+    // https is handled by the libcurl-backed path (TLS); the low-level engine is plaintext.
+    if (lower(url).rfind("https://", 0) == 0) {
+        if (curlAvailable()) return doRequest(method, url, n > 2 ? deref(a[2]) : nullptr, nullptr);
+        fail("requests.raw: https requires the libcurl-backed requests.request (low-level client is plaintext HTTP/1.1)");
+    }
+    return doRequestLow(method, url, n > 2 ? deref(a[2]) : nullptr);
+}
+
+bool lowConnFromEnv(PEnv *env, std::shared_ptr<piskra_http::Connection> &out) {
+    PValue *v = deref(p_env_get(env, "state"));
+    if (!v || !p_is_int(v)) return false;
+    long long id = p_as_int(v);
+    std::lock_guard<std::mutex> l(g_lowMtx);
+    auto it = g_lowConns.find(id);
+    if (it == g_lowConns.end()) return false;
+    out = it->second; return true;
+}
+
+// Core of a single request on a persistent connection (used by Connection.request and verbs).
+PValue *lowConnDo(PEnv *env, const std::string &method, const std::string &target, PValue *opts) {
+    if (!headerToken(method) || method.empty()) fail("Connection: invalid method");
+    std::shared_ptr<piskra_http::Connection> conn;
+    if (!lowConnFromEnv(env, conn) || !conn || !conn->open) fail("Connection: connection is closed");
+    piskra_http::HttpRequest req; req.method = method;
+    if (lower(target).rfind("http://", 0) == 0) {
+        std::string scheme, host, path; int port;
+        if (!piskra_http::parseUrl(target, scheme, host, port, path, nullptr)) fail("Connection: invalid URL");
+        req.scheme = scheme; req.host = host; req.port = port; req.path = path;
+    } else {
+        req.scheme = "http"; req.host = conn->host; req.port = conn->port; req.path = target;
+    }
+    piskra_http::HttpOptions ho;
+    validateLowOptions(opts);
+    applyLowOptions(opts, ho, req);
+    piskra_http::HttpResponse out; std::string err;
+    piskra_http::HttpErr e = piskra_http::sendOn(*conn, req, ho, out, err);
+    if (e != piskra_http::HttpErr::None) fail("Connection: " + std::string(piskra_http::errString(e)) + (err.empty() ? "" : (" (" + err + ")")));
+    return buildLowResponse(out);
+}
+
+PValue *lowConnRequest(PEnv *env, long n, PValue **a) {
+    if (n < 2) rawi::fail(P_ERR_TYPE, "Connection.request: expects (method, target[, options])");
+    std::string method, target;
+    if (!stringValue(a[0], method) || !stringValue(a[1], target)) rawi::fail(P_ERR_TYPE, "Connection.request: method and target must be strings");
+    for (char &c : method) c = (char)std::toupper((unsigned char)c);
+    return lowConnDo(env, method, target, n > 2 ? deref(a[2]) : nullptr);
+}
+#define LOW_CONN_VERB(name, verb) \
+    PValue *name(PEnv *env, long n, PValue **a) { \
+        if (!n) rawi::fail(P_ERR_TYPE, "Connection: expects a target"); \
+        std::string target; if (!stringValue(a[0], target)) rawi::fail(P_ERR_TYPE, "Connection: target must be a string"); \
+        return lowConnDo(env, verb, target, n > 1 ? deref(a[1]) : nullptr); \
+    }
+LOW_CONN_VERB(lowConnGet, "GET") LOW_CONN_VERB(lowConnPost, "POST") LOW_CONN_VERB(lowConnPut, "PUT")
+LOW_CONN_VERB(lowConnPatch, "PATCH") LOW_CONN_VERB(lowConnDelete, "DELETE") LOW_CONN_VERB(lowConnHead, "HEAD")
+LOW_CONN_VERB(lowConnOptions, "OPTIONS")
+
+PValue *lowConnClose(PEnv *env, long, PValue **) {
+    PValue *v = deref(p_env_get(env, "state"));
+    if (v && p_is_int(v)) {
+        long long id = p_as_int(v);
+        std::lock_guard<std::mutex> l(g_lowMtx);
+        auto it = g_lowConns.find(id);
+        if (it != g_lowConns.end()) { piskra_http::releaseConnection(it->second, false); g_lowConns.erase(it); }
+    }
+    return p_nil();
+}
+PValue *lowConnIsOpen(PEnv *env, long, PValue **) {
+    std::shared_ptr<piskra_http::Connection> c;
+    if (lowConnFromEnv(env, c)) return p_bool(c && c->open);
+    return p_bool(false);
+}
+PValue *biConnect(PEnv *, long n, PValue **a) {
+    if (n < 1) rawi::fail(P_ERR_TYPE, "requests.connect: expects (host, port[, options])");
+    std::string host; if (!stringValue(a[0], host)) rawi::fail(P_ERR_TYPE, "requests.connect: host must be a string");
+    PValue *pv = n > 1 ? deref(a[1]) : nullptr;
+    if (!pv || !p_is_int(pv)) rawi::fail(P_ERR_TYPE, "requests.connect: port must be an integer");
+    long long port = p_as_int(pv);
+    if (port <= 0 || port > 65535) fail("requests.connect: invalid port");
+    piskra_http::HttpOptions ho;
+    PValue *opts = n > 2 ? deref(a[2]) : nullptr;
+    if (opts && tagof(opts) == V_MAP) {
+        ho.connectTimeoutMs = (int)(intOption(opts, "connectTimeout", 10) * 1000);
+        std::string ua = valueString(get(opts, "userAgent")); if (!ua.empty()) ho.userAgent = ua;
+        ho.keepAlive = truth(get(opts, "keepAlive"), true);
+    }
+    piskra_http::HttpErr e; std::string err;
+    auto conn = piskra_http::connect(host, (int)port, ho, e, err);
+    if (!conn) fail("requests.connect: " + std::string(piskra_http::errString(e)) + (err.empty() ? "" : (" (" + err + ")")));
+    long long id; { std::lock_guard<std::mutex> l(g_lowMtx); id = g_lowNextId++; g_lowConns[id] = conn; }
+    PValue *m = p_map(); PEnv *env = p_env_new(nullptr);
+    p_env_define(env, "state", p_int(id));
+    p_index_set_string(m, "request", p_function(lowConnRequest, env, "", 3, 0, 0));
+    p_index_set_string(m, "get", p_function(lowConnGet, env, "", 2, 0, 0));
+    p_index_set_string(m, "post", p_function(lowConnPost, env, "", 2, 0, 0));
+    p_index_set_string(m, "put", p_function(lowConnPut, env, "", 2, 0, 0));
+    p_index_set_string(m, "patch", p_function(lowConnPatch, env, "", 2, 0, 0));
+    p_index_set_string(m, "delete", p_function(lowConnDelete, env, "", 2, 0, 0));
+    p_index_set_string(m, "head", p_function(lowConnHead, env, "", 2, 0, 0));
+    p_index_set_string(m, "options", p_function(lowConnOptions, env, "", 2, 0, 0));
+    p_index_set_string(m, "close", p_function(lowConnClose, env, "", 0, 0, 0));
+    p_index_set_string(m, "isOpen", p_function(lowConnIsOpen, env, "", 0, 0, 0));
+    return m;
+}
+PValue *biPoolStats(PEnv *, long, PValue **) {
+    piskra_http::PoolStats s = piskra_http::poolStats();
+    PValue *m = p_map();
+    p_index_set_string(m, "total", p_int((long long)s.total));
+    p_index_set_string(m, "live", p_int((long long)s.live));
+    PValue *ph = p_map();
+    for (auto &kv : s.perHost) p_index_set_string(ph, kv.first.c_str(), p_int((long long)kv.second));
+    p_index_set_string(m, "perHost", ph);
+    return m;
+}
+PValue *biPoolDrain(PEnv *, long, PValue **) {
+    piskra_http::poolDrain();
+    return p_nil();
+}
+
+PValue *biPoolDrain(PEnv *env, long n, PValue **a);
 PValue *requests_init(PEnv *env,long,PValue**){
     auto def=[&](const char*n,PFunction f,long ar){p_env_define(env,n,p_function(f,env,"",ar,0,0));};
-    def("request",biRequest,3);def("get",biGet,2);def("post",biPost,2);def("put",biPut,2);def("patch",biPatch,2);def("delete",biDelete,2);def("head",biHead,2);def("options",biOptions,2);def("session",biSession,0);return p_nil();
+    def("request",biRequest,3);def("get",biGet,2);def("post",biPost,2);def("put",biPut,2);def("patch",biPatch,2);def("delete",biDelete,2);def("head",biHead,2);def("options",biOptions,2);def("session",biSession,0);
+    def("raw",biRaw,3);def("connect",biConnect,2);def("poolStats",biPoolStats,0);def("poolDrain",biPoolDrain,0);return p_nil();
 }
 }
 extern "C" void piskra_register_requests_builtin(void){
-    p_module_register("requests","requests",requests_init,"request,get,post,put,patch,delete,head,options,session",1);
+    p_module_register("requests","requests",requests_init,"request,get,post,put,patch,delete,head,options,session,raw,connect,poolStats,poolDrain",1);
 }

@@ -114,6 +114,21 @@ private:
     bool emitTypeTestTruth(const Expr& e, const std::string& env, std::string& truth);
     std::string icDataSlot();
     void emitICRead(const std::string& out, const std::string& obj, const std::string& key, bool field);
+    /* Inline tagged-SMI integer arithmetic for + - * / %: when BOTH operands are
+       small tagged integers (low bit set), compute the result with raw shifts
+       and fall back to the runtime operator only on a non-integer operand or an
+       integer overflow. Avoids the p_add/p_sub/p_mul/p_div/p_mod call, the
+       meta_arith dispatch, and the resource-stack own() on the common integer
+       case. Semantically identical to the runtime (raw_int encodes in-range
+       integers; out-of-range / non-int falls back to the same runtime helper). */
+    void emitInlineArith(const std::string& out, const std::string& a, const std::string& b, char op);
+    /* Load the runtime tag of `obj` (a PValue* that may be a tagged small
+       integer) into `out` WITHOUT dereferencing a tagged int. The tag word
+       sits at offset 0 of a heap PValue; a true tagged int carries its value
+       in the pointer's low bit and is not a heap object, so reading offset 0
+       would fault. We test the low bit first: set => V_INT, else load the
+       heap tag word. */
+    void emitTagOf(const std::string& out, const std::string& obj);
     void emitPackedIntLoad(const std::string& out, const std::string& items, const std::string& index, const std::string& width);
     void emitPackedIntStore(const std::string& items, const std::string& index, const std::string& value, const std::string& width);
     void emitIntWidthFitGuard(const std::string& value, const std::string& width, const std::string& successLabel, const std::string& failLabel);
@@ -127,7 +142,13 @@ private:
     bool isNativeIntExpr(const Expr& expr) const;
     bool isNativeBoolExpr(const Expr& expr) const;
     std::string nativeIntExpr(const Expr& expr);
-    std::string nativeBoolExpr(const Expr& expr);
+    std::string nativeBoolExpr(const Expr& expr, const std::string& env);
+    /* If `s` is a `for x in range(...)` loop whose counter can be a native
+       up-counter (1 or 2 args, or 3 with a literal step of 1) and `range` is
+       the unshadowed builtin, set *lo and *hi to the bound expressions (lo may
+       be null for the one-arg form) and return true. The caller routes such
+       loops through the same native-counter code path as `for i = lo, hi`. */
+    bool rangeForBounds(const Stmt& s, const Expr*& lo, const Expr*& hi) const;
     bool needsChildEnvironment(const std::vector<StmtPtr>& stmts) const;
     bool canReuseIterationEnvironment(const std::vector<StmtPtr>& stmts, const std::string& first, const std::string& second) const;
     void emitTypeCheck(const std::string& value, const std::string& descriptor);
