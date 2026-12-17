@@ -30,16 +30,21 @@ jobs:
       - name: Build and package
         shell: bash
         run: |
-          exec > >(tee "$RUNNER_TEMP/build.log") 2>&1
-          trap 'tail -n 25 "$RUNNER_TEMP/build.log" | while IFS= read -r line; do echo "::error::$line"; done' ERR
-          make release -j2
-          mkdir -p "$RUNNER_TEMP/package"
-          make install DESTDIR="$RUNNER_TEMP/package" PREFIX=/piskra
-          cp examples/hello.pis "$RUNNER_TEMP/package/piskra/"
-          cd "$RUNNER_TEMP"
-          package/piskra/bin/piskra --version
-          package/piskra/bin/piskra run package/piskra/hello.pis
-          tar -C package -czf "piskra-${{ matrix.name }}.tar.gz" piskra
+          package_build() (
+            set -e
+            make release -j2
+            mkdir -p "$RUNNER_TEMP/package"
+            make install DESTDIR="$RUNNER_TEMP/package" PREFIX=/piskra
+            cp examples/hello.pis "$RUNNER_TEMP/package/piskra/"
+            cd "$RUNNER_TEMP"
+            package/piskra/bin/piskra --version
+            package/piskra/bin/piskra run package/piskra/hello.pis
+            tar -C package -czf "piskra-${{ matrix.name }}.tar.gz" piskra
+          )
+          if ! package_build >"$RUNNER_TEMP/build.log" 2>&1; then
+            tail -n 30 "$RUNNER_TEMP/build.log" | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
       - name: Publish package
         env:
           GH_TOKEN: ${{ github.token }}
