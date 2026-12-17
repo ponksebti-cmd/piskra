@@ -30,6 +30,8 @@ jobs:
       - name: Build and package
         shell: bash
         run: |
+          exec > >(tee "$RUNNER_TEMP/build.log") 2>&1
+          trap 'tail -n 25 "$RUNNER_TEMP/build.log" | while IFS= read -r line; do echo "::error::$line"; done' ERR
           make release -j2
           mkdir -p "$RUNNER_TEMP/package"
           make install DESTDIR="$RUNNER_TEMP/package" PREFIX=/piskra
