@@ -341,6 +341,40 @@
     });
   }
 
+  const downloadsDialog = document.getElementById("downloads");
+  if (downloadsDialog && typeof downloadsDialog.showModal === "function") {
+    document.querySelectorAll("[data-open-downloads]").forEach((link) => {
+      link.addEventListener("click", (event) => {
+        event.preventDefault();
+        if (!downloadsDialog.open) downloadsDialog.showModal();
+      });
+    });
+    downloadsDialog.addEventListener("click", (event) => {
+      if (event.target === downloadsDialog) downloadsDialog.close();
+    });
+  }
+
+  // Only expose direct downloads after the release actually contains the asset.
+  // If GitHub is unreachable, the release-page links remain usable.
+  const downloadLinks = document.querySelectorAll("[data-asset]");
+  if (downloadLinks.length) {
+    fetch("https://api.github.com/repos/ponksebti-cmd/piskra/releases/tags/downloads-v0.1.0")
+      .then((response) => { if (!response.ok) throw new Error("Release unavailable"); return response.json(); })
+      .then((release) => {
+        const available = new Set((release.assets || []).map((asset) => asset.name));
+        downloadLinks.forEach((link) => {
+          const name = link.dataset.asset;
+          if (available.has(name)) {
+            link.href = `https://github.com/ponksebti-cmd/piskra/releases/download/downloads-v0.1.0/${encodeURIComponent(name)}`;
+            link.textContent = "Download .tar.gz ↓";
+          } else {
+            link.textContent = "Not available yet · release details ↗";
+          }
+        });
+      })
+      .catch(() => {});
+  }
+
   if ("IntersectionObserver" in window) {
     const links = [...document.querySelectorAll("[data-scroll-link]")];
     const sections = links

@@ -1,2 +1,5 @@
 # Unified diff context lines start with a space, including tab-indented and empty lines.
 tools/*.patch whitespace=-blank-at-eol,-space-before-tab
+
+# Patch files must retain LF line endings for git apply on Windows.
+tools/*.patch text eol=lf

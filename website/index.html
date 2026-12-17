@@ -10,8 +10,8 @@
     />
     <title>Piskra — Simple syntax. Native speed.</title>
     <link rel="icon" href="assets/mark.svg?v=2" type="image/svg+xml" />
-    <link rel="stylesheet" href="styles.css?v=5" />
-    <script src="app.js?v=5" defer></script>
+    <link rel="stylesheet" href="styles.css?v=8" />
+    <script src="app.js?v=7" defer></script>
   </head>
   <body>
     <a class="skip-link" href="#main">Skip to content</a>
@@ -23,6 +23,7 @@
           ></a
         >
         <nav class="nav-links" id="site-nav" aria-label="Main navigation">
+          <a href="https://github.com/ponksebti-cmd/piskra/releases/tag/downloads-v0.1.0" data-open-downloads>Download</a>
           <a href="#features" data-scroll-link>Features</a>
           <a href="#benchmarks" data-scroll-link>Benchmarks</a>
           <a href="#limits" data-scroll-link>Limits</a>
@@ -40,8 +41,8 @@
                 d="M12 .8a11.2 11.2 0 0 0-3.54 21.83c.56.1.77-.24.77-.54v-2.1c-3.14.68-3.8-1.34-3.8-1.34-.51-1.3-1.25-1.65-1.25-1.65-1.02-.7.08-.69.08-.69 1.13.08 1.72 1.16 1.72 1.16 1 1.71 2.62 1.22 3.26.93.1-.72.39-1.22.71-1.5-2.51-.29-5.15-1.26-5.15-5.6 0-1.24.44-2.25 1.16-3.05-.12-.29-.5-1.45.11-3.02 0 0 .95-.3 3.1 1.16a10.8 10.8 0 0 1 5.64 0c2.15-1.46 3.1-1.16 3.1-1.16.61 1.57.23 2.73.11 3.02.72.8 1.16 1.81 1.16 3.05 0 4.35-2.65 5.3-5.17 5.58.41.35.77 1.04.77 2.1v3.11c0 .3.2.65.78.54A11.2 11.2 0 0 0 12 .8Z"
               /></svg
           ></a>
-          <a class="button button-primary button-small" href="#quickstart"
-            >Get started <span aria-hidden="true">→</span></a
+          <a class="button button-primary button-small" href="https://github.com/ponksebti-cmd/piskra/releases/tag/downloads-v0.1.0" data-open-downloads
+            >Download <span aria-hidden="true">→</span></a
           >
           <button
             class="menu-toggle"
@@ -79,8 +80,8 @@
                 helpers and concurrency without an interpreter.
               </p>
               <div class="hero-actions">
-                <a class="button button-primary" href="#quickstart"
-                  >Try Piskra
+                <a class="button button-primary" href="https://github.com/ponksebti-cmd/piskra/releases/tag/downloads-v0.1.0" data-open-downloads
+                  >Download Piskra
                   <svg
                     viewBox="0 0 24 24"
                     fill="none"
@@ -235,14 +236,14 @@ for name in names {
           </div>
           <div class="feature-grid">
             <article class="feature-card">
-              <h3>Native compilation</h3>
+              <h3><svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></svg><span>Native compilation</span></h3>
               <p>
                 QBE lowers Piskra to native machine code. There is no VM loop or
                 interpreter between your program and the CPU.
               </p>
             </article>
             <article class="feature-card">
-              <h3>One dynamic language model</h3>
+              <h3><svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10m0 0-3-3m3 3-3 3M20 17H10m0 0 3-3m-3 3 3 3"/></svg><span>One dynamic language model</span></h3>
               <p>
                 Rebind names, mix values in collections, and use runtime
                 reflection. Optional annotations check values without creating a
@@ -250,7 +251,7 @@ for name in names {
               </p>
             </article>
             <article class="feature-card">
-              <h3>Anonymous functions &amp; cute arrows</h3>
+              <h3><svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 17 9 7l5 10M6 14h6m3-2h5m-2-2 2 2-2 2"/></svg><span>Anonymous functions &amp; cute arrows</span></h3>
               <p>
                 Functions are values. Write <code>function(n) { ... }</code> or
                 the compact <code>n =&gt; n * 2</code>; pass them as callbacks,
@@ -261,7 +262,7 @@ for name in names {
               </p>
             </article>
             <article class="feature-card">
-              <h3>Native concurrency</h3>
+              <h3><svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h5l3 7 3-7h5M4 19h5l3-7 3 7h5"/><circle cx="4" cy="5" r="1"/><circle cx="20" cy="19" r="1"/></svg><span>Native concurrency</span></h3>
               <p>
                 Use <code>spawn</code>, <code>parallel</code> and
                 <code>await</code>, or declare async and thread functions when
@@ -272,7 +273,7 @@ for name in names {
               </p>
             </article>
             <article class="feature-card">
-              <h3>Strings &amp; built-in tools</h3>
+              <h3><svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h16M7 5v6m10-6v6M6 19l3-6 3 6m-5-2h4m4-4v6m0-3h3a1.5 1.5 0 0 1 0 3h-3"/></svg><span>Strings &amp; built-in tools</span></h3>
               <p>
                 Trim, split, join, replace and search strings; use collections,
                 maps, modules and native C/C++ imports.
@@ -282,7 +283,7 @@ for name in names {
               </p>
             </article>
             <article class="feature-card">
-              <h3>Optimized where it is safe</h3>
+              <h3><svg class="feature-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4 6v5c0 5 3.5 8.5 8 10 4.5-1.5 8-5 8-10V6l-8-3zM8.5 12l2.5 2.5 4.5-5"/></svg><span>Optimized where it is safe</span></h3>
               <p>
                 Proven integer paths stay unboxed; uncertain values keep normal
                 dynamic behavior. Reference counting and cycle collection handle
@@ -290,39 +291,24 @@ for name in names {
               </p>
             </article>
           </div>
-          <div class="quickstart" id="quickstart">
-            <div class="quickstart-label">
-              <svg
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.8"
-                aria-hidden="true"
-              >
-                <path d="m5 7 5 5-5 5m8 0h6" />
-              </svg>
-              <div>
-                <strong>Build and run the hello example.</strong
-                ><span
-                  >Requires a C compiler and a C++17 toolchain; first build
-                  downloads pinned QBE.</span
-                >
-              </div>
-            </div>
-            <div class="command">
-              <code id="quickstart-code"
-                >make release &amp;&amp; ./piskra run examples/hello.pis</code
-              ><button
-                class="copy-button"
-                data-copy="#quickstart-code"
-                aria-label="Copy command"
-              >
-                <span data-copy-label>Copy</span>
-              </button>
-            </div>
-          </div>
         </div>
       </section>
+
+      <dialog class="downloads-dialog" id="downloads" aria-labelledby="downloads-title">
+        <div class="downloads-dialog-inner">
+          <form method="dialog" class="downloads-close-form"><button class="downloads-close" aria-label="Close downloads">×</button></form>
+          <div class="section-head">
+            <div><span class="section-kicker">Get Piskra</span><h2 id="downloads-title">Download the compiler.</h2></div>
+            <p class="section-intro">Choose your platform. Packages include the compiler, QBE backend and runtime sources.</p>
+          </div>
+          <div class="download-grid">
+            <article class="download-card"><div class="download-card-top"><span class="download-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8h14v10H5zM8 11l2 2-2 2m4 0h3M9 5h6"/></svg></span><span class="download-number">01 / LINUX</span></div><h3>Linux</h3><p>x86-64 · glibc 2.35 or newer</p><a class="download-link" data-asset="piskra-linux-x86_64.tar.gz" href="https://github.com/ponksebti-cmd/piskra/releases/tag/downloads-v0.1.0">View release ↗</a></article>
+            <article class="download-card"><div class="download-card-top"><span class="download-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="16" height="12" rx="2"/><path d="M9 21h6m-3-4v4"/></svg></span><span class="download-number">02 / MACOS</span></div><h3>macOS</h3><p>Intel x86-64</p><a class="download-link" data-asset="piskra-macos-x86_64.tar.gz" href="https://github.com/ponksebti-cmd/piskra/releases/tag/downloads-v0.1.0">View release ↗</a><p>Apple silicon</p><a class="download-link" data-asset="piskra-macos-arm64.tar.gz" href="https://github.com/ponksebti-cmd/piskra/releases/tag/downloads-v0.1.0">View release ↗</a></article>
+            <article class="download-card"><div class="download-card-top"><span class="download-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5 10.5 4v7H4zm8.5-2L20 2v9h-7.5zM4 13h6.5v7L4 18.5zm8.5 0H20v9l-7.5-1.5z"/></svg></span><span class="download-number">03 / WINDOWS</span></div><h3>Windows</h3><p>x86-64 · experimental</p><a class="download-link" data-asset="piskra-windows-x86_64.tar.gz" href="https://github.com/ponksebti-cmd/piskra/releases/tag/downloads-v0.1.0">View release ↗</a></article>
+          </div>
+          <p class="download-note">A C compiler and C++17 toolchain are needed to compile programs. On Windows, use MinGW-w64 with winpthreads. Extract the archive and keep its folders together. <a href="https://github.com/ponksebti-cmd/piskra/releases/tag/downloads-v0.1.0">See release details ↗</a></p>
+        </div>
+      </dialog>
 
       <section class="section" id="benchmarks">
         <div class="container">
