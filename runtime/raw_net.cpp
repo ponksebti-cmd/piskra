@@ -91,7 +91,7 @@ sock_t findSock(long long h, const char *fn) {
     return s;
 }
 
-sock_t sockArg(PValue **a, long n, long i, const char *fn) {
+sock_t sockArg(PValue **a, int64_t n, int64_t i, const char *fn) {
     long long h;
     if (!rawi::intArg(a, n, i, h)) {
         std::string msg = std::string("raw.net.") + fn + ": expects a socket handle";
@@ -107,7 +107,7 @@ long long registerSock(sock_t s) {
     return h;
 }
 
-void needStr(PValue **a, long n, long i, std::string &out, const char *msg) {
+void needStr(PValue **a, int64_t n, int64_t i, std::string &out, const char *msg) {
     const char *d; size_t len;
     if (!rawi::strArg(a, n, i, &d, &len)) rawi::fail(P_ERR_TYPE, msg);
     out.assign(d, len);
@@ -137,7 +137,7 @@ sockaddr_in makeAddr(const std::string &host, long long port) {
     return sin;
 }
 
-long long portArg(PValue **a, long n, long i, const char *fn) {
+long long portArg(PValue **a, int64_t n, int64_t i, const char *fn) {
     long long port;
     if (!rawi::intArg(a, n, i, port) || port < 0 || port > 65535) {
         std::string msg = std::string("raw.net.") + fn + ": expects a port in [0, 65535]";
@@ -146,7 +146,7 @@ long long portArg(PValue **a, long n, long i, const char *fn) {
     return port;
 }
 
-PValue *bi_tcpServer(PEnv *, long n, PValue **a) {
+PValue *bi_tcpServer(PEnv *, int64_t n, PValue **a) {
     ensureNet();
     long long port = portArg(a, n, 0, "tcpServer");
     sock_t s = socket(AF_INET, SOCK_STREAM, 0);
@@ -173,7 +173,7 @@ PValue *bi_tcpServer(PEnv *, long n, PValue **a) {
     return p_int(registerSock(s));
 }
 
-PValue *bi_tcpClient(PEnv *, long n, PValue **a) {
+PValue *bi_tcpClient(PEnv *, int64_t n, PValue **a) {
     ensureNet();
     std::string host;
     needStr(a, n, 0, host, "raw.net.tcpClient: expects (host, port)");
@@ -192,7 +192,7 @@ PValue *bi_tcpClient(PEnv *, long n, PValue **a) {
     return p_int(registerSock(s));
 }
 
-PValue *bi_accept(PEnv *, long n, PValue **a) {
+PValue *bi_accept(PEnv *, int64_t n, PValue **a) {
     sock_t srv = sockArg(a, n, 0, "accept");
     for (;;) {
         sock_t c = accept(srv, nullptr, nullptr);
@@ -206,14 +206,14 @@ PValue *bi_accept(PEnv *, long n, PValue **a) {
     failNet("accept", "accept() failed");
 }
 
-PValue *bi_udp(PEnv *, long, PValue **) {
+PValue *bi_udp(PEnv *, int64_t, PValue **) {
     ensureNet();
     sock_t s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s == BAD_SOCK) failNet("udp", "socket() failed");
     return p_int(registerSock(s));
 }
 
-PValue *bi_bindUdp(PEnv *, long n, PValue **a) {
+PValue *bi_bindUdp(PEnv *, int64_t n, PValue **a) {
     sock_t s = sockArg(a, n, 0, "bindUdp");
     long long port = portArg(a, n, 1, "bindUdp");
     sockaddr_in sin = makeAddr("", port);
@@ -222,7 +222,7 @@ PValue *bi_bindUdp(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_localPort(PEnv *, long n, PValue **a) {
+PValue *bi_localPort(PEnv *, int64_t n, PValue **a) {
     sock_t s = sockArg(a, n, 0, "localPort");
     sockaddr_in sin;
     socklen_t len = sizeof(sin);
@@ -231,7 +231,7 @@ PValue *bi_localPort(PEnv *, long n, PValue **a) {
     return p_int((long long)ntohs(sin.sin_port));
 }
 
-PValue *bi_localAddr(PEnv *, long n, PValue **a) {
+PValue *bi_localAddr(PEnv *, int64_t n, PValue **a) {
     sock_t s = sockArg(a, n, 0, "localAddr");
     sockaddr_in sin;
     socklen_t len = sizeof(sin);
@@ -245,7 +245,7 @@ PValue *bi_localAddr(PEnv *, long n, PValue **a) {
     return map;
 }
 
-PValue *bi_send(PEnv *, long n, PValue **a) {
+PValue *bi_send(PEnv *, int64_t n, PValue **a) {
     sock_t s = sockArg(a, n, 0, "send");
     const char *d; size_t len;
     if (!rawi::strArg(a, n, 1, &d, &len))
@@ -261,7 +261,7 @@ PValue *bi_send(PEnv *, long n, PValue **a) {
 #endif
 }
 
-PValue *bi_sendAll(PEnv *, long n, PValue **a) {
+PValue *bi_sendAll(PEnv *, int64_t n, PValue **a) {
     sock_t s = sockArg(a, n, 0, "sendAll");
     const char *d; size_t len;
     if (!rawi::strArg(a, n, 1, &d, &len))
@@ -284,7 +284,7 @@ PValue *bi_sendAll(PEnv *, long n, PValue **a) {
     return p_int((long long)sent);
 }
 
-PValue *bi_recv(PEnv *, long n, PValue **a) {
+PValue *bi_recv(PEnv *, int64_t n, PValue **a) {
     sock_t s = sockArg(a, n, 0, "recv");
     long long count;
     if (!rawi::intArg(a, n, 1, count) || count < 0)
@@ -301,10 +301,10 @@ PValue *bi_recv(PEnv *, long n, PValue **a) {
     }
 #endif
     // r == 0: orderly EOF -> empty string
-    return p_string_len(buf.data(), (long)r);
+    return p_string_len(buf.data(), (int64_t)r);
 }
 
-PValue *bi_recvAll(PEnv *, long n, PValue **a) {
+PValue *bi_recvAll(PEnv *, int64_t n, PValue **a) {
     sock_t s = sockArg(a, n, 0, "recvAll");
     long long count;
     if (!rawi::intArg(a, n, 1, count) || count < 0)
@@ -331,7 +331,7 @@ PValue *bi_recvAll(PEnv *, long n, PValue **a) {
     return rawi::makeStr(out);
 }
 
-PValue *bi_sendTo(PEnv *, long n, PValue **a) {
+PValue *bi_sendTo(PEnv *, int64_t n, PValue **a) {
     sock_t s = sockArg(a, n, 0, "sendTo");
     const char *d; size_t len;
     std::string host;
@@ -351,7 +351,7 @@ PValue *bi_sendTo(PEnv *, long n, PValue **a) {
 #endif
 }
 
-PValue *bi_recvFrom(PEnv *, long n, PValue **a) {
+PValue *bi_recvFrom(PEnv *, int64_t n, PValue **a) {
     sock_t s = sockArg(a, n, 0, "recvFrom");
     long long count;
     if (!rawi::intArg(a, n, 1, count) || count < 0)
@@ -369,13 +369,13 @@ PValue *bi_recvFrom(PEnv *, long n, PValue **a) {
     char ipbuf[64];
     const char *host = inet_ntop(AF_INET, &from.sin_addr, ipbuf, sizeof(ipbuf));
     PValue *map = p_map();
-    p_index_set_string(map, "data", p_string_len(buf.data(), (long)r));
+    p_index_set_string(map, "data", p_string_len(buf.data(), (int64_t)r));
     p_index_set_string(map, "host", p_string(host ? host : ""));
     p_index_set_string(map, "port", p_int((long long)ntohs(from.sin_port)));
     return map;
 }
 
-PValue *bi_close(PEnv *, long n, PValue **a) {
+PValue *bi_close(PEnv *, int64_t n, PValue **a) {
     long long h;
     if (!rawi::intArg(a, n, 0, h))
         rawi::fail(P_ERR_TYPE, "raw.net.close: expects a socket handle");
@@ -397,7 +397,7 @@ PValue *bi_close(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_setNonBlocking(PEnv *, long n, PValue **a) {
+PValue *bi_setNonBlocking(PEnv *, int64_t n, PValue **a) {
     sock_t s = sockArg(a, n, 0, "setNonBlocking");
     PValue *v = n > 1 ? deref(a[1]) : nullptr;
     bool on = v && ((tagof(v) == V_BOOL && v->as.boolean) || (p_is_int(v) && p_as_int(v) != 0));
@@ -414,7 +414,7 @@ PValue *bi_setNonBlocking(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_setTimeout(PEnv *, long n, PValue **a) {
+PValue *bi_setTimeout(PEnv *, int64_t n, PValue **a) {
     sock_t s = sockArg(a, n, 0, "setTimeout");
     double secs;
     if (!rawi::numArg(a, n, 1, secs) || secs < 0)
@@ -433,7 +433,7 @@ PValue *bi_setTimeout(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_resolve(PEnv *, long n, PValue **a) {
+PValue *bi_resolve(PEnv *, int64_t n, PValue **a) {
     ensureNet();
     std::string host;
     needStr(a, n, 0, host, "raw.net.resolve: expects a hostname");
@@ -455,26 +455,26 @@ PValue *bi_resolve(PEnv *, long n, PValue **a) {
     return list;
 }
 
-PValue *bi_poll(PEnv *, long n, PValue **a) {
+PValue *bi_poll(PEnv *, int64_t n, PValue **a) {
     ensureNet();
     double timeout = -1;
     PValue *readLst = n > 0 ? deref(a[0]) : nullptr;
     PValue *writeLst = n > 1 ? deref(a[1]) : nullptr;
     if (n > 2 && !rawi::numArg(a, n, 2, timeout))
         rawi::fail(P_ERR_TYPE, "raw.net.poll: expects (readList, writeList, timeoutSeconds)");
-    long nr = rawi::listLen(readLst);
-    long nw = rawi::listLen(writeLst);
+    int64_t nr = rawi::listLen(readLst);
+    int64_t nw = rawi::listLen(writeLst);
     if (nr < 0 || nw < 0)
         rawi::fail(P_ERR_TYPE, "raw.net.poll: expects (readList, writeList, timeoutSeconds)");
     struct pollItem { long long handle; sock_t s; };
     std::vector<pollItem> reads, writes;
-    for (long i = 0; i < nr; i++) {
+    for (int64_t i = 0; i < nr; i++) {
         long long h;
         if (!rawi::listIntArg(readLst, i, h))
             rawi::fail(P_ERR_TYPE, "raw.net.poll: read list must contain socket handles");
         reads.push_back(pollItem{h, findSock(h, "poll")});
     }
-    for (long i = 0; i < nw; i++) {
+    for (int64_t i = 0; i < nw; i++) {
         long long h;
         if (!rawi::listIntArg(writeLst, i, h))
             rawi::fail(P_ERR_TYPE, "raw.net.poll: write list must contain socket handles");
@@ -531,7 +531,7 @@ PValue *bi_poll(PEnv *, long n, PValue **a) {
 void raw_net_define(PEnv *env) {
     ensureNet();
     PValue *net = p_map();
-    auto def = [&](const char *name, PFunction fn, long params) {
+    auto def = [&](const char *name, PFunction fn, int64_t params) {
         p_index_set_string(net, name, p_function(fn, env, "", params, 0, 0));
     };
     def("tcpServer", bi_tcpServer, 1);

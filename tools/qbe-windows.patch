@@ -1,0 +1,484 @@
+diff --git a/Makefile b/Makefile
+index 8813bd6..cebcc9e 100644
+--- a/Makefile
++++ b/Makefile
+@@ -36,6 +36,10 @@ config.h:
+ 		echo "#define Defasm Gasmacho";        \
+ 		echo "#define Deftgt T_amd64_sysv";    \
+ 		;;                                     \
++	MINGW*|MSYS*|CYGWIN*)                         \
++		echo "#define Defasm Gascoff";         \
++		echo "#define Deftgt T_amd64_windows"; \
++		;;                                     \
+ 	*)                                             \
+ 		echo "#define Defasm Gaself";          \
+ 		case `uname -m` in                     \
+diff --git a/all.h b/all.h
+index c8ec93c..75490b0 100644
+--- a/all.h
++++ b/all.h
+@@ -528,6 +528,7 @@ void rega(Fn *);
+ enum Asm {
+ 	Gasmacho,
+ 	Gaself,
++	Gascoff,
+ };
+ extern char *gasloc;
+ extern char *gassym;
+diff --git a/amd64/all.h b/amd64/all.h
+index 3a2db0e..3783d13 100644
+--- a/amd64/all.h
++++ b/amd64/all.h
+@@ -57,6 +57,8 @@ struct Amd64Op {
+ extern Amd64Op amd64_op[];
+ 
+ /* sysv.c (abi) */
++int amd64_windows(void);
++extern int amd64_windows_rclob[];
+ extern int amd64_sysv_rsave[];
+ extern int amd64_sysv_rclob[];
+ bits amd64_sysv_retregs(Ref, int[2]);
+diff --git a/amd64/emit.c b/amd64/emit.c
+index b8e9e8e..e4706e2 100644
+--- a/amd64/emit.c
++++ b/amd64/emit.c
+@@ -152,7 +152,7 @@ slot(int s, Fn *fn)
+ 	/* specific to NAlign == 3 */
+ 	if (x.i < 0)
+ 		return -4 * x.i;
+-	else if (fn->vararg)
++	else if (fn->vararg && !amd64_windows())
+ 		return -176 + -4 * (fn->slot - x.i);
+ 	else
+ 		return -4 * (fn->slot - x.i);
+@@ -522,12 +522,25 @@ emitins(Ins i, Fn *fn, FILE *f)
+ 	}
+ }
+ 
++static uint64_t
++windows_xmm_bytes(Fn *fn)
++{
++	uint64_t n = 16; int r; /* XMM15 is the emitter scratch register */
++	for (r=XMM6; r<=XMM14; r++) if (fn->reg & BIT(r)) n += 16;
++	return n;
++}
++
+ static uint64_t
+ framesz(Fn *fn)
+ {
+-	uint64_t i, o, f;
++	uint64_t i, o, f, g;
+ 
+ 	/* specific to NAlign == 3 */
++	if (amd64_windows()) {
++		for (i=0, g=0; amd64_windows_rclob[i]>=0; i++) if (fn->reg & BIT(amd64_windows_rclob[i])) g++;
++		f = (fn->slot + 3) & -4; f *= 4; f += windows_xmm_bytes(fn);
++		return f + ((f + 8*g) & 15);
++	}
+ 	for (i=0, o=0; i<NCLR; i++)
+ 		o ^= 1 & (fn->reg >> amd64_sysv_rclob[i]);
+ 	f = fn->slot;
+@@ -546,28 +559,47 @@ amd64_emitfn(Fn *fn, FILE *f)
+ 	static int id0;
+ 	Blk *b, *s;
+ 	Ins *i, itmp;
+-	int *r, c, o, n, lbl;
++	int *r, c, o, n, lbl, xr;
++	uint64_t xmmoff, gprBytes;
+ 	uint64_t fs;
+ 
+ 	gasemitlnk(fn->name, &fn->lnk, ".text", f);
+-	fputs("\tpushq %rbp\n\tmovq %rsp, %rbp\n", f);
++	fputs("\tpushq %rbp\n", f);
++	if (amd64_windows()) fputs("\t.seh_pushreg %rbp\n", f);
++	fputs("\tmovq %rsp, %rbp\n", f);
++	if (amd64_windows()) fputs("\t.seh_setframe %rbp, 0\n", f);
+ 	fs = framesz(fn);
+-	if (fs)
++	if (fs) {
+ 		fprintf(f, "\tsubq $%"PRIu64", %%rsp\n", fs);
+-	if (fn->vararg) {
++		if (amd64_windows()) fprintf(f, "\t.seh_stackalloc %"PRIu64"\n", fs);
++	}
++	if (amd64_windows() && fn->vararg) {
++		static int gp[] = {RCX, RDX, R8, R9};
++		for (n=0; n<4; n++) fprintf(f, "\tmovq %%%s, %d(%%rbp)\n", rname[gp[n]][0], 16+n*8);
++	} else if (fn->vararg) {
+ 		o = -176;
+ 		for (r=amd64_sysv_rsave; r<&amd64_sysv_rsave[6]; r++, o+=8)
+ 			fprintf(f, "\tmovq %%%s, %d(%%rbp)\n", rname[*r][0], o);
+ 		for (n=0; n<8; ++n, o+=16)
+ 			fprintf(f, "\tmovaps %%xmm%d, %d(%%rbp)\n", n, o);
+ 	}
+-	for (r=amd64_sysv_rclob; r<&amd64_sysv_rclob[NCLR]; r++)
++	if (amd64_windows()) {
++		gprBytes = 0; for (r=amd64_windows_rclob; *r>=0; r++) if (fn->reg & BIT(*r)) gprBytes += 8;
++		xmmoff = 4 * ((fn->slot + 3) & -4);
++		for (xr=XMM6; xr<=XMM15; xr++) if (xr == XMM15 || (fn->reg & BIT(xr))) {
++			xmmoff += 16; fprintf(f, "\tmovdqu %%xmm%d, -%"PRIu64"(%%rbp)\n", xr-XMM0, xmmoff);
++			fprintf(f, "\t.seh_savexmm %%xmm%d, %"PRIu64"\n", xr-XMM0, fs + gprBytes - xmmoff);
++		}
++	}
++	for (r=amd64_windows() ? amd64_windows_rclob : amd64_sysv_rclob; *r>=0; r++)
+ 		if (fn->reg & BIT(*r)) {
+ 			itmp.arg[0] = TMP(*r);
+ 			emitf("pushq %L0", &itmp, fn, f);
++			if (amd64_windows()) fprintf(f, "\t.seh_pushreg %%%s\n", rname[*r][0]);
+ 			fs += 8;
+ 		}
+ 
++	if (amd64_windows()) fputs("\t.seh_endprologue\n", f);
+ 	for (lbl=0, b=fn->start; b; b=b->link) {
+ 		if (lbl || b->npred > 1)
+ 			fprintf(f, "%sbb%d:\n", gasloc, id0+b->id);
+@@ -582,11 +614,18 @@ amd64_emitfn(Fn *fn, FILE *f)
+ 					"\tsubq $%"PRIu64", %%rsp\n",
+ 					fs
+ 				);
+-			for (r=&amd64_sysv_rclob[NCLR]; r>amd64_sysv_rclob;)
++			for (r=amd64_windows() ? amd64_windows_rclob : amd64_sysv_rclob; *r>=0; r++);
++			while (r>(amd64_windows() ? amd64_windows_rclob : amd64_sysv_rclob))
+ 				if (fn->reg & BIT(*--r)) {
+ 					itmp.arg[0] = TMP(*r);
+ 					emitf("popq %L0", &itmp, fn, f);
+ 				}
++			if (amd64_windows()) {
++				xmmoff = 4 * ((fn->slot + 3) & -4);
++				for (xr=XMM6; xr<=XMM15; xr++) if (xr == XMM15 || (fn->reg & BIT(xr))) {
++					xmmoff += 16; fprintf(f, "\tmovdqu -%"PRIu64"(%%rbp), %%xmm%d\n", xmmoff, xr-XMM0);
++				}
++			}
+ 			fprintf(f,
+ 				"\tleave\n"
+ 				"\tret\n"
+diff --git a/amd64/sysv.c b/amd64/sysv.c
+index e9f3d6b..0434641 100644
+--- a/amd64/sysv.c
++++ b/amd64/sysv.c
+@@ -77,7 +77,7 @@ typclass(AClass *a, Typ *t)
+ 	a->size = sz;
+ 	a->align = t->align;
+ 
+-	if (t->isdark || sz > 16 || sz == 0) {
++	if (t->isdark || sz > (amd64_windows() ? 8u : 16u) || sz == 0) {
+ 		/* large or unaligned structures are
+ 		 * required to be passed in memory
+ 		 */
+@@ -159,6 +159,32 @@ argsclass(Ins *i0, Ins *i1, AClass *ac, int op, AClass *aret, Ref *env)
+ 	AClass *a;
+ 	Ins *i;
+ 
++	if (amd64_windows()) {
++		int pos = aret && aret->inmem ? 1 : 0, mask = 0;
++		varc = envc = 0;
++		for (i=i0, a=ac; i<i1; i++, a++) {
++			switch (i->op - op + Oarg) {
++			case Oarg:
++				a->align = 3; a->size = 8; a->cls[0] = i->cls;
++				a->inmem = pos >= 4 ? 2 : 0;
++				if (pos < 4 && KBASE(i->cls)) mask |= 1 << pos;
++				++pos; break;
++			case Oargc:
++				typclass(a, &typ[i->arg[0].val]);
++				if (a->inmem) { a->size = 8; a->align = 3; a->cls[0] = Kl; if (pos >= 4) a->inmem = 2; else a->inmem = 0; }
++				else if (pos >= 4) a->inmem = 2;
++				if (pos < 4 && KBASE(a->cls[0])) mask |= 1 << pos;
++				++pos; break;
++			case Oarge:
++				envc = 1; if (op == Opar) *env = i->to; else *env = i->arg[0]; break;
++			case Oargv: varc = 1; break;
++			default: die("unreachable");
++			}
++		}
++		if (varc && envc) err("windows abi does not support variadic env calls");
++		return ((varc|envc) << 12) | ((pos > 4 ? 4 : pos) << 4) | (mask << 8);
++	}
++
+ 	if (aret && aret->inmem)
+ 		nint = 5; /* hidden argument */
+ 	else
+@@ -225,6 +251,8 @@ int amd64_sysv_rsave[] = {
+ 	XMM8, XMM9, XMM10, XMM11, XMM12, XMM13, XMM14, -1
+ };
+ int amd64_sysv_rclob[] = {RBX, R12, R13, R14, R15, -1};
++int amd64_windows_rclob[] = {RBX, R12, R13, R14, R15, RSI, RDI, -1};
++static int windows_gp[] = {RCX, RDX, R8, R9};
+ 
+ MAKESURE(sysv_arrays_ok,
+ 	sizeof amd64_sysv_rsave == (NGPS+NFPS+1) * sizeof(int) &&
+@@ -274,6 +302,12 @@ amd64_sysv_argregs(Ref r, int p[2])
+ 	int j, ni, nf, ra;
+ 
+ 	assert(rtype(r) == RCall);
++	if (amd64_windows()) {
++		ni = (r.val >> 4) & 15; nf = (r.val >> 8) & 15; b = 0;
++		for (j=0; j<ni; j++) b |= BIT((nf & (1 << j)) ? XMM0+j : windows_gp[j]);
++		if (p) { p[0] = ni; p[1] = 0; for (j=0; j<ni; j++) if (nf & (1 << j)) p[1]++; }
++		return b;
++	}
+ 	b = 0;
+ 	ni = (r.val >> 4) & 15;
+ 	nf = (r.val >> 8) & 15;
+@@ -292,6 +326,11 @@ amd64_sysv_argregs(Ref r, int p[2])
+ static Ref
+ rarg(int ty, int *ni, int *ns)
+ {
++	if (amd64_windows()) {
++		int pos = (*ni)++;
++		if (pos >= 4) die("windows register argument overflow");
++		return TMP(KBASE(ty) ? XMM0+pos : windows_gp[pos]);
++	}
+ 	if (KBASE(ty) == 0)
+ 		return TMP(amd64_sysv_rsave[(*ni)++]);
+ 	else
+@@ -326,7 +365,8 @@ selcall(Fn *fn, Ins *i0, Ins *i1, RAlloc **rap)
+ 			if (a->align == 4)
+ 				stk += stk & 15;
+ 		}
+-	stk += stk & 15;
++	if (amd64_windows()) stk = (stk + 32 + 15) & -16;
++	else stk += stk & 15;
+ 	if (stk) {
+ 		r = getcon(-(int64_t)stk, fn);
+ 		emit(Osalloc, Kl, R, r, R);
+@@ -380,7 +420,7 @@ selcall(Fn *fn, Ins *i0, Ins *i1, RAlloc **rap)
+ 
+ 	if (!req(R, env))
+ 		emit(Ocopy, Kl, TMP(RAX), env, R);
+-	else if ((ca >> 12) & 1) /* vararg call */
++	else if (!amd64_windows() && ((ca >> 12) & 1)) /* sysv vararg call */
+ 		emit(Ocopy, Kw, TMP(RAX), getcon((ca >> 8) & 15, fn), R);
+ 
+ 	ni = ns = 0;
+@@ -392,6 +432,7 @@ selcall(Fn *fn, Ins *i0, Ins *i1, RAlloc **rap)
+ 			continue;
+ 		r1 = rarg(a->cls[0], &ni, &ns);
+ 		if (i->op == Oargc) {
++			if (amd64_windows() && a->type->size > 8) { emit(Ocopy, Kl, r1, i->arg[1], R); continue; }
+ 			if (a->size > 8) {
+ 				r2 = rarg(a->cls[1], &ni, &ns);
+ 				r = newtmp("abi", Kl, fn);
+@@ -399,21 +440,27 @@ selcall(Fn *fn, Ins *i0, Ins *i1, RAlloc **rap)
+ 				emit(Oadd, Kl, r, i->arg[1], getcon(8, fn));
+ 			}
+ 			emit(Oload, a->cls[0], r1, i->arg[1], R);
+-		} else
++		} else {
+ 			emit(Ocopy, i->cls, r1, i->arg[0], R);
++			if (amd64_windows() && KBASE(i->cls) && ((ca >> 12) & 1) && ni > 0)
++				emit(Ocast, Kl, TMP(windows_gp[ni-1]), i->arg[0], R);
++		}
+ 	}
+ 
+ 	if (!stk)
+ 		return;
+ 
+ 	r = newtmp("abi", Kl, fn);
+-	for (i=i0, a=ac, off=0; i<i1; i++, a++) {
++	for (i=i0, a=ac, off=amd64_windows() ? 32 : 0; i<i1; i++, a++) {
+ 		if (i->op >= Oarge || !a->inmem)
+ 			continue;
+ 		if (i->op == Oargc) {
+-			if (a->align == 4)
+-				off += off & 15;
+-			blit(r, off, i->arg[1], 0, a->type->size, fn);
++			if (amd64_windows() && a->type->size > 8) {
++				r1 = newtmp("abi", Kl, fn); emit(Ostorel, 0, R, i->arg[1], r1); emit(Oadd, Kl, r1, r, getcon(off, fn));
++			} else {
++				if (a->align == 4) off += off & 15;
++				blit(r, off, i->arg[1], 0, a->type->size, fn);
++			}
+ 		} else {
+ 			r1 = newtmp("abi", Kl, fn);
+ 			emit(Ostorel, 0, R, i->arg[0], r1);
+@@ -421,7 +468,8 @@ selcall(Fn *fn, Ins *i0, Ins *i1, RAlloc **rap)
+ 		}
+ 		off += a->size;
+ 	}
+-	emit(Osalloc, Kl, r, getcon(stk, fn), R);
++	if (amd64_windows() && stk == 32) emit(Osalloc, Kl, R, getcon(stk, fn), R);
++	else emit(Osalloc, Kl, r, getcon(stk, fn), R);
+ }
+ 
+ static int
+@@ -445,7 +493,7 @@ selpar(Fn *fn, Ins *i0, Ins *i1)
+ 	fn->reg = amd64_sysv_argregs(CALL(fa), 0);
+ 
+ 	for (i=i0, a=ac; i<i1; i++, a++) {
+-		if (i->op != Oparc || a->inmem)
++		if (i->op != Oparc || a->inmem || (amd64_windows() && a->type->size > 8))
+ 			continue;
+ 		if (a->size > 8) {
+ 			r = newtmp("abi", Kl, fn);
+@@ -466,7 +514,7 @@ selpar(Fn *fn, Ins *i0, Ins *i1)
+ 		fn->retr = r;
+ 	}
+ 
+-	for (i=i0, a=ac, s=4; i<i1; i++, a++) {
++	for (i=i0, a=ac, s=amd64_windows() ? 12 : 4; i<i1; i++, a++) {
+ 		switch (a->inmem) {
+ 		case 1:
+ 			if (a->align > 4)
+@@ -477,14 +525,16 @@ selpar(Fn *fn, Ins *i0, Ins *i1)
+ 			s += a->size / 4;
+ 			continue;
+ 		case 2:
+-			emit(Oload, i->cls, i->to, SLOT(-s), R);
++			if (amd64_windows() && i->op == Oparc && a->type->size <= 8) { fn->tmp[i->to.val].slot = -s; s += 2; continue; }
++			emit(Oload, amd64_windows() && i->op == Oparc ? Kl : i->cls, i->to, SLOT(-s), R);
+ 			s += 2;
+ 			continue;
+ 		}
+-		if (i->op == Opare)
++		if (i->op >= Opare)
+ 			continue;
+ 		r = rarg(a->cls[0], &ni, &ns);
+ 		if (i->op == Oparc) {
++			if (amd64_windows() && a->type->size > 8) { emit(Ocopy, Kl, i->to, r, R); continue; }
+ 			emit(Ocopy, a->cls[0], a->ref[0], r, R);
+ 			if (a->size > 8) {
+ 				r = rarg(a->cls[1], &ni, &ns);
+@@ -538,6 +588,16 @@ selvaarg(Fn *fn, Blk *b, Ins *i)
+ 	Blk *b0, *bstk, *breg;
+ 	int isint;
+ 
++	if (amd64_windows()) {
++		Ref ptr = newtmp("abi", Kl, fn), next = newtmp("abi", Kl, fn);
++		Ref c8 = getcon(8, fn);
++		emit(Ostorel, Kl, R, next, i->arg[0]);
++		emit(Oadd, Kl, next, ptr, c8);
++		emit(Oload, i->cls, i->to, ptr, R);
++		emit(Oload, Kl, ptr, i->arg[0], R);
++		return;
++	}
++
+ 	c4 = getcon(4, fn);
+ 	c8 = getcon(8, fn);
+ 	c16 = getcon(16, fn);
+@@ -633,6 +693,13 @@ selvastart(Fn *fn, int fa, Ref ap)
+ 	Ref r0, r1;
+ 	int gp, fp, sp;
+ 
++	if (amd64_windows()) {
++		int pos = (fa >> 4) & 15;
++		r0 = newtmp("abi", Kl, fn);
++		emit(Ostorel, Kl, R, r0, ap);
++		emit(Oadd, Kl, r0, TMP(RBP), getcon(16 + pos*8, fn));
++		return;
++	}
+ 	gp = ((fa >> 4) & 15) * 8;
+ 	fp = 48 + ((fa >> 8) & 15) * 16;
+ 	sp = fa >> 12;
+diff --git a/amd64/targ.c b/amd64/targ.c
+index 2cf1bdc..b171e14 100644
+--- a/amd64/targ.c
++++ b/amd64/targ.c
+@@ -12,6 +12,17 @@ amd64_memargs(int op)
+ 	return amd64_op[op].nmem;
+ }
+ 
++int amd64_windows(void) { return strcmp(T.name, "amd64_windows") == 0; }
++
++static int amd64_windows_rsave[] = {RCX, RDX, R8, R9, R10, R11, RAX, XMM0, XMM1, XMM2, XMM3, XMM4, XMM5, -1};
++
++Target T_amd64_windows = {
++	.name = "amd64_windows", .gpr0 = RAX, .ngpr = NGPR, .fpr0 = XMM0, .nfpr = NFPR,
++	.rglob = BIT(RBP) | BIT(RSP), .nrglob = 2, .rsave = amd64_windows_rsave, .nrsave = {7, 6},
++	.retregs = amd64_sysv_retregs, .argregs = amd64_sysv_argregs, .memargs = amd64_memargs,
++	.abi = amd64_sysv_abi, .isel = amd64_isel, .emitfn = amd64_emitfn,
++};
++
+ Target T_amd64_sysv = {
+ 	.name = "amd64_sysv",
+ 	.gpr0 = RAX,
+diff --git a/gas.c b/gas.c
+index 865edba..7083f74 100644
+--- a/gas.c
++++ b/gas.c
+@@ -17,6 +17,10 @@ gasinit(enum Asm asmmode)
+ 		gasloc = "L";
+ 		gassym = "_";
+ 		break;
++	case Gascoff:
++		gasloc = ".L";
++		gassym = "";
++		break;
+ 	}
+ }
+ 
+@@ -36,14 +40,19 @@ gasemitlnk(char *n, Lnk *l, char *s, FILE *f)
+ 	if (l->align)
+ 		fprintf(f, ".balign %d\n", l->align);
+ 	p = n[0] == '"' ? "" : gassym;
+-	if (l->export)
++	if (l->export) {
+ 		fprintf(f, ".globl %s%s\n", p, n);
++		if (gasasm == Gascoff && strcmp(s, ".text") == 0)
++			fprintf(f, ".def %s%s; .scl 2; .type 32; .endef\n", p, n);
++	}
++	if (gasasm == Gascoff && strcmp(s, ".text") == 0) fprintf(f, ".seh_proc %s%s\n", p, n);
+ 	fprintf(f, "%s%s:\n", p, n);
+ }
+ 
+ void
+ gasemitfntail(char *fn, FILE *f)
+ {
++	if (gasasm == Gascoff) fprintf(f, ".seh_endproc\n");
+ 	if (gasasm == Gaself) {
+ 		fprintf(f, ".type %s, @function\n", fn);
+ 		fprintf(f, ".size %s, .-%s\n", fn, fn);
+diff --git a/main.c b/main.c
+index 2ff9b9c..311e2fc 100644
+--- a/main.c
++++ b/main.c
+@@ -19,11 +19,13 @@ char debug['Z'+1] = {
+ };
+ 
+ extern Target T_amd64_sysv;
++extern Target T_amd64_windows;
+ extern Target T_arm64;
+ extern Target T_rv64;
+ 
+ static Target *tlist[] = {
+ 	&T_amd64_sysv,
++	&T_amd64_windows,
+ 	&T_arm64,
+ 	&T_rv64,
+ 	0
+@@ -105,7 +107,7 @@ main(int ac, char *av[])
+ 	Target **t;
+ 	FILE *inf, *hf;
+ 	char *f, *sep;
+-	int c, asmmode;
++	int c, asmmode, gasExplicit = 0;
+ 
+ 	asmmode = Defasm;
+ 	T = Deftgt;
+@@ -145,10 +147,13 @@ main(int ac, char *av[])
+ 			}
+ 			break;
+ 		case 'G':
++			gasExplicit = 1;
+ 			if (strcmp(optarg, "e") == 0)
+ 				asmmode = Gaself;
+ 			else if (strcmp(optarg, "m") == 0)
+ 				asmmode = Gasmacho;
++			else if (strcmp(optarg, "w") == 0)
++				asmmode = Gascoff;
+ 			else {
+ 				fprintf(stderr, "unknown gas flavor '%s'\n", optarg);
+ 				exit(1);
+@@ -165,11 +170,12 @@ main(int ac, char *av[])
+ 			for (t=tlist, sep=""; *t; t++, sep=", ")
+ 				fprintf(hf, "%s%s", sep, (*t)->name);
+ 			fprintf(hf, "\n");
+-			fprintf(hf, "\t%-11s generate gas (e) or osx (m) asm\n", "-G {e,m}");
++			fprintf(hf, "\t%-11s generate gas (e), osx (m), or Windows COFF (w) asm\n", "-G {e,m,w}");
+ 			fprintf(hf, "\t%-11s dump debug information\n", "-d <flags>");
+ 			exit(c != 'h');
+ 		}
+ 
++	if (!gasExplicit && strcmp(T.name, "amd64_windows") == 0) asmmode = Gascoff;
+ 	gasinit(asmmode);
+ 
+ 	do {

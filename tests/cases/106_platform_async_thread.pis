@@ -1,6 +1,0 @@
-windows async function af() { return "win-async" }
-linux async function af() { return "linux-async" }
-windows thread function tf() { return "win-thread" }
-thread function tf() { return "def-thread" }
-print(await af())
-print(await tf())

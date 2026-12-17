@@ -1,9 +1,0 @@
-import { x, bump, hyp } from "./modules/barrel.pis"
-import { cx } from "./modules/barrel2.pis"
-import m from "./modules/cellmod.pis"
-print(x)
-print(bump())
-print(x)
-print(m.x)
-print(cx)
-print(hyp(3, 4))

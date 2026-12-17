@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Compile and compare small Piskra/C projects (wall time and peak RSS).
+"""Compile and compare small Piskra/C/Go projects (wall time and peak RSS).
 
 Run from the repository root or any directory:
     python3 benchmarks/mini_projects/run.py --runs 5
 
 Compilation and fixture generation are excluded. Each measured invocation is a
-fresh process; GNU time reports child maximum RSS in KiB. Comparisons are
-algorithm-level, not a claim that the two implementations do identical work.
+fresh process; GNU time reports child maximum RSS in KiB. Go is optional and
+is included when found on PATH. Comparisons are algorithm-level, not a claim
+that the implementations do identical work.
 """
 from __future__ import annotations
 import argparse
 import json
-import os
 import pathlib
 import shutil
 import statistics
@@ -21,6 +21,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SUITE = pathlib.Path(__file__).resolve().parent
+GO_SUITE = ROOT / "benchmarks" / "go_compare"
 
 
 def require(command: str) -> str:
@@ -55,6 +56,10 @@ def sample(command: list[str], measurer: list[str], gnu_time: bool) -> tuple[str
 
 def compile_piskra(compiler: pathlib.Path, source: pathlib.Path, output: pathlib.Path) -> None:
     subprocess.run([str(compiler), "compile", str(source), "-o", str(output)], check=True)
+
+
+def compile_go(go: str, source: pathlib.Path, output: pathlib.Path) -> None:
+    subprocess.run([go, "build", "-o", str(output), str(source)], check=True)
 
 
 def run_case(name: str, commands: dict[str, list[str]], runs: int, measurer: list[str], gnu_time: bool) -> dict:
@@ -93,15 +98,16 @@ def make_fixture(path: pathlib.Path, count: int = 12000) -> None:
     path.write_text(json.dumps(rows, separators=(",", ":")), encoding="utf-8")
 
 
-def report(cases: list[dict], runs: int) -> None:
+def report(cases: list[dict], runs: int, go_version: str | None) -> None:
     print(f"Mini-project benchmarks — median of {runs} fresh-process runs; C compiled -O3")
-    print("Output equality checked for each Piskra/C pair. RSS is maximum resident set size (KiB).")
+    print(f"Go toolchain: {go_version or 'not found / disabled; Go benchmarks skipped'}")
+    print("Output equality checked for all implementations. RSS is maximum resident set size (KiB).")
     print()
     print(f"{'project':20} {'lang':8} {'time ms':>10} {'vs C':>8} {'peak MiB':>11} {'vs C':>8}")
     print("-" * 74)
     for case in cases:
         c = case["results"]["C"]
-        for label in ("Piskra", "C"):
+        for label in case["results"]:
             r = case["results"][label]
             speed = r["median_ms"] / c["median_ms"]
             mem = r["median_rss_kib"] / c["median_rss_kib"] if c["median_rss_kib"] else 0
@@ -116,12 +122,15 @@ def main() -> None:
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--json-out", type=pathlib.Path)
     parser.add_argument("--data-rows", type=int, default=12000)
+    parser.add_argument("--no-go", action="store_true", help="skip Go even if installed")
     args = parser.parse_args()
     if args.runs < 1 or args.data_rows < 1:
         parser.error("--runs and --data-rows must be positive")
     compiler = ROOT / "piskra"
     if not compiler.is_file():
         raise SystemExit("Piskra binary missing; run `make` first")
+    go = None if args.no_go else shutil.which("go")
+    go_version = subprocess.check_output([go, "version"], text=True).strip() if go else None
     cases = []
     with tempfile.TemporaryDirectory(prefix="piskra-mini-perf-") as td:
         temp = pathlib.Path(td)
@@ -137,15 +146,25 @@ def main() -> None:
         pis = temp / "telemetry.pis"; pbin = temp / "telemetry-piskra"; cbin = temp / "telemetry-c"
         compile_piskra(compiler, SUITE / "telemetry_aggregate.pis", pbin)
         compile_c(SUITE / "telemetry_aggregate.c", cbin)
-        cases.append(run_case("telemetry aggregate", {"Piskra": [str(pbin)], "C": [str(cbin)]}, args.runs, measurer, gnu_time))
+        commands = {"Piskra": [str(pbin)], "C": [str(cbin)]}
+        if go:
+            gbin = temp / "telemetry-go"
+            compile_go(go, GO_SUITE / "telemetry_aggregate.go", gbin)
+            commands["Go"] = [str(gbin)]
+        cases.append(run_case("telemetry aggregate", commands, args.runs, measurer, gnu_time))
 
         # 2) Sieve: Piskra's packed/dynamic list path versus a byte-array C sieve.
         pis = SUITE / "prime_sieve.pis"; pbin = temp / "sieve-piskra"; cbin = temp / "sieve-c"
         compile_piskra(compiler, pis, pbin); compile_c(SUITE / "prime_sieve.c", cbin)
-        cases.append(run_case("prime sieve", {"Piskra": [str(pbin)], "C": [str(cbin)]}, args.runs, measurer, gnu_time))
+        commands = {"Piskra": [str(pbin)], "C": [str(cbin)]}
+        if go:
+            gbin = temp / "sieve-go"
+            compile_go(go, GO_SUITE / "prime_sieve.go", gbin)
+            commands["Go"] = [str(gbin)]
+        cases.append(run_case("prime sieve", commands, args.runs, measurer, gnu_time))
 
-        # 3) JSON analytics over one shared fixture. Both sides use yyjson;
-        # Piskra additionally materializes native maps/lists and traverses them.
+        # 3) JSON analytics over one shared fixture. Piskra/C use yyjson;
+        # Piskra materializes native maps/lists and Go decodes typed rows.
         fixture = temp / "telemetry.json"; make_fixture(fixture, args.data_rows)
         source = (SUITE / "json_analytics.pis").read_text(encoding="utf-8")
         source = source.replace('"@@DATA_PATH@@"', json.dumps(str(fixture)))
@@ -155,11 +174,16 @@ def main() -> None:
         yyobj = temp / "yyjson.o"
         subprocess.run([require("cc"), "-O3", "-DNDEBUG", "-I", str(ROOT / "runtime/vendor/yyjson"), "-c", str(ROOT / "runtime/vendor/yyjson/yyjson.c"), "-o", str(yyobj)], check=True)
         subprocess.run([require("cc"), "-O3", "-DNDEBUG", "-I", str(ROOT / "runtime/vendor/yyjson"), str(SUITE / "json_analytics.c"), str(yyobj), "-o", str(cbin)], check=True)
-        cases.append(run_case("JSON analytics", {"Piskra": [str(pbin)], "C": [str(cbin), str(fixture)]}, args.runs, measurer, gnu_time))
+        commands = {"Piskra": [str(pbin)], "C": [str(cbin), str(fixture)]}
+        if go:
+            gbin = temp / "json-go"
+            compile_go(go, GO_SUITE / "json_analytics.go", gbin)
+            commands["Go"] = [str(gbin), str(fixture)]
+        cases.append(run_case("JSON analytics", commands, args.runs, measurer, gnu_time))
 
-    report(cases, args.runs)
+    report(cases, args.runs, go_version)
     if args.json_out:
-        args.json_out.write_text(json.dumps({"runs": args.runs, "data_rows": args.data_rows, "cases": cases}, indent=2) + "\n", encoding="utf-8")
+        args.json_out.write_text(json.dumps({"runs": args.runs, "data_rows": args.data_rows, "go_toolchain": go_version, "cases": cases}, indent=2) + "\n", encoding="utf-8")
         print(f"\nWrote raw results to {args.json_out}")
 
 if __name__ == "__main__":

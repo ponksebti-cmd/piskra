@@ -20,9 +20,11 @@
 // bytes. Digests and ciphertext are returned as raw bytes unless a hex form is
 // explicitly asked for (hexdigest, or the AES functions which return hex).
 #include "piskra_dynamic.h"
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <string>
@@ -36,6 +38,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 #else
+#include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -818,17 +821,54 @@ void ghash(const uint8_t H[16], const uint8_t *data, size_t len, uint8_t Y[16]) 
 
 void inc32(uint8_t x[16]) { for (int i=15;i>=12;i--){ if(++x[i]) break; } }
 
+// SP 800-38D: the AAD bit length occupies the first 64 bits and the
+// ciphertext (or IV, for J0) bit length the last 64, both big-endian.
+void gcmLengths(uint8_t block[16], size_t first, size_t second) {
+    if (first > (std::numeric_limits<uint64_t>::max() / 8) ||
+        second > (std::numeric_limits<uint64_t>::max() / 8))
+        p_raise(P_ERR_TYPE, "crypto: AES GCM data too large");
+    uint64_t a = (uint64_t)first * 8, b = (uint64_t)second * 8;
+    for (int i = 0; i < 8; ++i) {
+        block[7-i] = (uint8_t)(a >> (8*i));
+        block[15-i] = (uint8_t)(b >> (8*i));
+    }
+}
+
+void gcmJ0(const uint8_t H[16], const string &iv, uint8_t J0[16]) {
+    if (iv.empty()) p_raise(P_ERR_TYPE, "crypto: AES GCM nonce must not be empty");
+    if (iv.size() == 12) {
+        std::memcpy(J0, iv.data(), 12); J0[12] = J0[13] = J0[14] = 0; J0[15] = 1;
+        return;
+    }
+    string p = iv;
+    while (p.size() % 16) p.push_back(0);
+    uint8_t lengths[16] = {0};
+    gcmLengths(lengths, 0, iv.size());
+    p.append((const char *)lengths, 16);
+    ghash(H, (const uint8_t*)p.data(), p.size(), J0);
+}
+
+void gcmTag(const std::vector<uint8_t> &w, int Nr, const uint8_t H[16],
+            const uint8_t J0[16], const string &ct, const string &aad, uint8_t tag[16]) {
+    string gbuf = aad;
+    while (gbuf.size() % 16) gbuf.push_back(0);
+    gbuf += ct;
+    while (gbuf.size() % 16) gbuf.push_back(0);
+    uint8_t lengths[16] = {0};
+    gcmLengths(lengths, aad.size(), ct.size());
+    gbuf.append((const char*)lengths, 16);
+    uint8_t S[16], EJ0[16];
+    ghash(H, (const uint8_t*)gbuf.data(), gbuf.size(), S);
+    aesEncryptBlock(J0, EJ0, w, Nr);
+    for (int i = 0; i < 16; ++i) tag[i] = S[i] ^ EJ0[i];
+}
+
 void aesGcmEncrypt(const string &key, const string &iv, const string &pt, const string &aad,
                    string &ct, string &tag) {
     int Nk, Nr; std::vector<uint8_t> w; aesSetup(key, Nk, Nr, w);
     uint8_t H[16]; std::memset(H,0,16); aesEncryptBlock(H, H, w, Nr);
     uint8_t J0[16] = {0};
-    if (iv.size() == 12) { memcpy(J0, iv.data(), 12); J0[15] = 1; }
-    else {
-        string p = iv; while (p.size() % 16) p.push_back(0);
-        p.append(8, 0); while (p.size() % 16) p.push_back(0);
-        ghash(H, (const uint8_t*)p.data(), p.size(), J0);
-    }
+    gcmJ0(H, iv, J0);
     // ciphertext via CTR starting at inc32(J0)
     uint8_t ctr[16]; memcpy(ctr, J0, 16); inc32(ctr);
     ct = pt;
@@ -839,19 +879,9 @@ void aesGcmEncrypt(const string &key, const string &iv, const string &pt, const 
         for (size_t i=0;i<n;i++) ct[off+i] = (char)(pt[off+i] ^ ks[i]);
         inc32(ctr); off += n;
     }
-    // tag
-    string gbuf;
-    if (!aad.empty()) { gbuf = aad; while (gbuf.size()%16) gbuf.push_back(0); }
-    gbuf += ct; while (gbuf.size()%16) gbuf.push_back(0);
-    uint8_t lenblk[16] = {0};
-    uint64_t la = (uint64_t)aad.size()*8, lc = (uint64_t)ct.size()*8;
-    for (int i=7;i>=0;i--){ lenblk[8+i]=(uint8_t)(la>>(8*i)); }
-    for (int i=7;i>=0;i--){ lenblk[i]=(uint8_t)(lc>>(8*i)); }
-    gbuf.append((const char*)lenblk, 16);
-    uint8_t S[16]; ghash(H, (const uint8_t*)gbuf.data(), gbuf.size(), S);
-    uint8_t EJ0[16]; aesEncryptBlock(J0, EJ0, w, Nr);
-    tag.resize(16,0);
-    for (int i=0;i<16;i++) tag[i]=(char)(S[i]^EJ0[i]);
+    uint8_t rawTag[16];
+    gcmTag(w, Nr, H, J0, ct, aad, rawTag);
+    tag.assign((const char *)rawTag, 16);
 }
 
 bool aesGcmDecrypt(const string &key, const string &iv, const string &ct, const string &aad,
@@ -860,26 +890,10 @@ bool aesGcmDecrypt(const string &key, const string &iv, const string &ct, const 
     if (tag.size() != 16) return false;
     uint8_t H[16]; std::memset(H,0,16); aesEncryptBlock(H, H, w, Nr);
     uint8_t J0[16] = {0};
-    if (iv.size() == 12) { memcpy(J0, iv.data(), 12); J0[15] = 1; }
-    else {
-        string p = iv; while (p.size() % 16) p.push_back(0);
-        p.append(8, 0); while (p.size() % 16) p.push_back(0);
-        ghash(H, (const uint8_t*)p.data(), p.size(), J0);
-    }
-    // verify tag
-    string gbuf;
-    if (!aad.empty()) { gbuf = aad; while (gbuf.size()%16) gbuf.push_back(0); }
-    gbuf += ct; while (gbuf.size()%16) gbuf.push_back(0);
-    uint8_t lenblk[16] = {0};
-    uint64_t la = (uint64_t)aad.size()*8, lc = (uint64_t)ct.size()*8;
-    for (int i=7;i>=0;i--){ lenblk[8+i]=(uint8_t)(la>>(8*i)); }
-    for (int i=7;i>=0;i--){ lenblk[i]=(uint8_t)(lc>>(8*i)); }
-    gbuf.append((const char*)lenblk, 16);
-    uint8_t S[16]; ghash(H, (const uint8_t*)gbuf.data(), gbuf.size(), S);
-    uint8_t EJ0[16]; aesEncryptBlock(J0, EJ0, w, Nr);
+    gcmJ0(H, iv, J0);
     uint8_t expected[16];
-    for (int i=0;i<16;i++) expected[i]=(uint8_t)(S[i]^EJ0[i]);
-    uint8_t diff = 0;
+    gcmTag(w, Nr, H, J0, ct, aad, expected);
+    volatile uint8_t diff = 0;
     for (int i=0;i<16;i++) diff |= (expected[i] ^ (uint8_t)tag[i]);
     if (diff) return false;
     // decrypt
@@ -899,20 +913,29 @@ bool aesGcmDecrypt(const string &key, const string &iv, const string &ct, const 
 
 #if defined(_WIN32)
 void fillRandom(uint8_t *buf, size_t n) {
-    BCryptGenRandom(nullptr, buf, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    while (n) {
+        ULONG chunk = (ULONG)std::min(n, (size_t)std::numeric_limits<ULONG>::max());
+        if (BCryptGenRandom(nullptr, buf, chunk, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+            p_raise(P_ERR_IO, "crypto: secure random generator failed");
+        buf += chunk; n -= chunk;
+    }
 }
 #else
 void fillRandom(uint8_t *buf, size_t n) {
-    static int fd = -1;
-    static std::mutex mtx;
-    std::lock_guard<std::mutex> l(mtx);
-    if (fd < 0) fd = open("/dev/urandom", O_RDONLY);
+    if (!n) return;
+    int fd;
+    do { fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) p_raise(P_ERR_IO, "crypto: secure random generator unavailable");
     size_t got = 0;
+    bool failed = false;
     while (got < n) {
         ssize_t r = read(fd, buf + got, n - got);
-        if (r <= 0) break;
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { failed = true; break; }
         got += (size_t)r;
     }
+    close(fd);
+    if (failed) p_raise(P_ERR_IO, "crypto: secure random generator failed");
 }
 #endif
 
@@ -924,7 +947,7 @@ string randomBytes(size_t n) {
 
 // ----------------------------- Piskra glue -----------------------------------
 
-inline bool strArg(PValue **a, long n, long i, string &out) {
+inline bool strArg(PValue **a, int64_t n, int64_t i, string &out) {
     if (i >= n) return false;
     PValue *v = p_deref(a[i]);
     if (!v || tagof(v) != V_STRING) return false;
@@ -933,10 +956,10 @@ inline bool strArg(PValue **a, long n, long i, string &out) {
 }
 
 // raw bytes (no hex interpretation)
-bool getRaw(PValue **a, long n, long i, string &out) { return strArg(a, n, i, out); }
+bool getRaw(PValue **a, int64_t n, int64_t i, string &out) { return strArg(a, n, i, out); }
 
 // hex-if-possible bytes (keys/iv/salt/etc.)
-bool getKey(PValue **a, long n, long i, string &out) {
+bool getKey(PValue **a, int64_t n, int64_t i, string &out) {
     string s;
     if (!strArg(a, n, i, s)) return false;
     if (looksHex(s)) out = fromHex(s);
@@ -944,9 +967,9 @@ bool getKey(PValue **a, long n, long i, string &out) {
     return true;
 }
 
-inline PValue *strOut(const string &s) { return p_string_len(s.data(), (long)s.size()); }
+inline PValue *strOut(const string &s) { return p_string_len(s.data(), (int64_t)s.size()); }
 
-bool getInt(PValue **a, long n, long i, long long &out) {
+bool getInt(PValue **a, int64_t n, int64_t i, long long &out) {
     if (i >= n) return false;
     PValue *v = p_deref(a[i]);
     if (!v || !p_is_int(v)) return false;
@@ -956,23 +979,26 @@ bool getInt(PValue **a, long n, long i, long long &out) {
 
 // ----------------------- streaming hash handle registry ---------------------
 
-PValue *biHashUpdate(PEnv *env, long n, PValue **a);
-PValue *biHashDigest(PEnv *env, long n, PValue **a);
-PValue *biHashHex(PEnv *env, long n, PValue **a);
+PValue *biHashUpdate(PEnv *env, int64_t n, PValue **a);
+PValue *biHashDigest(PEnv *env, int64_t n, PValue **a);
+PValue *biHashHex(PEnv *env, int64_t n, PValue **a);
 
 struct HashHandle { Algo algo; string buf; };
 std::mutex g_hashMutex;
 std::map<long long, HashHandle> g_hashHandles;
 long long g_hashNextId = 1;
 
-PValue *biNewHash(PEnv *, long n, PValue **a) {
+PValue *biNewHash(PEnv *, int64_t n, PValue **a) {
     string name;
     if (!strArg(a, n, 0, name)) p_raise(P_ERR_TYPE, "crypto.newHash: expects an algorithm name");
     Algo algo;
     if (!algoByName(name, algo)) p_raise(P_ERR_TYPE, ("crypto: unknown hash algorithm '" + name + "'").c_str());
-    std::lock_guard<std::mutex> l(g_hashMutex);
-    long long id = g_hashNextId++;
-    g_hashHandles[id] = HashHandle{algo, string()};
+    long long id;
+    {
+        std::lock_guard<std::mutex> l(g_hashMutex);
+        id = g_hashNextId++;
+        g_hashHandles[id] = HashHandle{algo, string()};
+    }
     PValue *m = p_map();
     PEnv *env = p_env_new(nullptr);
     p_env_define(env, "state", p_int(id));
@@ -982,68 +1008,75 @@ PValue *biNewHash(PEnv *, long n, PValue **a) {
     p_index_set_string(m, "hexdigest", p_function(biHashHex, env, "", 0, 0, 0));
     return m;
 }
-PValue *biHashUpdate(PEnv *env, long n, PValue **a) {
+PValue *biHashUpdate(PEnv *env, int64_t n, PValue **a) {
     PValue *sv = p_deref(p_env_get(env, "state"));
     long long id = p_as_int(sv);
     string data;
     if (!getRaw(a, n, 0, data)) p_raise(P_ERR_TYPE, "hash.update: expects data");
-    std::lock_guard<std::mutex> l(g_hashMutex);
-    auto it = g_hashHandles.find(id);
-    if (it != g_hashHandles.end()) it->second.buf += data;
+    bool found;
+    {
+        std::lock_guard<std::mutex> l(g_hashMutex);
+        auto it = g_hashHandles.find(id);
+        found = it != g_hashHandles.end();
+        if (found) it->second.buf += data;
+    }
+    if (!found) p_raise(P_ERR_TYPE, "hash: stale handle");
     return p_nil();
 }
-PValue *biHashDigest(PEnv *env, long, PValue **) {
-    PValue *sv = p_deref(p_env_get(env, "state"));
-    long long id = p_as_int(sv);
+bool takeHash(long long id, Algo &al, string &buf) {
     std::lock_guard<std::mutex> l(g_hashMutex);
     auto it = g_hashHandles.find(id);
-    if (it == g_hashHandles.end()) p_raise(P_ERR_TYPE, "hash: stale handle");
-    Algo al = it->second.algo; string buf = it->second.buf;
+    if (it == g_hashHandles.end()) return false;
+    al = it->second.algo; buf = std::move(it->second.buf);
     g_hashHandles.erase(it);
+    return true;
+}
+PValue *biHashDigest(PEnv *env, int64_t, PValue **) {
+    PValue *sv = p_deref(p_env_get(env, "state"));
+    long long id = p_as_int(sv);
+    Algo al; string buf;
+    if (!takeHash(id, al, buf)) p_raise(P_ERR_TYPE, "hash: stale handle");
     return strOut(hashAlgo(al, buf));
 }
-PValue *biHashHex(PEnv *env, long, PValue **) {
+PValue *biHashHex(PEnv *env, int64_t, PValue **) {
     PValue *sv = p_deref(p_env_get(env, "state"));
     long long id = p_as_int(sv);
-    std::lock_guard<std::mutex> l(g_hashMutex);
-    auto it = g_hashHandles.find(id);
-    if (it == g_hashHandles.end()) p_raise(P_ERR_TYPE, "hash: stale handle");
-    Algo al = it->second.algo; string buf = it->second.buf;
-    g_hashHandles.erase(it);
+    Algo al; string buf;
+    if (!takeHash(id, al, buf)) p_raise(P_ERR_TYPE, "hash: stale handle");
     return strOut(toHex(hashAlgo(al, buf)));
 }
 
 // ----------------------------- Piskra functions -----------------------------
 
-PValue *biHexEncode(PEnv *, long n, PValue **a) {
+PValue *biHexEncode(PEnv *, int64_t n, PValue **a) {
     string s; if (!getRaw(a, n, 0, s)) p_raise(P_ERR_TYPE, "crypto.hexEncode: expects data");
     return strOut(toHex(s));
 }
-PValue *biHexDecode(PEnv *, long n, PValue **a) {
+PValue *biHexDecode(PEnv *, int64_t n, PValue **a) {
     string s; if (!getRaw(a, n, 0, s)) p_raise(P_ERR_TYPE, "crypto.hexDecode: expects hex");
     if (!looksHex(s)) p_raise(P_ERR_TYPE, "crypto.hexDecode: not valid hex");
     return strOut(fromHex(s));
 }
-PValue *biB64Encode(PEnv *, long n, PValue **a) {
+PValue *biB64Encode(PEnv *, int64_t n, PValue **a) {
     string s; if (!getRaw(a, n, 0, s)) p_raise(P_ERR_TYPE, "crypto.base64Encode: expects data");
     bool url = false; if (n>1){string f; if(strArg(a,n,1,f) && f=="url") url=true;}
     return strOut(base64Encode(s, url));
 }
-PValue *biB64Decode(PEnv *, long n, PValue **a) {
+PValue *biB64Decode(PEnv *, int64_t n, PValue **a) {
     string s; if (!getRaw(a, n, 0, s)) p_raise(P_ERR_TYPE, "crypto.base64Decode: expects base64");
     bool url = false; if (n>1){string f; if(strArg(a,n,1,f) && f=="url") url=true;}
     return strOut(base64Decode(s, url));
 }
-PValue *biB64UrlEncode(PEnv *, long n, PValue **a) {
+PValue *biB64UrlEncode(PEnv *, int64_t n, PValue **a) {
     string s; if (!getRaw(a, n, 0, s)) p_raise(P_ERR_TYPE, "crypto.base64UrlEncode: expects data");
     return strOut(base64Encode(s, true));
 }
-PValue *biB64UrlDecode(PEnv *, long n, PValue **a) {
+PValue *biB64UrlDecode(PEnv *, int64_t n, PValue **a) {
     string s; if (!getRaw(a, n, 0, s)) p_raise(P_ERR_TYPE, "crypto.base64UrlDecode: expects base64url");
     return strOut(base64Decode(s, true));
 }
 
-PValue *biHash(PEnv *, long n, PValue **a) {
+PValue *biHash(PEnv *, int64_t n, PValue **a) {
     string name, data;
     if (!strArg(a, n, 0, name)) p_raise(P_ERR_TYPE, "crypto.hash: expects (algo, data)");
     if (!getRaw(a, n, 1, data)) p_raise(P_ERR_TYPE, "crypto.hash: expects (algo, data)");
@@ -1052,7 +1085,7 @@ PValue *biHash(PEnv *, long n, PValue **a) {
 }
 
 #define DEF_HASH(fn, algo) \
-PValue *fn(PEnv *, long n, PValue **a) { \
+PValue *fn(PEnv *, int64_t n, PValue **a) { \
     string data; if (!getRaw(a, n, 0, data)) p_raise(P_ERR_TYPE, "crypto." #fn ": expects data"); \
     return strOut(toHex(hashAlgo(algo, data))); \
 }
@@ -1067,7 +1100,7 @@ DEF_HASH(biSha3_512, Algo::SHA3_512)
 DEF_HASH(biBlake2b, Algo::BLAKE2B)
 DEF_HASH(biBlake2s, Algo::BLAKE2S)
 
-PValue *biHmac(PEnv *, long n, PValue **a) {
+PValue *biHmac(PEnv *, int64_t n, PValue **a) {
     string name, key, data;
     if (!strArg(a, n, 0, name)) p_raise(P_ERR_TYPE, "crypto.hmac: expects (algo, key, data)");
     if (!getKey(a, n, 1, key)) p_raise(P_ERR_TYPE, "crypto.hmac: key must be a string");
@@ -1076,7 +1109,7 @@ PValue *biHmac(PEnv *, long n, PValue **a) {
     return strOut(toHex(hmac(al, key, data)));
 }
 
-PValue *biPbkdf2(PEnv *, long n, PValue **a) {
+PValue *biPbkdf2(PEnv *, int64_t n, PValue **a) {
     string name, pw, salt;
     if (!strArg(a, n, 0, name)) p_raise(P_ERR_TYPE, "crypto.pbkdf2: expects (algo, password, salt, iterations[, dklen])");
     if (!getKey(a, n, 1, pw)) p_raise(P_ERR_TYPE, "crypto.pbkdf2: password must be a string");
@@ -1089,12 +1122,12 @@ PValue *biPbkdf2(PEnv *, long n, PValue **a) {
     return strOut(toHex(pbkdf2(al, pw, salt, (int)iters, (int)dk)));
 }
 
-PValue *biAesGcmEncrypt(PEnv *, long n, PValue **a) {
+PValue *biAesGcmEncrypt(PEnv *, int64_t n, PValue **a) {
     string key, pt, iv, aad;
     if (!getKey(a, n, 0, key)) p_raise(P_ERR_TYPE, "crypto.aesGcmEncrypt: key must be a string");
     if (!getRaw(a, n, 1, pt)) p_raise(P_ERR_TYPE, "crypto.aesGcmEncrypt: expects (key, plaintext[, nonce][, aad])");
-    iv = randomBytes(12);
-    if (n > 2 && strArg(a, n, 2, iv)) { /* provided */ }
+    if (n <= 2) iv = randomBytes(12);
+    else if (!getKey(a, n, 2, iv)) p_raise(P_ERR_TYPE, "crypto.aesGcmEncrypt: nonce must be a string");
     aad.clear(); if (n > 3) getRaw(a, n, 3, aad);
     string ct, tag;
     aesGcmEncrypt(key, iv, pt, aad, ct, tag);
@@ -1105,7 +1138,7 @@ PValue *biAesGcmEncrypt(PEnv *, long n, PValue **a) {
     return m;
 }
 
-PValue *biAesGcmDecrypt(PEnv *, long n, PValue **a) {
+PValue *biAesGcmDecrypt(PEnv *, int64_t n, PValue **a) {
     string key, ct, tag, iv, aad;
     if (!getKey(a, n, 0, key)) p_raise(P_ERR_TYPE, "crypto.aesGcmDecrypt: key must be a string");
     if (!getKey(a, n, 1, ct)) p_raise(P_ERR_TYPE, "crypto.aesGcmDecrypt: ciphertext must be a string");
@@ -1119,56 +1152,65 @@ PValue *biAesGcmDecrypt(PEnv *, long n, PValue **a) {
     return strOut(pt);
 }
 
-PValue *biAesCbcEncrypt(PEnv *, long n, PValue **a) {
+PValue *biAesCbcEncrypt(PEnv *, int64_t n, PValue **a) {
     string key, pt, iv;
     if (!getKey(a, n, 0, key)) p_raise(P_ERR_TYPE, "crypto.aesCbcEncrypt: key must be a string");
     if (!getRaw(a, n, 1, pt)) p_raise(P_ERR_TYPE, "crypto.aesCbcEncrypt: expects (key, plaintext[, iv])");
-    iv = randomBytes(16);
-    if (n > 2) getKey(a, n, 2, iv);
+    if (n <= 2) iv = randomBytes(16);
+    else if (!getKey(a, n, 2, iv)) p_raise(P_ERR_TYPE, "crypto.aesCbcEncrypt: iv must be a string");
     return strOut(toHex(aesCbcEncrypt(key, iv, pt)));
 }
-PValue *biAesCbcDecrypt(PEnv *, long n, PValue **a) {
+PValue *biAesCbcDecrypt(PEnv *, int64_t n, PValue **a) {
     string key, ct, iv;
     if (!getKey(a, n, 0, key)) p_raise(P_ERR_TYPE, "crypto.aesCbcDecrypt: key must be a string");
     if (!getKey(a, n, 1, ct)) p_raise(P_ERR_TYPE, "crypto.aesCbcDecrypt: ciphertext must be a string");
     if (!getKey(a, n, 2, iv)) p_raise(P_ERR_TYPE, "crypto.aesCbcDecrypt: iv must be a string");
     return strOut(aesCbcDecrypt(key, iv, ct));
 }
-PValue *biAesCtrEncrypt(PEnv *, long n, PValue **a) {
+PValue *biAesCtrEncrypt(PEnv *, int64_t n, PValue **a) {
     string key, data, iv;
     if (!getKey(a, n, 0, key)) p_raise(P_ERR_TYPE, "crypto.aesCtrEncrypt: key must be a string");
     if (!getRaw(a, n, 1, data)) p_raise(P_ERR_TYPE, "crypto.aesCtrEncrypt: expects (key, data[, iv])");
-    iv = randomBytes(16);
-    if (n > 2) getKey(a, n, 2, iv);
+    if (n <= 2) iv = randomBytes(16);
+    else if (!getKey(a, n, 2, iv)) p_raise(P_ERR_TYPE, "crypto.aesCtrEncrypt: iv must be a string");
     return strOut(toHex(aesCtr(key, iv, data, false)));
 }
-PValue *biAesCtrDecrypt(PEnv *, long n, PValue **a) {
+PValue *biAesCtrDecrypt(PEnv *, int64_t n, PValue **a) {
     string key, ct, iv;
     if (!getKey(a, n, 0, key)) p_raise(P_ERR_TYPE, "crypto.aesCtrDecrypt: key must be a string");
     if (!getKey(a, n, 1, ct)) p_raise(P_ERR_TYPE, "crypto.aesCtrDecrypt: expects (key, ciphertext[, iv])");
-    iv = randomBytes(16);
-    if (n > 2) getKey(a, n, 2, iv);
+    if (!getKey(a, n, 2, iv)) p_raise(P_ERR_TYPE, "crypto.aesCtrDecrypt: iv must be a string");
     return strOut(aesCtr(key, iv, ct, false));
 }
 
-PValue *biRandomBytes(PEnv *, long n, PValue **a) {
+PValue *biRandomBytes(PEnv *, int64_t n, PValue **a) {
     long long cnt = 16; getInt(a, n, 0, cnt);
     if (cnt < 0 || cnt > (1<<24)) p_raise(P_ERR_TYPE, "crypto.randomBytes: count out of range");
     return strOut(randomBytes((size_t)cnt));
 }
-PValue *biRandomInt(PEnv *, long n, PValue **a) {
+PValue *biRandomInt(PEnv *, int64_t n, PValue **a) {
     long long lo = 0, hi = 0;
     if (!getInt(a, n, 0, lo) || !getInt(a, n, 1, hi))
         p_raise(P_ERR_TYPE, "crypto.randomInt: expects (min, max)");
     if (lo > hi) p_raise(P_ERR_TYPE, "crypto.randomInt: min must be <= max");
-    long long range = hi - lo + 1;
-    long long val = 0;
-    string r = randomBytes(8);
-    for (int i=0;i<8;i++) val = (val<<8) | (uint8_t)r[i];
-    val = lo + (val % range);
-    return p_int(val);
+    if (lo == hi) return p_int(lo);
+    // Unsigned distance also handles a range spanning both signed extremes.
+    uint64_t distance = (uint64_t)hi - (uint64_t)lo;
+    if (distance == UINT64_MAX) {
+        string r = randomBytes(8); uint64_t val = 0;
+        for (unsigned char c : r) val = (val << 8) | c;
+        return p_int((long long)val);
+    }
+    uint64_t range = distance + 1;
+    uint64_t threshold = -range % range;
+    uint64_t val;
+    do {
+        string r = randomBytes(8); val = 0;
+        for (unsigned char c : r) val = (val << 8) | c;
+    } while (val < threshold);
+    return p_int((long long)((uint64_t)lo + val % range));
 }
-PValue *biUuid4(PEnv *, long, PValue **) {
+PValue *biUuid4(PEnv *, int64_t, PValue **) {
     string b = randomBytes(16);
     b[6] = (char)((b[6] & 0x0f) | 0x40);
     b[8] = (char)((b[8] & 0x3f) | 0x80);
@@ -1187,17 +1229,18 @@ PValue *biUuid4(PEnv *, long, PValue **) {
     put(32,(uint8_t)b[14]);put(34,(uint8_t)b[15]);
     return strOut(u);
 }
-PValue *biConstantTimeCompare(PEnv *, long n, PValue **a) {
+PValue *biConstantTimeCompare(PEnv *, int64_t n, PValue **a) {
     string x, y;
     if (!getRaw(a, n, 0, x) || !getRaw(a, n, 1, y)) p_raise(P_ERR_TYPE, "crypto.constantTimeCompare: expects two strings");
-    uint8_t diff = (uint8_t)(x.size() ^ y.size());
+    // Lengths are public; use the full size and do not short-circuit bytes.
+    volatile uint8_t diff = (x.size() == y.size()) ? 0 : 1;
     size_t m = std::min(x.size(), y.size());
     for (size_t i=0;i<m;i++) diff |= (uint8_t)(x[i] ^ y[i]);
     return p_bool(diff == 0);
 }
 
-PValue *crypto_init(PEnv *env, long, PValue **) {
-    auto def = [&](const char *name, PFunction f, long ar) {
+PValue *crypto_init(PEnv *env, int64_t, PValue **) {
+    auto def = [&](const char *name, PFunction f, int64_t ar) {
         p_env_define(env, name, p_function(f, env, "", ar, 0, 0));
     };
     def("hexEncode", biHexEncode, 1);

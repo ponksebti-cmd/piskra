@@ -1,9 +1,0 @@
-function add(a: number, b: number): number {
-    return a + b
-}
-local addFn: function(number, number): number = function(a, b) {
-    return a + b
-}
-local names: List<string> = ["Ali", "Sebti"]
-local table: Map<string, number> = {"count": 2}
-print(add(2, 3), addFn(4, 5), len(names), table["count"])

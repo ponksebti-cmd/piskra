@@ -1,1 +1,0 @@
-error: 'struct' has been removed; use a map literal instead, e.g. p = {x: 1, y: 2} (declare it `const` for an immutable value)

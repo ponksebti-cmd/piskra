@@ -448,7 +448,7 @@ Param Parser::parseParam() {
         p.typeAnn = parseTypeSpec();
         p.hasTypeAnn = true;
     }
-    if (eat("=")) failAt("default parameter values are not supported");
+    if (eat("=")) p.defaultExpr = parseExpr();
     return p;
 }
 
@@ -1190,6 +1190,7 @@ ExprPtr Parser::parseFunctionExpr() {
 bool Parser::startsArrowFunction() const {
     if (peek().kind == TokKind::Ident && peekN(1).text == "=>") return true;
     if (at("const") && peekN(1).kind == TokKind::Ident && peekN(2).text == "=>") return true;
+    if (peek().kind == TokKind::Ident && peekN(1).text == ":" && peekN(2).kind == TokKind::Ident && peekN(3).text == "=>") return true;
     if (!at("(")) return false;
     size_t i = pos_ + 1;
     int depth = 1;
@@ -1198,13 +1199,36 @@ bool Parser::startsArrowFunction() const {
         else if (tokens_[i].text == ")") --depth;
         ++i;
     }
-    return depth == 0 && i < tokens_.size() && tokens_[i].text == "=>";
+    if (depth != 0 || i >= tokens_.size()) return false;
+    if (tokens_[i].text == "=>") return true;
+    if (tokens_[i].text != ":") return false;
+    // A return annotation is already parsed by parseArrowFunction. Scan its
+    // balanced type grammar without consuming input: a map literal (e.g.
+    // `(x): value`) must not be mistaken for an arrow.
+    ++i;
+    int angles = 0, parens = 0, brackets = 0;
+    bool typeSeen = false;
+    while (i < tokens_.size()) {
+        const Token& t = tokens_[i];
+        if (t.text == "=>" && angles == 0 && parens == 0 && brackets == 0) return typeSeen;
+        if (t.kind == TokKind::Ident) { typeSeen = true; ++i; continue; }
+        if (t.text == "<") ++angles;
+        else if (t.text == ">") { if (angles == 0) return false; --angles; }
+        else if (t.text == "(") ++parens;
+        else if (t.text == ")") { if (parens == 0) return false; --parens; }
+        else if (t.text == "[") ++brackets;
+        else if (t.text == "]") { if (brackets == 0) return false; --brackets; }
+        else if (t.text != "|" && t.text != "?" && t.text != "," && t.text != ":" && t.text != "...") return false;
+        ++i;
+    }
+    return false;
 }
 
 ExprPtr Parser::parseArrowFunction() {
     Pos start=peek().pos;auto fn=std::make_shared<FuncDef>();fn->name="__arrow";fn->pos=start;
     if (at("const")) { auto cp=parseParam(); fn->params.push_back(cp); }
-    else if (peek().kind==TokKind::Ident) { Param p;p.pos=peek().pos;p.name=next().text;fn->params.push_back(p); }
+    else if (peek().kind==TokKind::Ident && peekN(1).text=="=>") { Param p;p.pos=peek().pos;p.name=next().text;fn->params.push_back(p); }
+    else if (peek().kind==TokKind::Ident && peekN(1).text==":") { fn->params.push_back(parseParam()); }
     else {
         expect("(");
         if(!at(")"))for(;;){fn->params.push_back(parseParam());if(!eat(","))break;}

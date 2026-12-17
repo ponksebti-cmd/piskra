@@ -1,3 +1,0 @@
-import a from "./modules/tdz_a.pis"
-print(a.aval)
-print(a.getB())

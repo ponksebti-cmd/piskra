@@ -1,9 +1,0 @@
-def main() {
-    a = int(3.7)
-    print(a)
-    b = float(3)
-    print(b)
-    c = float(1) + 0.5
-    print(c)
-    return 0
-}

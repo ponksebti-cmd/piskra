@@ -1,5 +1,0 @@
-function mut(xs) {
-    xs[1] = 9
-}
-const ys = [1, 2]
-mut(ys)

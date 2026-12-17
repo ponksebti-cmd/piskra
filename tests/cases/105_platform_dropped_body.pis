@@ -1,3 +1,0 @@
-windows function helper() { return undefinedname }
-linux function helper() { return "ok" }
-print(helper())

@@ -1,3 +1,0 @@
-import { PI } from "./modules/math.pis"
-PI = 3
-print(PI)

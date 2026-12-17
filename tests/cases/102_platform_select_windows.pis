@@ -1,5 +1,0 @@
-windows function who() { return "windows" }
-linux function who() { return "linux" }
-macos function who() { return "macos" }
-function who() { return "fallback" }
-print(who())

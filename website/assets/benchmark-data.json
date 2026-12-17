@@ -1,0 +1,195 @@
+{
+  "platform": "Linux x86-64",
+  "microbenchmarks": {
+    "method": "Median of five sets of seven fresh processes per language; compilation excluded; process startup and output included.",
+    "toolchains": {
+      "C": "Debian GCC 12.2, -O2",
+      "CPython": "3.11.2",
+      "Go": "go version go1.26.6 linux/amd64"
+    },
+    "cases": [
+      {
+        "workload": "scalar",
+        "output": "992237507",
+        "median_ms": {
+          "Piskra": 17.685,
+          "C -O2": 17.388,
+          "CPython": 677.235,
+          "Go": 20.051
+        }
+      },
+      {
+        "workload": "calls",
+        "output": "14399202",
+        "median_ms": {
+          "Piskra": 2.032,
+          "C -O2": 1.522,
+          "CPython": 43.746,
+          "Go": 2.105
+        }
+      },
+      {
+        "workload": "list",
+        "output": "2878839",
+        "median_ms": {
+          "Piskra": 2.234,
+          "C -O2": 1.359,
+          "CPython": 15.645,
+          "Go": 2.716
+        }
+      },
+      {
+        "workload": "map",
+        "output": "3500000",
+        "median_ms": {
+          "Piskra": 1.732,
+          "C -O2": 1.179,
+          "CPython": 47.676,
+          "Go": 5.713
+        }
+      },
+      {
+        "workload": "string",
+        "output": "6000",
+        "median_ms": {
+          "Piskra": 1.641,
+          "C -O2": 1.203,
+          "CPython": 12.205,
+          "Go": 8.021
+        }
+      }
+    ]
+  },
+  "applications": {
+    "method": "Median of 11 fresh processes per language; compilation and fixture generation excluded; process startup included.",
+    "toolchains": {
+      "C": "Debian GCC 12.2, -O3 -DNDEBUG",
+      "Go": "go version go1.26.6 linux/amd64"
+    },
+    "cases": [
+      {
+        "workload": "telemetry aggregate",
+        "output": "240000 12 11759175 1880000",
+        "median_ms": {
+          "Piskra": 24.71,
+          "C": 6.33,
+          "Go": 10.431
+        }
+      },
+      {
+        "workload": "prime sieve",
+        "output": "11301 642361192",
+        "median_ms": {
+          "Piskra": 5.683,
+          "C": 2.672,
+          "Go": 2.693
+        }
+      },
+      {
+        "workload": "JSON analytics",
+        "output": "12000 5968782 8000",
+        "median_ms": {
+          "Piskra": 29.12,
+          "C": 5.504,
+          "Go": 13.808
+        }
+      }
+    ]
+  },
+  "historical": {
+    "microbenchmarks": [
+      {
+        "workload": "scalar",
+        "median_ms": {
+          "Piskra": 17.93,
+          "C -O2": 17.06,
+          "CPython": 503.24
+        }
+      },
+      {
+        "workload": "calls",
+        "median_ms": {
+          "Piskra": 1.44,
+          "C -O2": 1.39,
+          "CPython": 34.93
+        }
+      },
+      {
+        "workload": "list",
+        "median_ms": {
+          "Piskra": 2.07,
+          "C -O2": 1.09,
+          "CPython": 11.97
+        }
+      },
+      {
+        "workload": "map",
+        "median_ms": {
+          "Piskra": 1.62,
+          "C -O2": 1.0,
+          "CPython": 38.52
+        }
+      },
+      {
+        "workload": "string",
+        "median_ms": {
+          "Piskra": 1.1,
+          "C -O2": 0.95,
+          "CPython": 9.47
+        }
+      }
+    ],
+    "applications": [
+      {
+        "workload": "telemetry aggregate",
+        "median_ms": {
+          "Piskra": 16.376,
+          "C": 5.305
+        }
+      },
+      {
+        "workload": "prime sieve",
+        "median_ms": {
+          "Piskra": 6.144,
+          "C": 2.858
+        }
+      },
+      {
+        "workload": "JSON analytics",
+        "median_ms": {
+          "Piskra": 24.334,
+          "C": 4.886
+        }
+      }
+    ]
+  },
+  "concurrency": {
+    "method": "Median of five sets of seven fresh processes per mode; four independent CPU-bound jobs of 2,000,001 iterations; compilation excluded, process startup and Python worker creation included.",
+    "toolchains": {
+      "C": "Debian GCC 12.2, -O2 -pthread",
+      "CPython": "3.11.2",
+      "Go": "go version go1.26.6 linux/amd64"
+    },
+    "jobs": 4,
+    "iterations_per_job": 2000001,
+    "cpu_count": 2,
+    "python_start_method": "fork",
+    "output": "95832042",
+    "median_ms": {
+      "Piskra serial": 44.301,
+      "Piskra parallel": 21.664,
+      "C serial": 26.565,
+      "C pthreads": 17.829,
+      "Go serial": 31.57,
+      "Go goroutines": 18.414,
+      "CPython serial": 591.055,
+      "CPython processes": 341.96
+    },
+    "speedups": {
+      "Piskra": 2.045,
+      "C": 1.49,
+      "Go": 1.714,
+      "CPython": 1.728
+    }
+  }
+}

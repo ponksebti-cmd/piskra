@@ -1,4 +1,0 @@
-import { next } from "./modules/counter.pis"
-import { next as next2 } from "./modules/link/counter_link.pis"
-print(next())
-print(next2())

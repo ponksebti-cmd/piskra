@@ -26,15 +26,15 @@ enum SyncKind { SK_MUTEX, SK_RMUTEX, SK_COND, SK_SEM, SK_RWLOCK };
 struct SemState {
     std::mutex mutex;
     std::condition_variable cv;
-    long count;
+    int64_t count;
 };
 
 struct RwState {
     std::mutex mutex;
     std::condition_variable readCv;
     std::condition_variable writeCv;
-    long readers = 0;
-    long writersWaiting = 0;
+    int64_t readers = 0;
+    int64_t writersWaiting = 0;
     bool writer = false;
 };
 
@@ -68,7 +68,7 @@ SyncObj findObj(long long h, const char *fn) {
     return o;
 }
 
-long long handleArg(PValue **a, long n, long i, const char *fn) {
+long long handleArg(PValue **a, int64_t n, int64_t i, const char *fn) {
     long long h;
     if (!rawi::intArg(a, n, i, h)) {
         std::string msg = std::string("raw.sync.") + fn + ": expects a sync handle";
@@ -84,15 +84,15 @@ long long registerObj(SyncKind kind, void *obj) {
     return h;
 }
 
-PValue *bi_mutex(PEnv *, long, PValue **) {
+PValue *bi_mutex(PEnv *, int64_t, PValue **) {
     return p_int(registerObj(SK_MUTEX, new std::mutex()));
 }
 
-PValue *bi_rmutex(PEnv *, long, PValue **) {
+PValue *bi_rmutex(PEnv *, int64_t, PValue **) {
     return p_int(registerObj(SK_RMUTEX, new std::recursive_mutex()));
 }
 
-PValue *bi_lock(PEnv *, long n, PValue **a) {
+PValue *bi_lock(PEnv *, int64_t n, PValue **a) {
     long long h = handleArg(a, n, 0, "lock");
     SyncObj o = findObj(h, "lock");
     if (o.kind == SK_MUTEX) ((std::mutex *)o.obj)->lock();
@@ -101,7 +101,7 @@ PValue *bi_lock(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_unlock(PEnv *, long n, PValue **a) {
+PValue *bi_unlock(PEnv *, int64_t n, PValue **a) {
     long long h = handleArg(a, n, 0, "unlock");
     SyncObj o = findObj(h, "unlock");
     if (o.kind == SK_MUTEX) ((std::mutex *)o.obj)->unlock();
@@ -110,7 +110,7 @@ PValue *bi_unlock(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_tryLock(PEnv *, long n, PValue **a) {
+PValue *bi_tryLock(PEnv *, int64_t n, PValue **a) {
     long long h = handleArg(a, n, 0, "tryLock");
     SyncObj o = findObj(h, "tryLock");
     if (o.kind == SK_MUTEX) return p_bool(((std::mutex *)o.obj)->try_lock() ? 1 : 0);
@@ -120,23 +120,23 @@ PValue *bi_tryLock(PEnv *, long n, PValue **a) {
 
 // ---- condition variables ----
 
-PValue *bi_condvar(PEnv *, long, PValue **) {
+PValue *bi_condvar(PEnv *, int64_t, PValue **) {
     return p_int(registerObj(SK_COND, new std::condition_variable()));
 }
 
-SyncObj condOf(PValue **a, long n, long i, const char *fn) {
+SyncObj condOf(PValue **a, int64_t n, int64_t i, const char *fn) {
     SyncObj o = findObj(handleArg(a, n, i, fn), fn);
     if (o.kind != SK_COND) failKind(fn, "a condition variable");
     return o;
 }
 
-std::mutex *plainMutexOf(PValue **a, long n, long i, const char *fn) {
+std::mutex *plainMutexOf(PValue **a, int64_t n, int64_t i, const char *fn) {
     SyncObj o = findObj(handleArg(a, n, i, fn), fn);
     if (o.kind != SK_MUTEX) failKind(fn, "a mutex from sync.mutex() (condvar wait needs a non-recursive mutex)");
     return (std::mutex *)o.obj;
 }
 
-PValue *bi_condWait(PEnv *, long n, PValue **a) {
+PValue *bi_condWait(PEnv *, int64_t n, PValue **a) {
     auto *cv = (std::condition_variable *)condOf(a, n, 0, "condWait").obj;
     std::mutex *m = plainMutexOf(a, n, 1, "condWait");
     std::unique_lock<std::mutex> lk(*m, std::adopt_lock); // caller holds it
@@ -145,7 +145,7 @@ PValue *bi_condWait(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_condWaitTimeout(PEnv *, long n, PValue **a) {
+PValue *bi_condWaitTimeout(PEnv *, int64_t n, PValue **a) {
     auto *cv = (std::condition_variable *)condOf(a, n, 0, "condWaitTimeout").obj;
     std::mutex *m = plainMutexOf(a, n, 1, "condWaitTimeout");
     double secs;
@@ -157,13 +157,13 @@ PValue *bi_condWaitTimeout(PEnv *, long n, PValue **a) {
     return p_bool(res == std::cv_status::timeout ? 0 : 1); // true = signaled, false = timed out
 }
 
-PValue *bi_condSignal(PEnv *, long n, PValue **a) {
+PValue *bi_condSignal(PEnv *, int64_t n, PValue **a) {
     auto *cv = (std::condition_variable *)condOf(a, n, 0, "condSignal").obj;
     cv->notify_one();
     return p_nil();
 }
 
-PValue *bi_condBroadcast(PEnv *, long n, PValue **a) {
+PValue *bi_condBroadcast(PEnv *, int64_t n, PValue **a) {
     auto *cv = (std::condition_variable *)condOf(a, n, 0, "condBroadcast").obj;
     cv->notify_all();
     return p_nil();
@@ -171,24 +171,24 @@ PValue *bi_condBroadcast(PEnv *, long n, PValue **a) {
 
 // ---- semaphores ----
 
-PValue *bi_semaphore(PEnv *, long n, PValue **a) {
+PValue *bi_semaphore(PEnv *, int64_t n, PValue **a) {
     long long initial = 0;
     if (n > 0 && !rawi::intArg(a, n, 0, initial))
         rawi::fail(P_ERR_TYPE, "raw.sync.semaphore: expects an initial count");
     if (initial < 0)
         rawi::fail(P_ERR_TYPE, "raw.sync.semaphore: initial count must not be negative");
     SemState *s = new SemState();
-    s->count = (long)initial;
+    s->count = (int64_t)initial;
     return p_int(registerObj(SK_SEM, s));
 }
 
-SemState *semOf(PValue **a, long n, const char *fn) {
+SemState *semOf(PValue **a, int64_t n, const char *fn) {
     SyncObj o = findObj(handleArg(a, n, 0, fn), fn);
     if (o.kind != SK_SEM) failKind(fn, "a semaphore");
     return (SemState *)o.obj;
 }
 
-PValue *bi_semWait(PEnv *, long n, PValue **a) {
+PValue *bi_semWait(PEnv *, int64_t n, PValue **a) {
     SemState *s = semOf(a, n, "semWait");
     std::unique_lock<std::mutex> lk(s->mutex);
     s->cv.wait(lk, [&] { return s->count > 0; });
@@ -196,7 +196,7 @@ PValue *bi_semWait(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_semTryWait(PEnv *, long n, PValue **a) {
+PValue *bi_semTryWait(PEnv *, int64_t n, PValue **a) {
     SemState *s = semOf(a, n, "semTryWait");
     std::lock_guard<std::mutex> lk(s->mutex);
     if (s->count <= 0) return p_bool(0);
@@ -204,7 +204,7 @@ PValue *bi_semTryWait(PEnv *, long n, PValue **a) {
     return p_bool(1);
 }
 
-PValue *bi_semPost(PEnv *, long n, PValue **a) {
+PValue *bi_semPost(PEnv *, int64_t n, PValue **a) {
     SemState *s = semOf(a, n, "semPost");
     {
         std::lock_guard<std::mutex> lk(s->mutex);
@@ -216,17 +216,17 @@ PValue *bi_semPost(PEnv *, long n, PValue **a) {
 
 // ---- read/write locks ----
 
-PValue *bi_rwlock(PEnv *, long, PValue **) {
+PValue *bi_rwlock(PEnv *, int64_t, PValue **) {
     return p_int(registerObj(SK_RWLOCK, new RwState()));
 }
 
-RwState *rwOf(PValue **a, long n, const char *fn) {
+RwState *rwOf(PValue **a, int64_t n, const char *fn) {
     SyncObj o = findObj(handleArg(a, n, 0, fn), fn);
     if (o.kind != SK_RWLOCK) failKind(fn, "a rwlock");
     return (RwState *)o.obj;
 }
 
-PValue *bi_readLock(PEnv *, long n, PValue **a) {
+PValue *bi_readLock(PEnv *, int64_t n, PValue **a) {
     RwState *s = rwOf(a, n, "readLock");
     std::unique_lock<std::mutex> lk(s->mutex);
     s->readCv.wait(lk, [&] { return !s->writer && s->writersWaiting == 0; });
@@ -234,7 +234,7 @@ PValue *bi_readLock(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_writeLock(PEnv *, long n, PValue **a) {
+PValue *bi_writeLock(PEnv *, int64_t n, PValue **a) {
     RwState *s = rwOf(a, n, "writeLock");
     std::unique_lock<std::mutex> lk(s->mutex);
     s->writersWaiting++;
@@ -244,7 +244,7 @@ PValue *bi_writeLock(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_readUnlock(PEnv *, long n, PValue **a) {
+PValue *bi_readUnlock(PEnv *, int64_t n, PValue **a) {
     RwState *s = rwOf(a, n, "readUnlock");
     std::lock_guard<std::mutex> lk(s->mutex);
     if (s->readers > 0 && --s->readers == 0 && s->writersWaiting > 0)
@@ -252,7 +252,7 @@ PValue *bi_readUnlock(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_writeUnlock(PEnv *, long n, PValue **a) {
+PValue *bi_writeUnlock(PEnv *, int64_t n, PValue **a) {
     RwState *s = rwOf(a, n, "writeUnlock");
     std::lock_guard<std::mutex> lk(s->mutex);
     s->writer = false;
@@ -261,7 +261,7 @@ PValue *bi_writeUnlock(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_tryReadLock(PEnv *, long n, PValue **a) {
+PValue *bi_tryReadLock(PEnv *, int64_t n, PValue **a) {
     RwState *s = rwOf(a, n, "tryReadLock");
     std::lock_guard<std::mutex> lk(s->mutex);
     if (s->writer || s->writersWaiting > 0) return p_bool(0);
@@ -269,7 +269,7 @@ PValue *bi_tryReadLock(PEnv *, long n, PValue **a) {
     return p_bool(1);
 }
 
-PValue *bi_tryWriteLock(PEnv *, long n, PValue **a) {
+PValue *bi_tryWriteLock(PEnv *, int64_t n, PValue **a) {
     RwState *s = rwOf(a, n, "tryWriteLock");
     std::lock_guard<std::mutex> lk(s->mutex);
     if (s->writer || s->readers > 0) return p_bool(0);
@@ -279,7 +279,7 @@ PValue *bi_tryWriteLock(PEnv *, long n, PValue **a) {
 
 // ---- destroy ----
 
-PValue *bi_destroy(PEnv *, long n, PValue **a) {
+PValue *bi_destroy(PEnv *, int64_t n, PValue **a) {
     long long h = handleArg(a, n, 0, "destroy");
     g_mutex.lock();
     auto it = g_objs.find(h);
@@ -302,7 +302,7 @@ PValue *bi_destroy(PEnv *, long n, PValue **a) {
 
 // ---- thread identity ----
 
-PValue *bi_threadId(PEnv *, long, PValue **) {
+PValue *bi_threadId(PEnv *, int64_t, PValue **) {
 #if RAW_WINDOWS
     return p_int((long long)GetCurrentThreadId());
 #else
@@ -312,7 +312,7 @@ PValue *bi_threadId(PEnv *, long, PValue **) {
 
 // ---- atomics on raw.memory blocks (64-bit, 8-byte aligned) ----
 
-long long *atomicSlot(PValue **a, long n, const char *fn) {
+long long *atomicSlot(PValue **a, int64_t n, const char *fn) {
     long long h, off;
     if (!rawi::intArg(a, n, 0, h) || !rawi::intArg(a, n, 1, off))
         rawi::fail(P_ERR_TYPE, "raw.sync: expects (handle, offset, ...)");
@@ -342,7 +342,7 @@ long long *atomicSlot(PValue **a, long n, const char *fn) {
 
 void atomicUnlock() { rawi::memUnlock(); }
 
-PValue *bi_atomicLoad(PEnv *, long n, PValue **a) {
+PValue *bi_atomicLoad(PEnv *, int64_t n, PValue **a) {
     long long *p = atomicSlot(a, n, "atomicLoad");
 #if RAW_WINDOWS
     long long v = InterlockedExchange64(p, *p);
@@ -353,7 +353,7 @@ PValue *bi_atomicLoad(PEnv *, long n, PValue **a) {
     return p_int(v);
 }
 
-PValue *bi_atomicStore(PEnv *, long n, PValue **a) {
+PValue *bi_atomicStore(PEnv *, int64_t n, PValue **a) {
     long long v;
     if (!rawi::intArg(a, n, 2, v))
         rawi::fail(P_ERR_TYPE, "raw.sync.atomicStore: expects (handle, offset, value)");
@@ -367,7 +367,7 @@ PValue *bi_atomicStore(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_atomicAdd(PEnv *, long n, PValue **a) {
+PValue *bi_atomicAdd(PEnv *, int64_t n, PValue **a) {
     long long v;
     if (!rawi::intArg(a, n, 2, v))
         rawi::fail(P_ERR_TYPE, "raw.sync.atomicAdd: expects (handle, offset, delta)");
@@ -381,7 +381,7 @@ PValue *bi_atomicAdd(PEnv *, long n, PValue **a) {
     return p_int(nv);
 }
 
-PValue *bi_atomicSub(PEnv *, long n, PValue **a) {
+PValue *bi_atomicSub(PEnv *, int64_t n, PValue **a) {
     long long v;
     if (!rawi::intArg(a, n, 2, v))
         rawi::fail(P_ERR_TYPE, "raw.sync.atomicSub: expects (handle, offset, delta)");
@@ -395,7 +395,7 @@ PValue *bi_atomicSub(PEnv *, long n, PValue **a) {
     return p_int(nv);
 }
 
-PValue *bi_atomicExchange(PEnv *, long n, PValue **a) {
+PValue *bi_atomicExchange(PEnv *, int64_t n, PValue **a) {
     long long v;
     if (!rawi::intArg(a, n, 2, v))
         rawi::fail(P_ERR_TYPE, "raw.sync.atomicExchange: expects (handle, offset, value)");
@@ -409,7 +409,7 @@ PValue *bi_atomicExchange(PEnv *, long n, PValue **a) {
     return p_int(old);
 }
 
-PValue *bi_atomicCas(PEnv *, long n, PValue **a) {
+PValue *bi_atomicCas(PEnv *, int64_t n, PValue **a) {
     long long expect, desired;
     if (!rawi::intArg(a, n, 2, expect) || !rawi::intArg(a, n, 3, desired))
         rawi::fail(P_ERR_TYPE, "raw.sync.atomicCas: expects (handle, offset, expected, desired)");
@@ -429,7 +429,7 @@ PValue *bi_atomicCas(PEnv *, long n, PValue **a) {
 
 void raw_sync_define(PEnv *env) {
     PValue *sync = p_map();
-    auto def = [&](const char *name, PFunction fn, long params) {
+    auto def = [&](const char *name, PFunction fn, int64_t params) {
         p_index_set_string(sync, name, p_function(fn, env, "", params, 0, 0));
     };
     def("mutex", bi_mutex, 0);

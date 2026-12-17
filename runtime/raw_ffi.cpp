@@ -277,8 +277,8 @@ bool matchType(const std::string &s, size_t &pos, int &kind) {
         case 'H': kind = AK_U16; break;
         case 'i': kind = AK_I32; break;
         case 'I': kind = AK_U32; break;
-        case 'l': kind = sizeof(long) == 8 ? AK_I64 : AK_I32; break;
-        case 'L': kind = sizeof(long) == 8 ? AK_U64 : AK_U32; break;
+        case 'l': kind = sizeof(int64_t) == 8 ? AK_I64 : AK_I32; break;
+        case 'L': kind = sizeof(int64_t) == 8 ? AK_U64 : AK_U32; break;
         case 'q': kind = AK_I64; break;
         case 'Q': kind = AK_U64; break;
         case 'f': kind = AK_F32; break;
@@ -481,13 +481,13 @@ void freeArena(std::vector<char *> &arena) {
     arena.clear();
 }
 
-PValue *invokeCall(long long addr, const std::string &sigText, const char *who, PValue **a, long n) {
+PValue *invokeCall(long long addr, const std::string &sigText, const char *who, PValue **a, int64_t n) {
     requireFfi(who);
     std::string perr;
     auto sig = getSig(sigText, perr);
     if (!sig)
         rawi::fail(P_ERR_TYPE, (std::string("raw.ffi.") + who + ": bad signature: " + perr).c_str());
-    long fixed = (long)sig->args.size();
+    int64_t fixed = (int64_t)sig->args.size();
     if (sig->variadic ? (n < fixed) : (n != fixed))
         rawi::fail(P_ERR_TYPE, (std::string("raw.ffi.") + who + ": wrong number of arguments for signature").c_str());
 
@@ -496,12 +496,12 @@ PValue *invokeCall(long long addr, const std::string &sigText, const char *who, 
     std::vector<char *> arena;
     std::vector<ffi_type_p> atypes;
     std::vector<void *> avals;
-    for (long i = 0; i < n; i++) {
+    for (int64_t i = 0; i < n; i++) {
         int kind = i < fixed ? sig->args[(size_t)i] : inferVariadic(a[i]);
         if (kind < 0) {
             freeArena(arena);
             char msg[200];
-            std::snprintf(msg, sizeof msg, "raw.ffi.%s: variadic argument %ld has no C type", who, i + 1);
+            std::snprintf(msg, sizeof msg, "raw.ffi.%s: variadic argument %lld has no C type", who, (long long)(i + 1));
             rawi::fail(P_ERR_TYPE, msg);
         }
         auto slot = std::make_unique<Slot>();
@@ -509,7 +509,7 @@ PValue *invokeCall(long long addr, const std::string &sigText, const char *who, 
         if (!toStorage(a[i], kind, slot->bytes.data(), arena)) {
             freeArena(arena);
             char msg[200];
-            std::snprintf(msg, sizeof msg, "raw.ffi.%s: argument %ld has the wrong type", who, i + 1);
+            std::snprintf(msg, sizeof msg, "raw.ffi.%s: argument %lld has the wrong type", who, (long long)(i + 1));
             rawi::fail(P_ERR_TYPE, msg);
         }
         atypes.push_back(typeFor(kind));
@@ -544,16 +544,16 @@ PValue *invokeCall(long long addr, const std::string &sigText, const char *who, 
 
 // ---------------- callbacks ----------------
 
-PValue *bi_cbInvoke(PEnv *env, long, PValue **) {
+PValue *bi_cbInvoke(PEnv *env, int64_t, PValue **) {
     PValue *target = p_env_get(env, "target");
     PValue *nv = p_env_get(env, "nargs");
-    long nargs = 0;
+    int64_t nargs = 0;
     PValue *nd = deref(nv);
-    if (nd && p_is_int(nd)) nargs = (long)p_as_int(nd);
+    if (nd && p_is_int(nd)) nargs = (int64_t)p_as_int(nd);
     PValue **argv = (PValue **)std::malloc(sizeof(PValue *) * (size_t)(nargs > 0 ? nargs : 1));
     char nm[24];
-    for (long i = 0; i < nargs; i++) {
-        std::snprintf(nm, sizeof nm, "a%ld", i);
+    for (int64_t i = 0; i < nargs; i++) {
+        std::snprintf(nm, sizeof nm, "a%lld", (long long)i);
         argv[i] = p_env_get(env, nm);
     }
     PValue *result = p_call(target, nargs, argv);
@@ -564,7 +564,7 @@ PValue *bi_cbInvoke(PEnv *env, long, PValue **) {
 std::string errorMessageOf(PValue *err) {
     PValue *d = deref(err);
     if (d && tagof(d) == V_MAP) {
-        long mark = p_mark();
+        int64_t mark = p_mark();
         PValue *mv = p_index(d, p_string("message"));
         PValue *md = deref(mv);
         std::string s;
@@ -576,9 +576,9 @@ std::string errorMessageOf(PValue *err) {
     return "exception in callback";
 }
 
-PValue *bi_cbFail(PEnv *env, long n, PValue **a) {
+PValue *bi_cbFail(PEnv *env, int64_t n, PValue **a) {
     std::string msg = n > 0 ? errorMessageOf(a[0]) : "exception in callback";
-    p_env_define(env, "cbError", p_string_len(msg.data(), (long)msg.size()));
+    p_env_define(env, "cbError", p_string_len(msg.data(), (int64_t)msg.size()));
     return p_nil();
 }
 
@@ -594,7 +594,7 @@ struct CallbackCtx {
 void cbHandler(void *cif_, void *ret, void **args, void *userdata) {
     (void)cif_;
     CallbackCtx *ctx = (CallbackCtx *)userdata;
-    long mark = p_mark();
+    int64_t mark = p_mark();
     PEnv *cap = p_env_new(nullptr);
     p_env_define(cap, "target", ctx->fn);
     p_env_define(cap, "nargs", p_int((long long)ctx->sig->args.size()));
@@ -605,7 +605,7 @@ void cbHandler(void *cif_, void *ret, void **args, void *userdata) {
     }
     PValue *tryFn = p_function(bi_cbInvoke, cap, "", 0, 0, 0);
     PValue *catchFn = p_function(bi_cbFail, cap, "", 1, 0, 0);
-    long status = P_TRY_NORMAL;
+    int64_t status = P_TRY_NORMAL;
     PValue *outVal = nullptr, *outErr = nullptr;
     p_try_exec(tryFn, catchFn, nullptr, &status, &outVal, &outErr);
 
@@ -662,7 +662,7 @@ void *libPtr(long long h, const char *fn) {
     return it->second;
 }
 
-PValue *bi_load(PEnv *, long n, PValue **a) {
+PValue *bi_load(PEnv *, int64_t n, PValue **a) {
     if (n == 0) return p_int(0); // main program
     const char *d; size_t len;
     if (!rawi::strArg(a, n, 0, &d, &len))
@@ -694,7 +694,7 @@ long long symLookup(long long lib, const std::string &name, const char *fn) {
     return (long long)(intptr_t)p;
 }
 
-PValue *bi_sym(PEnv *, long n, PValue **a) {
+PValue *bi_sym(PEnv *, int64_t n, PValue **a) {
     long long lib;
     const char *d; size_t len;
     if (!rawi::intArg(a, n, 0, lib) || !rawi::strArg(a, n, 1, &d, &len))
@@ -703,7 +703,7 @@ PValue *bi_sym(PEnv *, long n, PValue **a) {
     return p_int(symLookup(lib, name, "sym"));
 }
 
-PValue *bi_bound(PEnv *env, long n, PValue **a) {
+PValue *bi_bound(PEnv *env, int64_t n, PValue **a) {
     long long addr = 0;
     std::string sig, name = "call";
     {
@@ -724,12 +724,12 @@ PValue *bi_bound(PEnv *env, long n, PValue **a) {
 PValue *makeBound(long long addr, const std::string &sig, const std::string &name, PEnv *env) {
     PEnv *cap = p_env_new(env);
     p_env_define(cap, "addr", p_int(addr));
-    p_env_define(cap, "sig", p_string_len(sig.data(), (long)sig.size()));
-    p_env_define(cap, "name", p_string_len(name.data(), (long)name.size()));
+    p_env_define(cap, "sig", p_string_len(sig.data(), (int64_t)sig.size()));
+    p_env_define(cap, "name", p_string_len(name.data(), (int64_t)name.size()));
     return p_function(bi_bound, cap, "", -1, 0, 0);
 }
 
-PValue *bi_func(PEnv *env, long n, PValue **a) {
+PValue *bi_func(PEnv *env, int64_t n, PValue **a) {
     long long lib;
     const char *d1, *d2;
     size_t l1, l2;
@@ -744,7 +744,7 @@ PValue *bi_func(PEnv *env, long n, PValue **a) {
     return makeBound(addr, sig, name, env);
 }
 
-PValue *bi_call(PEnv *, long n, PValue **a) {
+PValue *bi_call(PEnv *, int64_t n, PValue **a) {
     long long addr;
     const char *d; size_t len;
     if (n < 2 || !rawi::intArg(a, n, 0, addr) || !rawi::strArg(a, n, 1, &d, &len))
@@ -753,7 +753,7 @@ PValue *bi_call(PEnv *, long n, PValue **a) {
     return invokeCall(addr, sig, "call", a + 2, n - 2);
 }
 
-PValue *bi_close(PEnv *, long n, PValue **a) {
+PValue *bi_close(PEnv *, int64_t n, PValue **a) {
     long long lib;
     if (!rawi::intArg(a, n, 0, lib))
         rawi::fail(P_ERR_TYPE, "raw.ffi.close: expects a library handle");
@@ -777,7 +777,7 @@ PValue *bi_close(PEnv *, long n, PValue **a) {
 
 // ---------------- public API ----------------
 
-PValue *bi_callback(PEnv *, long n, PValue **a) {
+PValue *bi_callback(PEnv *, int64_t n, PValue **a) {
     requireFfi("callback");
     const char *d; size_t len;
     if (!rawi::strArg(a, n, 0, &d, &len) || n < 2)
@@ -829,7 +829,7 @@ PValue *bi_callback(PEnv *, long n, PValue **a) {
     return p_int(addr);
 }
 
-PValue *bi_releaseCallback(PEnv *, long n, PValue **a) {
+PValue *bi_releaseCallback(PEnv *, int64_t n, PValue **a) {
     long long addr;
     if (!rawi::intArg(a, n, 0, addr))
         rawi::fail(P_ERR_TYPE, "raw.ffi.releaseCallback: expects a callback address");
@@ -853,9 +853,9 @@ PValue *bi_releaseCallback(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_errno(PEnv *, long, PValue **) { return p_int((long long)g_lastErrno); }
+PValue *bi_errno(PEnv *, int64_t, PValue **) { return p_int((long long)g_lastErrno); }
 
-PValue *bi_strerror(PEnv *, long n, PValue **a) {
+PValue *bi_strerror(PEnv *, int64_t n, PValue **a) {
     long long code;
     if (!rawi::intArg(a, n, 0, code))
         rawi::fail(P_ERR_TYPE, "raw.ffi.strerror: expects an error code");
@@ -876,7 +876,7 @@ PValue *bi_strerror(PEnv *, long n, PValue **a) {
 
 void raw_ffi_define(PEnv *env) {
     PValue *ffi = p_map();
-    auto def = [&](const char *name, PFunction fn, long params) {
+    auto def = [&](const char *name, PFunction fn, int64_t params) {
         p_index_set_string(ffi, name, p_function(fn, env, "", params, 0, 0));
     };
     def("load", bi_load, 1);

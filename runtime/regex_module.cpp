@@ -7,13 +7,15 @@
 //     map so the Piskra API can expose them).
 //   * Pattern handles: `regex.compile(pattern, flags)` returns a reusable
 //     handle usable anywhere a pattern string is accepted.
-//   * `flags`: "i" case-insensitive (functional); "m"/"s"/"x" accepted and
-//     noted (ECMAScript semantics already apply multiline/dotall-friendly
-//     behaviour for ^/$ and `.`).
+//   * `flags`: i (case-insensitive), m (multiline anchors), s (dotall),
+//     x (ignore unescaped whitespace and # comments), g (global operations,
+//     which is also the default for findall/finditer/replace).
 //
 // Pattern arguments may be a string or a compiled handle (map with a
 // "pattern" string key).
 #include "piskra_dynamic.h"
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -28,7 +30,7 @@ namespace {
 using std::string;
 
 // Borrowed view of a Piskra string argument.
-bool strArg(PValue **a, long n, long i, string &out) {
+bool strArg(PValue **a, int64_t n, int64_t i, string &out) {
     if (i >= n) return false;
     PValue *v = p_deref(a[i]);
     if (!v || tagof(v) != V_STRING) return false;
@@ -37,7 +39,7 @@ bool strArg(PValue **a, long n, long i, string &out) {
 }
 
 inline PValue *strOut(const string &s) {
-    return p_string_len(s.data(), (long)s.size());
+    return p_string_len(s.data(), (int64_t)s.size());
 }
 
 bool isMapWithPattern(PValue *v, string &pattern, string &flags) {
@@ -55,8 +57,9 @@ bool isMapWithPattern(PValue *v, string &pattern, string &flags) {
 }
 
 // Resolve a pattern argument (string or handle) into pattern+flags text.
-bool resolvePattern(PValue **a, long n, long i, string &pattern, string &flags) {
+bool resolvePattern(PValue **a, int64_t n, int64_t i, string &pattern, string &flags) {
     PValue *v = (i < n) ? p_deref(a[i]) : nullptr;
+    flags.clear();
     if (isMapWithPattern(v, pattern, flags)) return true;
     return strArg(a, n, i, pattern);
 }
@@ -114,13 +117,34 @@ bool rewriteNamedGroups(const string &in, string &out, std::map<string, int> &na
     return !named.empty();
 }
 
+bool validFlags(const string &f) {
+    for (char c : f) if (c != 'i' && c != 'm' && c != 's' && c != 'x' && c != 'g') return false;
+    return true;
+}
+
 std::regex::flag_type parseFlags(const string &f) {
     std::regex::flag_type fl = std::regex::ECMAScript | std::regex::optimize;
-    for (char c : f) {
-        if (c == 'i') fl |= std::regex::icase;
-        // "m" (multiline) and "s" (dotall) are ECMAScript defaults; accepted.
-    }
+    if (f.find('i') != string::npos) fl |= std::regex::icase;
+    if (f.find('m') != string::npos) fl |= std::regex::multiline;
     return fl;
+}
+
+string rewriteFlags(const string &pattern, const string &flags) {
+    bool dotall = flags.find('s') != string::npos, extended = flags.find('x') != string::npos;
+    if (!dotall && !extended) return pattern;
+    string out; bool inClass = false, comment = false;
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        char c = pattern[i];
+        if (comment) { if (c == '\n') comment = false; continue; }
+        if (c == '\\') { out += c; if (i + 1 < pattern.size()) out += pattern[++i]; continue; }
+        if (inClass) { out += c; if (c == ']') inClass = false; continue; }
+        if (extended && c == '#') { comment = true; continue; }
+        if (extended && std::isspace((unsigned char)c)) continue;
+        if (c == '[') { inClass = true; out += c; continue; }
+        if (dotall && c == '.') out += "[\\s\\S]";
+        else out += c;
+    }
+    return out;
 }
 
 struct Compiled { std::regex re; std::map<string, int> named; bool hasNamed; };
@@ -129,17 +153,19 @@ std::mutex g_cacheMutex;
 std::unordered_map<string, Compiled> g_cache;
 
 const Compiled *getCompiled(const string &pattern, const string &flags, string &err) {
-    string key = pattern + "|" + flags;
+    if (!validFlags(flags)) { err = "regex: unsupported flags (expected i, m, s, x, g)"; return nullptr; }
+    string normalized = flags; std::sort(normalized.begin(), normalized.end()); normalized.erase(std::unique(normalized.begin(), normalized.end()), normalized.end());
+    string key = std::to_string(pattern.size()) + ":" + pattern + std::to_string(normalized.size()) + ":" + normalized;
     {
         std::lock_guard<std::mutex> l(g_cacheMutex);
         auto it = g_cache.find(key);
         if (it != g_cache.end()) return &it->second;
     }
-    std::regex::flag_type fl = parseFlags(flags);
-    string rewritten;
+    std::regex::flag_type fl = parseFlags(normalized);
+    string processed = rewriteFlags(pattern, normalized), rewritten;
     std::map<string, int> named;
-    bool hasNamed = rewriteNamedGroups(pattern, rewritten, named);
-    const string &usePattern = hasNamed ? rewritten : pattern;
+    bool hasNamed = rewriteNamedGroups(processed, rewritten, named);
+    const string &usePattern = hasNamed ? rewritten : processed;
     try {
         Compiled c;
         c.re.assign(usePattern, fl);
@@ -156,10 +182,11 @@ const Compiled *getCompiled(const string &pattern, const string &flags, string &
 
 // ---- Piskra-facing functions -------------------------------------------------
 
-PValue *biRegexCompile(PEnv *, long n, PValue **a) {
+PValue *biRegexCompile(PEnv *, int64_t n, PValue **a) {
     string pattern, flags;
     if (!resolvePattern(a, n, 0, pattern, flags))
         p_raise(P_ERR_TYPE, "regex.compile: pattern must be a string or handle");
+    if (n > 1 && !strArg(a, n, 1, flags)) p_raise(P_ERR_TYPE, "regex.compile: flags must be a string");
     string err;
     const Compiled *c = getCompiled(pattern, flags, err);
     if (!c) p_raise(P_ERR_TYPE, err.c_str());
@@ -169,7 +196,7 @@ PValue *biRegexCompile(PEnv *, long n, PValue **a) {
     return m;
 }
 
-PValue *biRegexEscape(PEnv *, long n, PValue **a) {
+PValue *biRegexEscape(PEnv *, int64_t n, PValue **a) {
     string s;
     if (!strArg(a, n, 0, s)) p_raise(P_ERR_TYPE, "regex.escape: expects a string");
     string out;
@@ -182,26 +209,28 @@ PValue *biRegexEscape(PEnv *, long n, PValue **a) {
     return strOut(out);
 }
 
-PValue *biRegexMatch(PEnv *, long n, PValue **a) {
+PValue *biRegexMatch(PEnv *, int64_t n, PValue **a) {
     string s, pattern, flags;
     if (!strArg(a, n, 0, s)) p_raise(P_ERR_TYPE, "regex.match: expects (text, pattern)");
     if (!resolvePattern(a, n, 1, pattern, flags)) p_raise(P_ERR_TYPE, "regex.match: pattern must be a string or handle");
     string err;
     const Compiled *c = getCompiled(pattern, flags, err);
     if (!c) p_raise(P_ERR_TYPE, err.c_str());
-    try { return p_bool((long)std::regex_match(s, c->re)); }
+    try { return p_bool((int64_t)std::regex_match(s, c->re)); }
     catch (const std::regex_error &e) { p_raise(P_ERR_TYPE, (string("regex: ") + e.what()).c_str()); }
+    return p_nil();
 }
 
-PValue *biRegexSearch(PEnv *, long n, PValue **a) {
+PValue *biRegexSearch(PEnv *, int64_t n, PValue **a) {
     string s, pattern, flags;
     if (!strArg(a, n, 0, s)) p_raise(P_ERR_TYPE, "regex.search: expects (text, pattern)");
     if (!resolvePattern(a, n, 1, pattern, flags)) p_raise(P_ERR_TYPE, "regex.search: pattern must be a string or handle");
     string err;
     const Compiled *c = getCompiled(pattern, flags, err);
     if (!c) p_raise(P_ERR_TYPE, err.c_str());
-    try { return p_bool((long)std::regex_search(s, c->re)); }
+    try { return p_bool((int64_t)std::regex_search(s, c->re)); }
     catch (const std::regex_error &e) { p_raise(P_ERR_TYPE, (string("regex: ") + e.what()).c_str()); }
+    return p_nil();
 }
 
 // Build a match-object map from an std::smatch.
@@ -225,7 +254,7 @@ PValue *matchObject(const std::smatch &m, const Compiled *c) {
     return obj;
 }
 
-PValue *biRegexFind(PEnv *, long n, PValue **a) {
+PValue *biRegexFind(PEnv *, int64_t n, PValue **a) {
     string s, pattern, flags;
     if (!strArg(a, n, 0, s)) p_raise(P_ERR_TYPE, "regex.find: expects (text, pattern)");
     if (!resolvePattern(a, n, 1, pattern, flags)) p_raise(P_ERR_TYPE, "regex.find: pattern must be a string or handle");
@@ -237,9 +266,10 @@ PValue *biRegexFind(PEnv *, long n, PValue **a) {
         if (std::regex_search(s, m, c->re)) return matchObject(m, c);
         return p_nil();
     } catch (const std::regex_error &e) { p_raise(P_ERR_TYPE, (string("regex: ") + e.what()).c_str()); }
+    return p_nil();
 }
 
-PValue *biRegexFindall(PEnv *, long n, PValue **a) {
+PValue *biRegexFindall(PEnv *, int64_t n, PValue **a) {
     string s, pattern, flags;
     if (!strArg(a, n, 0, s)) p_raise(P_ERR_TYPE, "regex.findall: expects (text, pattern)");
     if (!resolvePattern(a, n, 1, pattern, flags)) p_raise(P_ERR_TYPE, "regex.findall: pattern must be a string or handle");
@@ -255,7 +285,7 @@ PValue *biRegexFindall(PEnv *, long n, PValue **a) {
     return list;
 }
 
-PValue *biRegexFinditer(PEnv *, long n, PValue **a) {
+PValue *biRegexFinditer(PEnv *, int64_t n, PValue **a) {
     string s, pattern, flags;
     if (!strArg(a, n, 0, s)) p_raise(P_ERR_TYPE, "regex.finditer: expects (text, pattern)");
     if (!resolvePattern(a, n, 1, pattern, flags)) p_raise(P_ERR_TYPE, "regex.finditer: pattern must be a string or handle");
@@ -271,7 +301,7 @@ PValue *biRegexFinditer(PEnv *, long n, PValue **a) {
     return list;
 }
 
-PValue *biRegexSplit(PEnv *, long n, PValue **a) {
+PValue *biRegexSplit(PEnv *, int64_t n, PValue **a) {
     string s, pattern, flags;
     if (!strArg(a, n, 0, s)) p_raise(P_ERR_TYPE, "regex.split: expects (text, pattern[, limit])");
     if (!resolvePattern(a, n, 1, pattern, flags)) p_raise(P_ERR_TYPE, "regex.split: pattern must be a string or handle");
@@ -285,24 +315,22 @@ PValue *biRegexSplit(PEnv *, long n, PValue **a) {
     if (!c) p_raise(P_ERR_TYPE, err.c_str());
     PValue *list = p_list();
     try {
-        auto begin = std::sregex_token_iterator(s.begin(), s.end(), c->re, -1);
-        auto end = std::sregex_token_iterator();
-        long long count = 0;
+        auto begin = std::sregex_iterator(s.begin(), s.end(), c->re);
+        auto end = std::sregex_iterator();
+        size_t pos = 0; long long count = 0;
         for (auto it = begin; it != end; ++it) {
-            if (limit >= 0 && count >= limit) {
-                // Append the remainder as one final element.
-                string rem = s.substr(it->second.base() - s.data() - it->length());
-                p_list_add(list, strOut(rem));
-                break;
-            }
-            p_list_add(list, strOut(it->str()));
+            if (limit >= 0 && count >= limit) break;
+            size_t start = (size_t)it->position();
+            p_list_add(list, strOut(s.substr(pos, start - pos)));
+            pos = start + (size_t)it->length();
             count++;
         }
+        p_list_add(list, strOut(s.substr(pos)));
     } catch (const std::regex_error &e) { p_raise(P_ERR_TYPE, (string("regex: ") + e.what()).c_str()); }
     return list;
 }
 
-PValue *biRegexReplace(PEnv *, long n, PValue **a) {
+PValue *biRegexReplace(PEnv *, int64_t n, PValue **a) {
     string s, pattern, flags, repl;
     if (!strArg(a, n, 0, s)) p_raise(P_ERR_TYPE, "regex.replace: expects (text, pattern, replacement)");
     if (!resolvePattern(a, n, 1, pattern, flags)) p_raise(P_ERR_TYPE, "regex.replace: pattern must be a string or handle");
@@ -335,10 +363,11 @@ PValue *biRegexReplace(PEnv *, long n, PValue **a) {
         out.append(s, pos, string::npos);
         return strOut(out);
     } catch (const std::regex_error &e) { p_raise(P_ERR_TYPE, (string("regex: ") + e.what()).c_str()); }
+    return p_nil();
 }
 
-PValue *regex_init(PEnv *env, long, PValue **) {
-    auto def = [&](const char *name, PFunction f, long ar) {
+PValue *regex_init(PEnv *env, int64_t, PValue **) {
+    auto def = [&](const char *name, PFunction f, int64_t ar) {
         p_env_define(env, name, p_function(f, env, "", ar, 0, 0));
     };
     def("compile", biRegexCompile, 1);

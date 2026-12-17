@@ -19,7 +19,7 @@ bool getText(PValue *v, std::string &s) {
     s.assign(v->as.string.data, (size_t)v->as.string.len);
     return true;
 }
-PValue *arg(PValue **a, long n, long i) { return i < n ? deref(a[i]) : nullptr; }
+PValue *arg(PValue **a, int64_t n, int64_t i) { return i < n ? deref(a[i]) : nullptr; }
 bool option(PValue *opts, const char *key) {
     opts = deref(opts);
     if (!opts || tagof(opts) != V_MAP) return false;
@@ -54,7 +54,7 @@ PValue *convert(yyjson_val *v, int depth) {
             }
             return p_float(yyjson_get_real(v));
         case YYJSON_TYPE_STR:
-            return p_string_len(yyjson_get_str(v), (long)yyjson_get_len(v));
+            return p_string_len(yyjson_get_str(v), (int64_t)yyjson_get_len(v));
         case YYJSON_TYPE_ARR: {
             PValue *list = p_list();
             yyjson_arr_iter it = yyjson_arr_iter_with(v);
@@ -72,10 +72,9 @@ PValue *convert(yyjson_val *v, int depth) {
             yyjson_val *key;
             while ((key = yyjson_obj_iter_next(&it))) {
                 yyjson_val *value = yyjson_obj_iter_get_val(key);
-                std::string k(yyjson_get_str(key), yyjson_get_len(key));
                 PValue *pv = convert(value, depth + 1);
                 if (!pv) return nullptr;
-                p_index_set_string(map, k.c_str(), pv);
+                p_index_set_string(map, yyjson_get_str(key), pv);
             }
             p_map_make_record_sealed(map); /* attach a hidden class for fast field access; parsed records are immutable */
             return map;
@@ -136,18 +135,21 @@ struct Writer {
     }
 };
 
-PValue *bi_parse(PEnv *, long n, PValue **a) {
+PValue *bi_parse(PEnv *, int64_t n, PValue **a) {
     std::string text;
     if (!n || !getText(a[0], text)) rawi::fail(P_ERR_TYPE, "json.parse: expects (text[, options])");
     yyjson_read_err err{};
-    yyjson_doc *doc = yyjson_read_opts(text.data(), text.size(), readFlags(arg(a,n,1)), nullptr, &err);
+    /* getText copied the Piskra string: yyjson may safely unescape in place
+       without changing the caller's mutable string or allocating a second DOM
+       input buffer. The copy stays alive through materialization below. */
+    yyjson_doc *doc = yyjson_read_opts(text.data(), text.size(), readFlags(arg(a,n,1)) | YYJSON_READ_INSITU, nullptr, &err);
     if (!doc) jsonFail(errorText(err).c_str());
     PValue *result = convert(yyjson_doc_get_root(doc), 0);
     yyjson_doc_free(doc);
     if (!result) jsonFail("json.parse: nesting exceeds Piskra limit (512)");
     return result;
 }
-PValue *bi_validate(PEnv *, long n, PValue **a) {
+PValue *bi_validate(PEnv *, int64_t n, PValue **a) {
     std::string text;
     if (!n || !getText(a[0], text)) rawi::fail(P_ERR_TYPE, "json.validate: expects text");
     yyjson_read_err err{};
@@ -179,15 +181,15 @@ PValue *serialize(PValue *v, PValue *opts, const char *fn) {
     char *buf = yyjson_mut_write_opts(doc, writeFlags(opts), nullptr, &len, &err);
     yyjson_mut_doc_free(doc);
     if (!buf) { std::string msg = std::string("json.") + fn + ": " + (err.msg ? err.msg : "serialization failed"); jsonFail(msg.c_str()); }
-    PValue *ret = p_string_len(buf, (long)len);
+    PValue *ret = p_string_len(buf, (int64_t)len);
     free(buf);
     return ret;
 }
-PValue *bi_stringify(PEnv *, long n, PValue **a) {
+PValue *bi_stringify(PEnv *, int64_t n, PValue **a) {
     if (!n) rawi::fail(P_ERR_TYPE, "json.stringify: expects (value[, options])");
     return serialize(a[0], arg(a,n,1), "stringify");
 }
-PValue *bi_minify(PEnv *, long n, PValue **a) {
+PValue *bi_minify(PEnv *, int64_t n, PValue **a) {
     std::string text;
     if (!n || !getText(a[0], text)) rawi::fail(P_ERR_TYPE, "json.minify: expects (text[, options])");
     yyjson_read_err re{};
@@ -197,9 +199,9 @@ PValue *bi_minify(PEnv *, long n, PValue **a) {
     char *buf = yyjson_write_opts(doc, YYJSON_WRITE_NOFLAG, nullptr, &len, &we);
     yyjson_doc_free(doc);
     if (!buf) jsonFail("json.minify: serialization failed");
-    PValue *out = p_string_len(buf, (long)len); free(buf); return out;
+    PValue *out = p_string_len(buf, (int64_t)len); free(buf); return out;
 }
-PValue *bi_pretty(PEnv *, long n, PValue **a) {
+PValue *bi_pretty(PEnv *, int64_t n, PValue **a) {
     std::string text;
     if (!n || !getText(a[0], text)) rawi::fail(P_ERR_TYPE, "json.pretty: expects JSON text");
     yyjson_read_err re{};
@@ -209,7 +211,7 @@ PValue *bi_pretty(PEnv *, long n, PValue **a) {
     char *buf = yyjson_write_opts(doc, YYJSON_WRITE_PRETTY_TWO_SPACES, nullptr, &len, &we);
     yyjson_doc_free(doc);
     if (!buf) jsonFail("json.pretty: serialization failed");
-    PValue *out = p_string_len(buf, (long)len); free(buf); return out;
+    PValue *out = p_string_len(buf, (int64_t)len); free(buf); return out;
 }
 const char *valueType(PValue *v) {
     v = deref(v);
@@ -223,18 +225,18 @@ const char *valueType(PValue *v) {
         default: return "unsupported";
     }
 }
-PValue *bi_typeOf(PEnv *, long n, PValue **a) {
+PValue *bi_typeOf(PEnv *, int64_t n, PValue **a) {
     if (!n) rawi::fail(P_ERR_TYPE, "json.typeOf: expects a value");
     return rawi::makeStr(valueType(a[0]));
 }
-PValue *bi_isObject(PEnv *, long n, PValue **a) {
+PValue *bi_isObject(PEnv *, int64_t n, PValue **a) {
     return p_bool(n && deref(a[0]) && tagof(deref(a[0])) == V_MAP);
 }
-PValue *bi_isArray(PEnv *, long n, PValue **a) {
+PValue *bi_isArray(PEnv *, int64_t n, PValue **a) {
     return p_bool(n && deref(a[0]) && tagof(deref(a[0])) == V_LIST);
 }
-PValue *json_init(PEnv *env, long, PValue **) {
-    auto def = [&](const char *name, PFunction fn, long arity) { p_env_define(env, name, p_function(fn, env, "", arity, 0, 0)); };
+PValue *json_init(PEnv *env, int64_t, PValue **) {
+    auto def = [&](const char *name, PFunction fn, int64_t arity) { p_env_define(env, name, p_function(fn, env, "", arity, 0, 0)); };
     def("parse", bi_parse, 2);
     def("stringify", bi_stringify, 2);
     def("validate", bi_validate, 1);

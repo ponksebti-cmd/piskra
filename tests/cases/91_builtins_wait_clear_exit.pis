@@ -1,6 +1,0 @@
-wait(0.025)
-print("ready")
-clear()
-print("cleared")
-exit()
-print("unreachable")

@@ -35,6 +35,9 @@
 #include <set>
 #include <map>
 #include <cctype>
+#ifndef PISKRA_VERSION
+#define PISKRA_VERSION "0.1.0"
+#endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -42,15 +45,27 @@
 namespace {
 
 std::string g_targetPlatform; // --platform override; empty means host OS
+bool g_runOnHost = false; // run executes host code; --platform still selects declarations
 
 struct Args {
     std::string mode;     // compile | run | check | help
     std::string file;
     std::string out;      // output binary
     std::string ssaFile;  // optional ssa output
-    bool keepPhes = false;
+    bool keepSsa = false;
     std::vector<std::string> programArgs; // after `--` in run mode
 };
+
+static std::string artifactName(const std::string& name) {
+    static const std::string id = [] {
+#if defined(_WIN32)
+        return std::to_string(GetCurrentProcessId());
+#else
+        return std::to_string(getpid());
+#endif
+    }();
+    return "piskra_" + id + "_" + name;
+}
 
 std::string slurp(const std::string& path) {
     std::ifstream in(path);
@@ -64,7 +79,7 @@ std::string slurp(const std::string& path) {
 
 std::string executableDir() {
     // Locate the piskra binary itself so repo-relative lookups work from
-    // anywhere (e.g. tests run from another working directory).
+    // any working directory.
     char buf[4096] = {0};
 #ifdef __APPLE__
     uint32_t pathSize = 0;
@@ -108,6 +123,10 @@ std::string findQbe() {
     std::string repoQbe = executableDir() + "/.qbe-build/qbe/" + exeName;
     std::ifstream check(repoQbe);
     if (check.good()) return repoQbe;
+    // installed layout
+    std::string installedQbe = executableDir() + "/../libexec/piskra/" + exeName;
+    std::ifstream installedCheck(installedQbe);
+    if (installedCheck.good()) return installedQbe;
     // built in repo (relative to cwd)
     std::string cwdQbe = std::string(".qbe-build/qbe/") + exeName;
     std::ifstream check2(cwdQbe);
@@ -116,44 +135,86 @@ std::string findQbe() {
     return exeName;
 }
 
-std::string cCompiler() {
-    const char* configured = std::getenv("CC");
-    return configured && *configured ? configured : "cc";
+std::string runtimeSource() {
+    if (const char* dir = std::getenv("PISKRA_RUNTIME_DIR")) { std::string p = std::string(dir) + "/piskra_dynamic.c"; std::ifstream f(p); if (f.good()) return p; }
+    for (const std::string& p : {executableDir() + "/runtime/piskra_dynamic.c", executableDir() + "/../lib/piskra/runtime/piskra_dynamic.c", std::string("runtime/piskra_dynamic.c")}) { std::ifstream f(p); if (f.good()) return p; }
+    return "runtime/piskra_dynamic.c";
 }
 
-std::string cxxCompiler() {
-    const char* configured = std::getenv("CXX");
-    return configured && *configured ? configured : "c++";
+std::string shellQuote(const std::string& value);
+std::string compilerCommand(const char *variable, const char *fallback) {
+    const char *configured = std::getenv(variable);
+    const std::string text = configured && *configured ? configured : fallback;
+    std::string out, token; char quote = 0; bool escaped = false, started = false;
+    auto flush = [&]() { if (started) { if (!out.empty()) out += " "; out += shellQuote(token); token.clear(); started = false; } };
+    for (size_t i = 0; i < text.size(); ++i) {
+        char c = text[i];
+        if (escaped) { token += c; started = true; escaped = false; continue; }
+        if (c == '\\' && quote != '\'' && i + 1 < text.size() && (text[i+1] == ' ' || text[i+1] == '\t' || text[i+1] == '"' || text[i+1] == '\'' || text[i+1] == '\\')) { escaped = true; started = true; continue; }
+        if (quote) { if (c == quote) quote = 0; else token += c; started = true; continue; }
+        if (c == '\'' || c == '"') { quote = c; started = true; continue; }
+        if (c == ' ' || c == '\t' || c == '\n') { flush(); continue; }
+        token += c; started = true;
+    }
+    if (escaped) token += '\\';
+    flush(); return out;
+}
+std::string cCompiler() { return compilerCommand("CC", "cc"); }
+std::string cxxCompiler() { return compilerCommand("CXX", "c++"); }
+std::string targetPlatform() { return g_runOnHost || g_targetPlatform.empty() ? piskra::hostPlatformName() : g_targetPlatform; }
+bool targetWindows() { return targetPlatform() == "windows"; }
+bool hostWindows() { return piskra::hostPlatformName() == "windows"; }
+bool hostX64() {
+#if defined(__x86_64__) || defined(_M_X64)
+    return true;
+#else
+    return false;
+#endif
+}
+bool validateNativeTarget(bool running) {
+    const std::string host = piskra::hostPlatformName(), target = targetPlatform();
+    if (target == host) {
+        if (target == "windows" && !hostX64()) { std::cerr << "error: Windows ARM64 native code generation is not supported (x86-64 is supported)\n"; return false; }
+        return true;
+    }
+    if (running) { std::cerr << "error: cannot run a " << target << " binary on " << host << "; use compile and run it on the target platform\n"; return false; }
+    if (target == "windows" && hostX64()) {
+        const char *cc = std::getenv("CC");
+        if (!cc || !*cc) { std::cerr << "error: Windows cross-compilation requires CC (and CXX for modules), e.g. MinGW-w64 or Zig cc/c++ with -target x86_64-windows-gnu\n"; return false; }
+        return true;
+    }
+    std::cerr << "error: native cross-compilation from " << host << " to " << target << " is not supported; --platform can still select declarations for check\n";
+    return false;
 }
 
 std::string qbeTargetArgs() {
-#if defined(_WIN32)
-#if defined(__aarch64__) || defined(__arm64__)
-    return " -t arm64_windows";
-#else
-    return " -t amd64_windows";
-#endif
-#elif defined(__APPLE__)
+    const std::string target = targetPlatform();
+    if (target == "windows") return " -t amd64_windows -G w";
+    if (target == "macos") {
 #if defined(__arm64__) || defined(__aarch64__)
-    return " -t arm64 -G m";
+        return " -t arm64 -G m";
 #else
-    return " -t amd64_sysv -G m";
+        return " -t amd64_sysv -G m";
 #endif
+    }
+#if defined(__aarch64__) || defined(__arm64__)
+    return " -t arm64 -G e";
+#elif defined(__riscv) && __riscv_xlen == 64
+    return " -t rv64 -G e";
 #else
-    return "";
+    return " -t amd64_sysv -G e";
 #endif
 }
 
 std::string qbeLinkArgs() {
-#ifdef __APPLE__
+    if (targetPlatform() == "macos") {
 #if defined(__arm64__) || defined(__aarch64__)
-    return " -arch arm64";
+        return " -arch arm64";
 #else
-    return " -arch x86_64";
+        return " -arch x86_64";
 #endif
-#else
+    }
     return "";
-#endif
 }
 
 std::string shellQuote(const std::string& value) {
@@ -340,7 +401,7 @@ int compileLegacyProgram(piskra::Program& program, const std::string& outBin, co
     // Every source program lowers through the same dynamic-value backend.
     piskra::DynamicCodegen dynamicCodegen(program);
     std::string il = dynamicCodegen.emitProgram();
-    std::string ilFile = ssaFile.empty() ? "piskra_program.ssa" : ssaFile;
+    std::string ilFile = ssaFile.empty() ? artifactName("program.ssa") : ssaFile;
     std::string asmFile = ilFile + ".s";
     {
         std::ofstream out(ilFile);
@@ -360,11 +421,10 @@ int compileLegacyProgram(piskra::Program& program, const std::string& outBin, co
         std::cerr << "error: " << asmError << "\n";
         return 1;
     }
-    std::string runtimeC = executableDir() + "/runtime/piskra_dynamic.c";
-    std::ifstream runtimeCheck(runtimeC);
-    if (!runtimeCheck.good()) runtimeC = "runtime/piskra_dynamic.c";
+    std::string runtimeC = runtimeSource();
     std::ostringstream linkLog;
-    std::string linkCommand = shellQuote(cCompiler()) + qbeLinkArgs() + " -O2 -pthread " + shellQuote(asmFile) + " " + shellQuote(runtimeC) + " -o " + shellQuote(outBin) + " -lm";
+    std::string linkCommand = cCompiler() + qbeLinkArgs() + " -O2 -pthread " + shellQuote(asmFile) + " " + shellQuote(runtimeC) + " -o " + shellQuote(outBin) + " -lm";
+    if (targetWindows()) linkCommand += " -lws2_32";
     int linkStatus = runCommand(linkCommand, linkLog);
     if (linkStatus != 0) {
         if (!keepSsa) { std::remove(ilFile.c_str()); std::remove(asmFile.c_str()); }
@@ -731,6 +791,7 @@ std::string buildModuleGlue(const std::vector<ModuleInfo>& modules) {
 }
 
 int compile(const std::string& file, const std::string& outBin, const std::string& ssaFile, bool keepSsa) {
+    if (!validateNativeTarget(false)) return 1;
     std::vector<ModuleInfo> modules;
     try {
         modules = buildModuleGraph(file);
@@ -765,11 +826,7 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
             return 1;
         }
     }
-    std::string runtimeC = executableDir() + "/runtime/piskra_dynamic.c";
-    {
-        std::ifstream runtimeCheck(runtimeC);
-        if (!runtimeCheck.good()) runtimeC = "runtime/piskra_dynamic.c";
-    }
+    std::string runtimeC = runtimeSource();
     std::string runtimeDir = pathDirOf(runtimeC);
     std::vector<std::string> asmFiles, extraObjects, cleanup;
     auto failWith = [&](const std::string& message) {
@@ -794,70 +851,77 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
         if (mi.builtin && mi.key == "regex") wantRegex = true;
     }
     bool wantJsonCore = wantJson || wantRequests;
-    bool wantCxx = wantRaw || wantFs || wantJsonCore || wantCrypto || wantRegex;
+    bool wantCxx = wantRaw || wantFs || wantJsonCore || wantRequests || wantCrypto || wantRegex;
+    for (const auto& mi : modules) {
+        if (mi.native && !mi.shared) {
+            std::string ext = pathExtOf(mi.path);
+            if (ext == ".cpp" || ext == ".cc") wantCxx = true;
+        }
+    }
     if (wantCxx) {
+        if (targetWindows() && !hostWindows() && !std::getenv("CXX")) return failWith("Windows cross-compilation of modules requires CXX (e.g. MinGW-w64 g++ or Zig c++ with -target x86_64-windows-gnu)");
         std::ostringstream log;
         static const char *rawSources[] = {"raw_memory", "raw_os", "raw_fs", "raw_sync", "raw_net", "raw_ffi"};
         const int rawCount = wantRaw ? 6 : 0;
         for (int ri = 0; ri < rawCount; ri++) {
             const char *rawName = rawSources[ri];
-            std::string rawObj = std::string("piskra_") + rawName + ".o";
-            std::string cmd = shellQuote(cxxCompiler()) + " -O2 -c " + shellQuote(runtimeDir + "/" + rawName + ".cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(rawObj);
+            std::string rawObj = artifactName(std::string(rawName) + ".o");
+            std::string cmd = cxxCompiler() + " -O2 -c " + shellQuote(runtimeDir + "/" + rawName + ".cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(rawObj);
             if (runCommand(cmd, log) != 0)
                 return failWith("failed to compile built-in raw module\n" + log.str());
             extraObjects.push_back(rawObj);
             cleanup.push_back(rawObj);
         }
         if (wantFs) {
-            std::string fsObj = "piskra_fs_module.o";
-            std::string cmd = shellQuote(cxxCompiler()) + " -O2 -c " + shellQuote(runtimeDir + "/fs_module.cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(fsObj);
+            std::string fsObj = artifactName("fs_module.o");
+            std::string cmd = cxxCompiler() + " -O2 -c " + shellQuote(runtimeDir + "/fs_module.cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(fsObj);
             if (runCommand(cmd, log) != 0)
                 return failWith("failed to compile built-in fs module\n" + log.str());
             extraObjects.push_back(fsObj);
             cleanup.push_back(fsObj);
         }
         if (wantJsonCore) {
-            std::string yyObj = "piskra_yyjson.o";
-            std::string yyCmd = shellQuote(cCompiler()) + " -O3 -DNDEBUG -Iruntime/vendor/yyjson -c " + shellQuote(runtimeDir + "/vendor/yyjson/yyjson.c") + " -o " + shellQuote(yyObj);
+            std::string yyObj = artifactName("yyjson.o");
+            std::string yyCmd = cCompiler() + " -O3 -DNDEBUG -I" + shellQuote(runtimeDir + "/vendor/yyjson") + " -c " + shellQuote(runtimeDir + "/vendor/yyjson/yyjson.c") + " -o " + shellQuote(yyObj);
             if (runCommand(yyCmd, log) != 0)
                 return failWith("failed to compile yyjson parser\n" + log.str());
             extraObjects.push_back(yyObj);
             cleanup.push_back(yyObj);
         }
         if (wantJson) {
-            std::string jsonObj = "piskra_json_module.o";
-            std::string jsonCmd = shellQuote(cxxCompiler()) + " -O3 -DNDEBUG -c " + shellQuote(runtimeDir + "/json_module.cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(jsonObj);
+            std::string jsonObj = artifactName("json_module.o");
+            std::string jsonCmd = cxxCompiler() + " -O3 -DNDEBUG -c " + shellQuote(runtimeDir + "/json_module.cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(jsonObj);
             if (runCommand(jsonCmd, log) != 0)
                 return failWith("failed to compile built-in json module\n" + log.str());
             extraObjects.push_back(jsonObj);
             cleanup.push_back(jsonObj);
         }
         if (wantRequests) {
-            std::string reqObj = "piskra_requests_module.o";
-            std::string reqCmd = shellQuote(cxxCompiler()) + " -O3 -DNDEBUG -c " + shellQuote(runtimeDir + "/requests_module.cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(reqObj);
+            std::string reqObj = artifactName("requests_module.o");
+            std::string reqCmd = cxxCompiler() + " -O3 -DNDEBUG -c " + shellQuote(runtimeDir + "/requests_module.cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(reqObj);
             if (runCommand(reqCmd, log) != 0)
                 return failWith("failed to compile built-in requests module\n" + log.str());
             extraObjects.push_back(reqObj);
             cleanup.push_back(reqObj);
             // Low-level, dependency-free HTTP/1.1 engine that requests builds on.
-            std::string hlObj = "piskra_http_lib.o";
-            std::string hlCmd = shellQuote(cxxCompiler()) + " -O3 -DNDEBUG -c " + shellQuote(runtimeDir + "/http_lib.cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(hlObj);
+            std::string hlObj = artifactName("http_lib.o");
+            std::string hlCmd = cxxCompiler() + " -O3 -DNDEBUG -c " + shellQuote(runtimeDir + "/http_lib.cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(hlObj);
             if (runCommand(hlCmd, log) != 0)
                 return failWith("failed to compile low-level http library\n" + log.str());
             extraObjects.push_back(hlObj);
             cleanup.push_back(hlObj);
         }
         if (wantCrypto) {
-            std::string co = "piskra_crypto_module.o";
-            std::string ccmd = shellQuote(cxxCompiler()) + " -O3 -DNDEBUG -c " + shellQuote(runtimeDir + "/crypto_module.cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(co);
+            std::string co = artifactName("crypto_module.o");
+            std::string ccmd = cxxCompiler() + " -O3 -DNDEBUG -c " + shellQuote(runtimeDir + "/crypto_module.cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(co);
             if (runCommand(ccmd, log) != 0)
                 return failWith("failed to compile built-in crypto module\n" + log.str());
             extraObjects.push_back(co);
             cleanup.push_back(co);
         }
         if (wantRegex) {
-            std::string ro = "piskra_regex_module.o";
-            std::string rcmd = shellQuote(cxxCompiler()) + " -O3 -DNDEBUG -c " + shellQuote(runtimeDir + "/regex_module.cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(ro);
+            std::string ro = artifactName("regex_module.o");
+            std::string rcmd = cxxCompiler() + " -O3 -DNDEBUG -c " + shellQuote(runtimeDir + "/regex_module.cpp") + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(ro);
             if (runCommand(rcmd, log) != 0)
                 return failWith("failed to compile built-in regex module\n" + log.str());
             extraObjects.push_back(ro);
@@ -865,7 +929,7 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
         }
         // The final link runs under c++ (for raw_memory.o), which would
         // compile piskra_dynamic.c as C++; precompile it as C instead.
-        std::string runtimeObj = "piskra_runtime.o";
+        std::string runtimeObj = artifactName("runtime.o");
         std::string builtinDefs;
         if (wantRaw) builtinDefs += " -DPISKRA_RAW_MEMORY";
         if (wantFs) builtinDefs += " -DPISKRA_FS_MODULE";
@@ -873,7 +937,7 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
         if (wantRequests) builtinDefs += " -DPISKRA_REQUESTS_MODULE";
         if (wantCrypto) builtinDefs += " -DPISKRA_CRYPTO_MODULE";
         if (wantRegex) builtinDefs += " -DPISKRA_REGEX_MODULE";
-        std::string cmd2 = shellQuote(cCompiler()) + " -O2" + builtinDefs + " -c " + shellQuote(runtimeC) + " -o " + shellQuote(runtimeObj);
+        std::string cmd2 = cCompiler() + " -O2" + builtinDefs + " -c " + shellQuote(runtimeC) + " -o " + shellQuote(runtimeObj);
         if (runCommand(cmd2, log) != 0)
             return failWith("failed to compile runtime for raw module\n" + log.str());
         extraObjects.push_back(runtimeObj);
@@ -886,9 +950,9 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
             if (mi.shared) continue; // dlopen'ed at first require; nothing to compile or link
             std::string ext = pathExtOf(mi.path);
             if (ext == ".cpp" || ext == ".cc" || ext == ".c") {
-                std::string obj = "piskra_native_m" + std::to_string(i) + ".o";
+                std::string obj = artifactName("native_m" + std::to_string(i) + ".o");
                 std::string compiler = ext == ".c" ? cCompiler() : cxxCompiler();
-                std::string cmd = shellQuote(compiler) + " -O2 -c " + shellQuote(mi.path) + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(obj);
+                std::string cmd = compiler + " -O2 -c " + shellQuote(mi.path) + " -I" + shellQuote(runtimeDir) + " -o " + shellQuote(obj);
                 std::ostringstream log;
                 if (runCommand(cmd, log) != 0)
                     return failWith("failed to compile native module '" + mi.display + "'\n" + log.str());
@@ -902,7 +966,7 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
         piskra::DynamicCodegen codegen(mi.program);
         codegen.setModuleMode(std::to_string(i) + "_", mi.importKeys, i == 0, modules[0].key);
         std::string il = codegen.emitProgram();
-        std::string ilFile = (i == 0 && !ssaFile.empty()) ? ssaFile : ("piskra_program_m" + std::to_string(i) + ".ssa");
+        std::string ilFile = (i == 0 && !ssaFile.empty()) ? ssaFile : artifactName("program_m" + std::to_string(i) + ".ssa");
         std::string asmFile = ilFile + ".s";
         {
             std::ofstream out(ilFile);
@@ -920,7 +984,7 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
         cleanup.push_back(asmFile);
     }
     {
-        std::string glueFile = "piskra_modules.ssa";
+        std::string glueFile = artifactName("modules.ssa");
         std::string glueAsm = glueFile + ".s";
         {
             std::ofstream out(glueFile);
@@ -938,40 +1002,30 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
         cleanup.push_back(glueAsm);
     }
     std::ostringstream linkCommand;
-    linkCommand << shellQuote(wantCxx ? cxxCompiler() : cCompiler()) << qbeLinkArgs() << " -O2 -pthread";
+    linkCommand << (wantCxx ? cxxCompiler() : cCompiler()) << qbeLinkArgs() << " -O2 -pthread";
 
     for (const auto& f : asmFiles) linkCommand << " " << shellQuote(f);
     for (const auto& f : extraObjects) linkCommand << " " << shellQuote(f);
     if (!wantCxx) linkCommand << " " << shellQuote(runtimeC);
     linkCommand << " -o " << shellQuote(outBin) << " -lm";
-#if !defined(_WIN32)
-    linkCommand << " -ldl"; // dlopen for shared-library modules
-#else
-    if (wantRaw) linkCommand << " -lbcrypt"; // BCryptGenRandom for raw.memory.randomBytes
-#endif
+    if (!targetWindows()) linkCommand << " -ldl"; // dlopen for shared-library modules
+    else {
+        if (wantRaw || wantCrypto) linkCommand << " -lbcrypt";
+        if (wantRaw || wantRequests) linkCommand << " -lws2_32";
+    }
     {
-#if !defined(_WIN32)
         bool anyShared = false;
         for (const auto& mi : modules) if (mi.shared) { anyShared = true; break; }
-#endif
-#if defined(_WIN32)
-        // Windows has no dlopen-against-the-exe: a module .dll imports the
-        // runtime API from the host program through an import library.
-        // Generate libpiskra.a next to every module-mode binary so module
-        // authors can link their .dll against it.
-        {
+        if (targetWindows()) {
+            // Windows has no dlopen-against-the-exe: a module .dll imports the
+            // runtime API from the host program through an import library.
             std::string implib = outBin;
             size_t slash = implib.find_last_of("/\\");
             implib = (slash == std::string::npos) ? "libpiskra.a" : implib.substr(0, slash + 1) + "libpiskra.a";
             linkCommand << " " << shellQuote("-Wl,--export-all-symbols,--out-implib," + implib);
-        }
-#elif defined(__APPLE__)
-        if (anyShared) linkCommand << " -Wl,-export_dynamic";
-#else
-        // Shared-library modules resolve the runtime API (p_float, ...)
-        // against the host program, so its symbols must be exported.
-        if (anyShared) linkCommand << " -Wl,--export-dynamic";
-#endif
+        } else if (targetPlatform() == "macos") {
+            if (anyShared) linkCommand << " -Wl,-export_dynamic";
+        } else if (anyShared) linkCommand << " -Wl,--export-dynamic";
     }
     std::ostringstream linkLog;
     if (runCommand(linkCommand.str(), linkLog) != 0)
@@ -982,16 +1036,22 @@ int compile(const std::string& file, const std::string& outBin, const std::strin
 
 
 int runAndCheck(const Args& args) {
+    g_runOnHost = true;
+    if (!validateNativeTarget(true)) return 1;
 #if defined(_WIN32)
-    const char* outName = "piskra_out.exe";
+    std::string outName = artifactName("out.exe");
 #else
-    const char* outName = "piskra_out";
+    std::string outName = artifactName("out");
 #endif
     if (compile(args.file, outName, args.ssaFile, false) != 0) return 1;
     // run
-    std::string runCommandLine = "./" + std::string(outName);
+    std::string runCommandLine = shellQuote("./" + outName);
     for (const auto& a : args.programArgs) runCommandLine += " " + shellQuote(a);
     int status = std::system(runCommandLine.c_str());
+    std::remove(outName.c_str());
+#if !defined(_WIN32)
+    if (status >= 0 && WIFEXITED(status)) return WEXITSTATUS(status);
+#endif
     return (status == 0) ? 0 : 1;
 }
 
@@ -1002,7 +1062,7 @@ void printUsage(const char* argv0) {
               << "  piskra check <file.pis>    parse + semantic check (no codegen)\n"
               << "  --platform <windows|linux|macos>  target platform for platform-specific\n"
               << "                             declarations (default: host OS)\n"
-              << "  piskra help\n"
+              << "  piskra help | --version\n"
               << "\n"
               << "QBE backend: built by `make qbe` or found via QBE_BIN.\n";
 }
@@ -1014,6 +1074,7 @@ int main(int argc, char** argv) {
     Args args;
     args.mode = argv[1];
     if (args.mode == "help" || args.mode == "--help" || args.mode == "-h") { printUsage(argv[0]); return 0; }
+    if (args.mode == "--version" || args.mode == "-v" || args.mode == "version") { std::cout << "piskra " << PISKRA_VERSION << "\n"; return 0; }
     // Pull --platform out of the remaining arguments (any position), so the
     // mode blocks below see a clean tail whose first element is the file.
     std::vector<std::string> tail;
@@ -1044,17 +1105,17 @@ int main(int argc, char** argv) {
         for (size_t i = 1; i < tail.size(); i++) {
             if (tail[i] == "-o" && i + 1 < tail.size()) args.out = tail[++i];
             else if (tail[i] == "--ssa" && i + 1 < tail.size()) args.ssaFile = tail[++i];
-            else if (tail[i] == "--keep-ssa") args.keepPhes = true;
+            else if (tail[i] == "--keep-ssa") args.keepSsa = true;
         }
         std::string out = args.out;
         if (out.empty()) {
             size_t pos = args.file.rfind(".pis");
             if (pos != std::string::npos && pos + 4 == args.file.size())
-                out = args.file.substr(0, pos) + ".out";           // strip ".pis"
+                out = args.file.substr(0, pos) + (targetWindows() ? ".exe" : ".out");
             else
-                out = args.file + ".out";
+                out = args.file + (targetWindows() ? ".exe" : ".out");
         }
-        return compile(args.file, out, args.ssaFile, args.keepPhes);
+        return compile(args.file, out, args.ssaFile, args.keepSsa);
     }
     if (args.mode == "run") {
         if (tail.empty()) { std::cerr << "error: missing file\n"; return 1; }

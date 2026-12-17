@@ -32,7 +32,7 @@ std::mutex g_mutex;
 std::unordered_map<long long, FILE *> g_files;
 long long g_nextHandle = 1;
 
-void needStr(PValue **a, long n, long i, std::string &out, const char *msg) {
+void needStr(PValue **a, int64_t n, int64_t i, std::string &out, const char *msg) {
     const char *d; size_t len;
     if (!rawi::strArg(a, n, i, &d, &len)) rawi::fail(P_ERR_TYPE, msg);
     out.assign(d, len);
@@ -58,7 +58,7 @@ FILE *findFile(long long h, const char *fn) {
     return f;
 }
 
-FILE *fileArg(PValue **a, long n, long i, const char *fn) {
+FILE *fileArg(PValue **a, int64_t n, int64_t i, const char *fn) {
     long long h;
     if (!rawi::intArg(a, n, i, h)) {
         std::string msg = std::string("raw.fs.") + fn + ": expects a file handle";
@@ -76,7 +76,7 @@ long long registerFile(FILE *f) {
 
 // ---- file I/O ----
 
-PValue *bi_open(PEnv *, long n, PValue **a) {
+PValue *bi_open(PEnv *, int64_t n, PValue **a) {
     std::string path, mode;
     needStr(a, n, 0, path, "raw.fs.open: expects (path, mode)");
     needStr(a, n, 1, mode, "raw.fs.open: expects (path, mode)");
@@ -87,7 +87,7 @@ PValue *bi_open(PEnv *, long n, PValue **a) {
     return p_int(registerFile(f));
 }
 
-PValue *bi_close(PEnv *, long n, PValue **a) {
+PValue *bi_close(PEnv *, int64_t n, PValue **a) {
     long long h;
     if (!rawi::intArg(a, n, 0, h))
         rawi::fail(P_ERR_TYPE, "raw.fs.close: expects a file handle");
@@ -104,17 +104,17 @@ PValue *bi_close(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_read(PEnv *, long n, PValue **a) {
+PValue *bi_read(PEnv *, int64_t n, PValue **a) {
     FILE *f = fileArg(a, n, 0, "read");
     long long count;
     if (!rawi::intArg(a, n, 1, count) || count < 0)
         rawi::fail(P_ERR_TYPE, "raw.fs.read: expects (handle, byte count)");
     std::vector<char> buf((size_t)count);
     size_t got = count ? std::fread(buf.data(), 1, (size_t)count, f) : 0;
-    return p_string_len(buf.data(), (long)got);
+    return p_string_len(buf.data(), (int64_t)got);
 }
 
-PValue *bi_readAll(PEnv *, long n, PValue **a) {
+PValue *bi_readAll(PEnv *, int64_t n, PValue **a) {
     FILE *f = fileArg(a, n, 0, "readAll");
     std::string out;
     char buf[8192];
@@ -123,7 +123,7 @@ PValue *bi_readAll(PEnv *, long n, PValue **a) {
     return rawi::makeStr(out);
 }
 
-PValue *bi_readLine(PEnv *, long n, PValue **a) {
+PValue *bi_readLine(PEnv *, int64_t n, PValue **a) {
     FILE *f = fileArg(a, n, 0, "readLine");
     std::string out;
     int c;
@@ -136,7 +136,7 @@ PValue *bi_readLine(PEnv *, long n, PValue **a) {
     return rawi::makeStr(out);
 }
 
-PValue *bi_write(PEnv *, long n, PValue **a) {
+PValue *bi_write(PEnv *, int64_t n, PValue **a) {
     FILE *f = fileArg(a, n, 0, "write");
     const char *d; size_t len;
     if (!rawi::strArg(a, n, 1, &d, &len))
@@ -148,7 +148,7 @@ PValue *bi_write(PEnv *, long n, PValue **a) {
 
 PValue *bi_tellImpl(FILE *f);
 
-PValue *bi_seek(PEnv *, long n, PValue **a) {
+PValue *bi_seek(PEnv *, int64_t n, PValue **a) {
     FILE *f = fileArg(a, n, 0, "seek");
     long long off, whence;
     if (!rawi::intArg(a, n, 1, off) || !rawi::intArg(a, n, 2, whence) ||
@@ -163,7 +163,7 @@ PValue *bi_seek(PEnv *, long n, PValue **a) {
     return bi_tellImpl(f);
 }
 
-PValue *bi_tell(PEnv *, long n, PValue **a) {
+PValue *bi_tell(PEnv *, int64_t n, PValue **a) {
     FILE *f = fileArg(a, n, 0, "tell");
     return bi_tellImpl(f);
 }
@@ -178,18 +178,18 @@ PValue *bi_tellImpl(FILE *f) {
     return p_int((long long)pos);
 }
 
-PValue *bi_flush(PEnv *, long n, PValue **a) {
+PValue *bi_flush(PEnv *, int64_t n, PValue **a) {
     FILE *f = fileArg(a, n, 0, "flush");
     if (std::fflush(f) != 0) failIo("flush", "flush failed");
     return p_nil();
 }
 
-PValue *bi_eof(PEnv *, long n, PValue **a) {
+PValue *bi_eof(PEnv *, int64_t n, PValue **a) {
     FILE *f = fileArg(a, n, 0, "eof");
     return p_bool(std::feof(f) ? 1 : 0);
 }
 
-PValue *bi_fileno(PEnv *, long n, PValue **a) {
+PValue *bi_fileno(PEnv *, int64_t n, PValue **a) {
     FILE *f = fileArg(a, n, 0, "fileno");
 #if RAW_WINDOWS
     return p_int((long long)_fileno(f));
@@ -224,13 +224,13 @@ void writeWholeFile(const char *fn, const std::string &path, const char *mode,
     if (std::fclose(f) != 0) failIo(fn, "error writing '" + path + "'");
 }
 
-PValue *bi_readFile(PEnv *, long n, PValue **a) {
+PValue *bi_readFile(PEnv *, int64_t n, PValue **a) {
     std::string path;
     needStr(a, n, 0, path, "raw.fs.readFile: expects a path");
     return rawi::makeStr(readWholeFile("readFile", path));
 }
 
-PValue *bi_writeFile(PEnv *, long n, PValue **a) {
+PValue *bi_writeFile(PEnv *, int64_t n, PValue **a) {
     std::string path;
     const char *d; size_t len;
     needStr(a, n, 0, path, "raw.fs.writeFile: expects (path, data)");
@@ -240,7 +240,7 @@ PValue *bi_writeFile(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_appendFile(PEnv *, long n, PValue **a) {
+PValue *bi_appendFile(PEnv *, int64_t n, PValue **a) {
     std::string path;
     const char *d; size_t len;
     needStr(a, n, 0, path, "raw.fs.appendFile: expects (path, data)");
@@ -264,9 +264,9 @@ std::string getCwd() {
 #endif
 }
 
-PValue *bi_cwd(PEnv *, long, PValue **) { return rawi::makeStr(getCwd()); }
+PValue *bi_cwd(PEnv *, int64_t, PValue **) { return rawi::makeStr(getCwd()); }
 
-PValue *bi_chdir(PEnv *, long n, PValue **a) {
+PValue *bi_chdir(PEnv *, int64_t n, PValue **a) {
     std::string path;
     needStr(a, n, 0, path, "raw.fs.chdir: expects a path");
 #if RAW_WINDOWS
@@ -313,7 +313,7 @@ bool mkdirP(const std::string &path) {
     return true;
 }
 
-PValue *bi_mkdir(PEnv *, long n, PValue **a) {
+PValue *bi_mkdir(PEnv *, int64_t n, PValue **a) {
     std::string path;
     needStr(a, n, 0, path, "raw.fs.mkdir: expects (path[, recursive])");
     bool recursive = false;
@@ -326,7 +326,7 @@ PValue *bi_mkdir(PEnv *, long n, PValue **a) {
     return p_bool(mkdirOne(path) ? 1 : 0);
 }
 
-PValue *bi_rmdir(PEnv *, long n, PValue **a) {
+PValue *bi_rmdir(PEnv *, int64_t n, PValue **a) {
     std::string path;
     needStr(a, n, 0, path, "raw.fs.rmdir: expects a path");
 #if RAW_WINDOWS
@@ -336,7 +336,7 @@ PValue *bi_rmdir(PEnv *, long n, PValue **a) {
 #endif
 }
 
-PValue *bi_remove(PEnv *, long n, PValue **a) {
+PValue *bi_remove(PEnv *, int64_t n, PValue **a) {
     std::string path;
     needStr(a, n, 0, path, "raw.fs.remove: expects a path");
 #if RAW_WINDOWS
@@ -348,14 +348,14 @@ PValue *bi_remove(PEnv *, long n, PValue **a) {
 #endif
 }
 
-PValue *bi_rename(PEnv *, long n, PValue **a) {
+PValue *bi_rename(PEnv *, int64_t n, PValue **a) {
     std::string from, to;
     needStr(a, n, 0, from, "raw.fs.rename: expects (from, to)");
     needStr(a, n, 1, to, "raw.fs.rename: expects (from, to)");
     return p_bool(std::rename(from.c_str(), to.c_str()) == 0 ? 1 : 0);
 }
 
-PValue *bi_list(PEnv *, long n, PValue **a) {
+PValue *bi_list(PEnv *, int64_t n, PValue **a) {
     std::string path;
     needStr(a, n, 0, path, "raw.fs.list: expects a directory path");
     std::vector<std::string> names;
@@ -419,25 +419,25 @@ StatInfo statPath(const std::string &path) {
     return si;
 }
 
-PValue *bi_exists(PEnv *, long n, PValue **a) {
+PValue *bi_exists(PEnv *, int64_t n, PValue **a) {
     std::string path;
     needStr(a, n, 0, path, "raw.fs.exists: expects a path");
     return p_bool(statPath(path).exists ? 1 : 0);
 }
 
-PValue *bi_isDir(PEnv *, long n, PValue **a) {
+PValue *bi_isDir(PEnv *, int64_t n, PValue **a) {
     std::string path;
     needStr(a, n, 0, path, "raw.fs.isDir: expects a path");
     return p_bool(statPath(path).isDir ? 1 : 0);
 }
 
-PValue *bi_isFile(PEnv *, long n, PValue **a) {
+PValue *bi_isFile(PEnv *, int64_t n, PValue **a) {
     std::string path;
     needStr(a, n, 0, path, "raw.fs.isFile: expects a path");
     return p_bool(statPath(path).isFile ? 1 : 0);
 }
 
-PValue *bi_stat(PEnv *, long n, PValue **a) {
+PValue *bi_stat(PEnv *, int64_t n, PValue **a) {
     std::string path;
     needStr(a, n, 0, path, "raw.fs.stat: expects a path");
     StatInfo si = statPath(path);
@@ -464,7 +464,7 @@ std::string tempBase() {
 #endif
 }
 
-PValue *bi_tempDir(PEnv *, long, PValue **) {
+PValue *bi_tempDir(PEnv *, int64_t, PValue **) {
     std::string base = tempBase();
     while (!base.empty() && (base.back() == '/' || base.back() == '\\')) base.pop_back();
 #if RAW_WINDOWS
@@ -486,7 +486,7 @@ PValue *bi_tempDir(PEnv *, long, PValue **) {
 #endif
 }
 
-PValue *bi_tempFile(PEnv *, long, PValue **) {
+PValue *bi_tempFile(PEnv *, int64_t, PValue **) {
     std::string base = tempBase();
     while (!base.empty() && (base.back() == '/' || base.back() == '\\')) base.pop_back();
 #if RAW_WINDOWS
@@ -581,9 +581,9 @@ std::string extOf(const std::string &path) {
     return base.substr(dot);
 }
 
-PValue *bi_join(PEnv *, long n, PValue **a) {
+PValue *bi_join(PEnv *, int64_t n, PValue **a) {
     std::string result;
-    for (long i = 0; i < n; i++) {
+    for (int64_t i = 0; i < n; i++) {
         std::string part;
         const char *d; size_t len;
         if (!rawi::strArg(a, n, i, &d, &len))
@@ -602,31 +602,31 @@ PValue *bi_join(PEnv *, long n, PValue **a) {
     return rawi::makeStr(result);
 }
 
-PValue *bi_basename(PEnv *, long n, PValue **a) {
+PValue *bi_basename(PEnv *, int64_t n, PValue **a) {
     std::string path;
     needStr(a, n, 0, path, "raw.fs.basename: expects a path");
     return rawi::makeStr(baseNameOf(path));
 }
 
-PValue *bi_dirname(PEnv *, long n, PValue **a) {
+PValue *bi_dirname(PEnv *, int64_t n, PValue **a) {
     std::string path;
     needStr(a, n, 0, path, "raw.fs.dirname: expects a path");
     return rawi::makeStr(dirNameOf(path));
 }
 
-PValue *bi_ext(PEnv *, long n, PValue **a) {
+PValue *bi_ext(PEnv *, int64_t n, PValue **a) {
     std::string path;
     needStr(a, n, 0, path, "raw.fs.ext: expects a path");
     return rawi::makeStr(extOf(path));
 }
 
-PValue *bi_norm(PEnv *, long n, PValue **a) {
+PValue *bi_norm(PEnv *, int64_t n, PValue **a) {
     std::string path;
     needStr(a, n, 0, path, "raw.fs.norm: expects a path");
     return rawi::makeStr(normPath(path));
 }
 
-PValue *bi_abs(PEnv *, long n, PValue **a) {
+PValue *bi_abs(PEnv *, int64_t n, PValue **a) {
     std::string path;
     needStr(a, n, 0, path, "raw.fs.abs: expects a path");
     if (isAbsolute(path)) return rawi::makeStr(normPath(path));
@@ -637,7 +637,7 @@ PValue *bi_abs(PEnv *, long n, PValue **a) {
 
 void raw_fs_define(PEnv *env) {
     PValue *fs = p_map();
-    auto def = [&](const char *name, PFunction fn, long params) {
+    auto def = [&](const char *name, PFunction fn, int64_t params) {
         p_index_set_string(fs, name, p_function(fn, env, "", params, 0, 0));
     };
     def("open", bi_open, 2);

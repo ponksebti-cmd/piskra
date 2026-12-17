@@ -4,9 +4,11 @@
 **Revision tested:** worktree based on `c139020` plus inline-call loop mark elision
 **Platform:** Arena sandbox; benchmark driver uses seven-run medians unless otherwise noted.
 
+This is a historical performance report. References to the former regression suite describe past work; that suite is not shipped in the release repository.
+
 ## Correctness and memory handling
 
-- Regression suite: **67/67 passed** (`bash tests/run_tests.sh`).
+- Regression suite: **67/67 passed** (the historical regression suite is no longer shipped).
 - AddressSanitizer/UndefinedBehaviorSanitizer: the full suite passed **63/63** before later targeted regression cases were added. The cyclic-memory stress case, map-specialization safety case, string-builder cases, and call-loop benchmark/test also passed individually under `CC=/tmp/sancc ASAN_OPTIONS=detect_leaks=0`.
 - Stress case performs 2,000 iterations building self-referential lists and maps, drops the external references, then forces collection through `memoryStats()`. Both `collections > 0` and `collectedObjects > 0` were true under normal and sanitizer runs.
 - Sanitizer invocation disables leak detection (`detect_leaks=0`); this run checks address/undefined behavior, not process-exit leak totals.

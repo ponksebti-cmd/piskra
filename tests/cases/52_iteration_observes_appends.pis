@@ -1,7 +1,0 @@
-items = [1]
-for item in items {
-    print(item)
-    if item == 1 {
-        push(items, 2)
-    }
-}

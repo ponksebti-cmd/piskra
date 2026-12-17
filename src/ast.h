@@ -148,6 +148,8 @@ struct Stmt {
     std::string op;        // CompoundAssign operator
     TypeSpec typeAnn;      // optional annotation on a binding
     bool hasTypeAnn = false;
+    TypeSpec effectiveTypeAnn; // inherited annotation for later assignments (set by semantic checker)
+    bool hasEffectiveTypeAnn = false;
     bool isConst = false;  // `const name = ...` / `const [a, b] = ...`: binding may not be reassigned, value is deep-frozen
     bool isExport = false; // top-level `export` declaration: visible to importers of this module
     std::vector<std::string> platforms; // compile-time platform tags (`windows const X = ...`); empty = all platforms
@@ -178,6 +180,7 @@ struct Param {
     bool isConst = false;   // `const` parameter: cannot be reassigned in the body; value is frozen at entry
     Pos pos;
     bool byReference = false; // used internally for extension-method receivers
+    std::shared_ptr<Expr> defaultExpr; // evaluated at call time when argument is absent
 };
 
 struct FuncDef {

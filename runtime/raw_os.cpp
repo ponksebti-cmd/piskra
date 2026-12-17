@@ -35,7 +35,7 @@ using rawi::deref;
 
 std::string errStr(int e) { return std::strerror(e); }
 
-void needStr2(PValue **a, long n, long i, std::string &out, const char *msg) {
+void needStr2(PValue **a, int64_t n, int64_t i, std::string &out, const char *msg) {
     const char *d; size_t len;
     if (!rawi::strArg(a, n, i, &d, &len)) rawi::fail(P_ERR_TYPE, msg);
     out.assign(d, len);
@@ -73,7 +73,7 @@ double monoNow() {
 
 // ---- environment ----
 
-PValue *bi_getenv(PEnv *, long n, PValue **a) {
+PValue *bi_getenv(PEnv *, int64_t n, PValue **a) {
     std::string name;
     needStr2(a, n, 0, name, "raw.os.getenv: expects a variable name");
 #if RAW_WINDOWS
@@ -89,7 +89,7 @@ PValue *bi_getenv(PEnv *, long n, PValue **a) {
 #endif
 }
 
-PValue *bi_setenv(PEnv *, long n, PValue **a) {
+PValue *bi_setenv(PEnv *, int64_t n, PValue **a) {
     std::string name, val;
     needStr2(a, n, 0, name, "raw.os.setenv: expects (name, value)");
     needStr2(a, n, 1, val, "raw.os.setenv: expects (name, value)");
@@ -101,7 +101,7 @@ PValue *bi_setenv(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_unsetenv(PEnv *, long n, PValue **a) {
+PValue *bi_unsetenv(PEnv *, int64_t n, PValue **a) {
     std::string name;
     needStr2(a, n, 0, name, "raw.os.unsetenv: expects a variable name");
 #if RAW_WINDOWS
@@ -112,7 +112,7 @@ PValue *bi_unsetenv(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_environ(PEnv *, long, PValue **) {
+PValue *bi_environ(PEnv *, int64_t, PValue **) {
     PValue *map = p_map();
 #if RAW_WINDOWS
     char *block = GetEnvironmentStringsA();
@@ -140,11 +140,11 @@ PValue *bi_environ(PEnv *, long, PValue **) {
     return map;
 }
 
-PValue *bi_args(PEnv *, long, PValue **) { return p_program_argv_list(); }
+PValue *bi_args(PEnv *, int64_t, PValue **) { return p_program_argv_list(); }
 
 // ---- identity / system info ----
 
-PValue *bi_pid(PEnv *, long, PValue **) {
+PValue *bi_pid(PEnv *, int64_t, PValue **) {
 #if RAW_WINDOWS
     return p_int((long long)GetCurrentProcessId());
 #else
@@ -152,7 +152,7 @@ PValue *bi_pid(PEnv *, long, PValue **) {
 #endif
 }
 
-PValue *bi_ppid(PEnv *, long, PValue **) {
+PValue *bi_ppid(PEnv *, int64_t, PValue **) {
 #if RAW_WINDOWS
     // Walk the process snapshot to find our parent.
     DWORD pid = GetCurrentProcessId(), ppid = 0;
@@ -173,7 +173,7 @@ PValue *bi_ppid(PEnv *, long, PValue **) {
 #endif
 }
 
-PValue *bi_hostname(PEnv *, long, PValue **) {
+PValue *bi_hostname(PEnv *, int64_t, PValue **) {
 #if RAW_WINDOWS
     char buf[256];
     DWORD sz = sizeof(buf);
@@ -184,18 +184,18 @@ PValue *bi_hostname(PEnv *, long, PValue **) {
 #endif
 }
 
-PValue *bi_cpuCount(PEnv *, long, PValue **) {
+PValue *bi_cpuCount(PEnv *, int64_t, PValue **) {
 #if RAW_WINDOWS
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     return p_int((long long)si.dwNumberOfProcessors);
 #else
-    long c = sysconf(_SC_NPROCESSORS_ONLN);
+    int64_t c = sysconf(_SC_NPROCESSORS_ONLN);
     return p_int((long long)(c > 0 ? c : 1));
 #endif
 }
 
-PValue *bi_osName(PEnv *, long, PValue **) {
+PValue *bi_osName(PEnv *, int64_t, PValue **) {
 #if defined(_WIN32)
     return p_string("windows");
 #elif defined(__APPLE__)
@@ -205,7 +205,7 @@ PValue *bi_osName(PEnv *, long, PValue **) {
 #endif
 }
 
-PValue *bi_archName(PEnv *, long, PValue **) {
+PValue *bi_archName(PEnv *, int64_t, PValue **) {
 #if defined(__x86_64__) || defined(_M_X64)
     return p_string("x86_64");
 #elif defined(__aarch64__) || defined(_M_ARM64)
@@ -219,10 +219,10 @@ PValue *bi_archName(PEnv *, long, PValue **) {
 
 // ---- time ----
 
-PValue *bi_timeWall(PEnv *, long, PValue **) { return p_float(wallNow()); }
-PValue *bi_timeMono(PEnv *, long, PValue **) { return p_float(monoNow()); }
+PValue *bi_timeWall(PEnv *, int64_t, PValue **) { return p_float(wallNow()); }
+PValue *bi_timeMono(PEnv *, int64_t, PValue **) { return p_float(monoNow()); }
 
-PValue *bi_strftime(PEnv *, long n, PValue **a) {
+PValue *bi_strftime(PEnv *, int64_t n, PValue **a) {
     std::string fmt;
     needStr2(a, n, 0, fmt, "raw.os.strftime: expects (format[, epoch])");
     double e;
@@ -240,12 +240,12 @@ PValue *bi_strftime(PEnv *, long n, PValue **a) {
         std::vector<char> big(8192);
         r = std::strftime(big.data(), big.size(), fmt.c_str(), &tmv);
         if (r == 0) rawi::fail(P_ERR_TYPE, "raw.os.strftime: result too large (or empty format)");
-        return p_string_len(big.data(), (long)r);
+        return p_string_len(big.data(), (int64_t)r);
     }
-    return p_string_len(buf, (long)r);
+    return p_string_len(buf, (int64_t)r);
 }
 
-PValue *timeMap(PValue **a, long n, bool utc) {
+PValue *timeMap(PValue **a, int64_t n, bool utc) {
     double e;
     if (n > 0 && rawi::numArg(a, n, 0, e)) { /* ok */ } else e = wallNow();
     time_t t = (time_t)e;
@@ -267,19 +267,19 @@ PValue *timeMap(PValue **a, long n, bool utc) {
     return map;
 }
 
-PValue *bi_localtime(PEnv *, long n, PValue **a) { return timeMap(a, n, false); }
-PValue *bi_gmtime(PEnv *, long n, PValue **a) { return timeMap(a, n, true); }
+PValue *bi_localtime(PEnv *, int64_t n, PValue **a) { return timeMap(a, n, false); }
+PValue *bi_gmtime(PEnv *, int64_t n, PValue **a) { return timeMap(a, n, true); }
 
 // ---- processes ----
 
-std::vector<std::string> argvList(PValue **a, long n, const char *fn) {
+std::vector<std::string> argvList(PValue **a, int64_t n, const char *fn) {
     PValue *lst = n > 0 ? deref(a[0]) : nullptr;
-    long len = rawi::listLen(lst);
+    int64_t len = rawi::listLen(lst);
     if (len < 1) {
         rawi::fail(P_ERR_TYPE, (std::string("raw.os.") + fn + ": expects a non-empty argv list").c_str());
     }
     std::vector<std::string> out;
-    for (long i = 0; i < len; i++) {
+    for (int64_t i = 0; i < len; i++) {
         std::string s;
         if (!rawi::listStrArg(lst, i, s))
             rawi::fail(P_ERR_TYPE, (std::string("raw.os.") + fn + ": argv entries must be strings").c_str());
@@ -295,7 +295,7 @@ PValue *statusMap(long long code, long long signal) {
     return map;
 }
 
-PValue *bi_spawn(PEnv *, long n, PValue **a) {
+PValue *bi_spawn(PEnv *, int64_t n, PValue **a) {
     std::vector<std::string> args = argvList(a, n, "spawn");
     std::vector<char *> ptrs;
     for (auto &s : args) ptrs.push_back(s.data());
@@ -317,7 +317,7 @@ PValue *bi_spawn(PEnv *, long n, PValue **a) {
 #endif
 }
 
-PValue *bi_wait(PEnv *, long n, PValue **a) {
+PValue *bi_wait(PEnv *, int64_t n, PValue **a) {
     long long pid;
     if (!rawi::intArg(a, n, 0, pid))
         rawi::fail(P_ERR_TYPE, "raw.os.waitPid: expects a pid");
@@ -340,7 +340,7 @@ PValue *bi_wait(PEnv *, long n, PValue **a) {
 #endif
 }
 
-PValue *bi_run(PEnv *, long n, PValue **a) {
+PValue *bi_run(PEnv *, int64_t n, PValue **a) {
     std::vector<std::string> args = argvList(a, n, "run");
 #if RAW_WINDOWS
     std::string cmd;
@@ -401,7 +401,7 @@ PValue *bi_run(PEnv *, long n, PValue **a) {
 #endif
 }
 
-PValue *bi_system(PEnv *, long n, PValue **a) {
+PValue *bi_system(PEnv *, int64_t n, PValue **a) {
     std::string cmd;
     needStr2(a, n, 0, cmd, "raw.os.system: expects a command string");
     int st = std::system(cmd.c_str());
@@ -416,7 +416,7 @@ PValue *bi_system(PEnv *, long n, PValue **a) {
 #endif
 }
 
-PValue *bi_kill(PEnv *, long n, PValue **a) {
+PValue *bi_kill(PEnv *, int64_t n, PValue **a) {
     long long pid, sig;
     if (!rawi::intArg(a, n, 0, pid) || !rawi::intArg(a, n, 1, sig))
         rawi::fail(P_ERR_TYPE, "raw.os.kill: expects (pid, signal)");
@@ -434,7 +434,7 @@ PValue *bi_kill(PEnv *, long n, PValue **a) {
 
 // ---- terminal ----
 
-PValue *bi_isatty(PEnv *, long n, PValue **a) {
+PValue *bi_isatty(PEnv *, int64_t n, PValue **a) {
     long long fd;
     if (!rawi::intArg(a, n, 0, fd))
         rawi::fail(P_ERR_TYPE, "raw.os.isatty: expects a file descriptor");
@@ -445,7 +445,7 @@ PValue *bi_isatty(PEnv *, long n, PValue **a) {
 #endif
 }
 
-PValue *bi_winsize(PEnv *, long, PValue **) {
+PValue *bi_winsize(PEnv *, int64_t, PValue **) {
     long long cols = 0, rows = 0;
 #if RAW_WINDOWS
     HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -482,7 +482,7 @@ void applyRaw(int fd, struct termios &old) {
 }
 #endif
 
-PValue *bi_setRaw(PEnv *, long n, PValue **a) {
+PValue *bi_setRaw(PEnv *, int64_t n, PValue **a) {
     long long fd;
     if (!rawi::intArg(a, n, 0, fd))
         rawi::fail(P_ERR_TYPE, "raw.os.setRaw: expects a file descriptor");
@@ -507,7 +507,7 @@ PValue *bi_setRaw(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_restore(PEnv *, long n, PValue **a) {
+PValue *bi_restore(PEnv *, int64_t n, PValue **a) {
     long long fd;
     if (!rawi::intArg(a, n, 0, fd))
         rawi::fail(P_ERR_TYPE, "raw.os.restore: expects a file descriptor");
@@ -528,7 +528,7 @@ PValue *bi_restore(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_getch(PEnv *, long, PValue **) {
+PValue *bi_getch(PEnv *, int64_t, PValue **) {
 #if RAW_WINDOWS
     return p_int((long long)_getch());
 #else
@@ -550,7 +550,7 @@ PValue *bi_getch(PEnv *, long, PValue **) {
 
 void raw_os_define(PEnv *env) {
     PValue *os = p_map();
-    auto def = [&](const char *name, PFunction fn, long params) {
+    auto def = [&](const char *name, PFunction fn, int64_t params) {
         p_index_set_string(os, name, p_function(fn, env, "", params, 0, 0));
     };
     def("getenv", bi_getenv, 1);

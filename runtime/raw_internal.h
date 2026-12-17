@@ -26,12 +26,12 @@ namespace rawi {
 inline PValue *deref(PValue *v) { return v ? p_deref(v) : nullptr; }
 
 // p_raise never returns; abort() keeps compilers from warning.
-[[noreturn]] inline void fail(long type, const char *message) {
+[[noreturn]] inline void fail(int64_t type, const char *message) {
     p_raise(type, message);
     std::abort();
 }
 
-inline bool intArg(PValue **a, long n, long i, long long &out) {
+inline bool intArg(PValue **a, int64_t n, int64_t i, long long &out) {
     if (n <= i) return false;
     PValue *v = deref(a[i]);
     if (!v || !p_is_int(v)) return false;
@@ -39,7 +39,7 @@ inline bool intArg(PValue **a, long n, long i, long long &out) {
     return true;
 }
 
-inline bool numArg(PValue **a, long n, long i, double &out) {
+inline bool numArg(PValue **a, int64_t n, int64_t i, double &out) {
     if (n <= i) return false;
     PValue *v = deref(a[i]);
     if (!v) return false;
@@ -50,7 +50,7 @@ inline bool numArg(PValue **a, long n, long i, double &out) {
 
 // Borrowed view of a Piskra string arg; valid while the value stays alive
 // (argumentsor other roots during a native call).
-inline bool strArg(PValue **a, long n, long i, const char **data, size_t *len) {
+inline bool strArg(PValue **a, int64_t n, int64_t i, const char **data, size_t *len) {
     if (n <= i) return false;
     PValue *v = deref(a[i]);
     if (!v || !p_is_string(v)) return false;
@@ -61,18 +61,18 @@ inline bool strArg(PValue **a, long n, long i, const char **data, size_t *len) {
 
 // List introspection. listGet returns a registered owned value (1-based
 // storage in the runtime is hidden here); copy out under a mark/pop.
-inline long listLen(PValue *v) {
+inline int64_t listLen(PValue *v) {
     v = deref(v);
     if (!v || !p_is_list(v)) return -1;
-    return (long)v->as.list.len;
+    return (int64_t)v->as.list.len;
 }
 
-inline PValue *listGet(PValue *list, long zeroBased) {
+inline PValue *listGet(PValue *list, int64_t zeroBased) {
     return p_index_int(list, (long long)zeroBased + 1);
 }
 
-inline bool listStrArg(PValue *list, long i, std::string &out) {
-    long mark = p_mark();
+inline bool listStrArg(PValue *list, int64_t i, std::string &out) {
+    int64_t mark = p_mark();
     PValue *v = listGet(list, i);
     PValue *d = deref(v);
     bool ok = d && p_is_string(d);
@@ -81,8 +81,8 @@ inline bool listStrArg(PValue *list, long i, std::string &out) {
     return ok;
 }
 
-inline bool listIntArg(PValue *list, long i, long long &out) {
-    long mark = p_mark();
+inline bool listIntArg(PValue *list, int64_t i, long long &out) {
+    int64_t mark = p_mark();
     PValue *v = listGet(list, i);
     PValue *d = deref(v);
     bool ok = d && p_is_int(d);
@@ -92,10 +92,10 @@ inline bool listIntArg(PValue *list, long i, long long &out) {
 }
 
 inline PValue *makeStr(const char *data, size_t len) {
-    return p_string_len(data, (long)len);
+    return p_string_len(data, (int64_t)len);
 }
 inline PValue *makeStr(const std::string &s) {
-    return p_string_len(s.data(), (long)s.size());
+    return p_string_len(s.data(), (int64_t)s.size());
 }
 
 // ---- cross-file memory registry access (implemented in raw_memory.cpp) ----

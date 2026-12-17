@@ -228,7 +228,7 @@ private:
     }
 
     void collectFuncFacts(const FuncDef& fn) {
-        for (const auto& param : fn.params) boundAnywhere_.insert(param.name);
+        for (const auto& param : fn.params) { boundAnywhere_.insert(param.name); if (param.defaultExpr) collectExprFacts(*param.defaultExpr); }
         if (fn.variadic) boundAnywhere_.insert("...");
         collectStmtFacts(fn.body);
     }
@@ -502,13 +502,19 @@ private:
         if (fn.isAsync && fn.isThread) fail(fn.pos, "a function cannot be both 'async' and 'thread'");
         for (const auto& param : fn.params) if (param.hasTypeAnn) validateTypeSpec(param.typeAnn);
         if (fn.hasReturnTypeAnn) validateTypeSpec(fn.returnTypeAnn);
-        std::set<std::string> seen;
+        std::set<std::string> seen; bool sawDefault = false;
         for (const auto& param : fn.params) {
             if (!seen.insert(param.name).second)
                 fail(param.pos, "duplicate parameter '" + param.name + "'");
+            if (param.defaultExpr) sawDefault = true;
+            else if (sawDefault) fail(param.pos, "required parameter cannot follow a default parameter");
         }
         pushScope();
         for (const auto& param : fn.params) {
+            if (param.defaultExpr) {
+                TypeSpec actual = checkExpr(*param.defaultExpr);
+                if (param.hasTypeAnn) requireAssignable(param.pos, param.typeAnn, actual, "default for parameter '" + param.name + "'");
+            }
             Binding binding;
             binding.isConst = param.isConst;
             if (param.hasTypeAnn) {
@@ -546,7 +552,7 @@ private:
         popScope();
     }
 
-    void checkStmt(const Stmt& s) {
+    void checkStmt(Stmt& s) {
         switch (s.kind) {
             case StmtKind::Assign:
             case StmtKind::CompoundAssign:
@@ -632,7 +638,7 @@ private:
         popScope();
     }
 
-    void checkAssign(const Stmt& s) {
+    void checkAssign(Stmt& s) {
         const bool compound = s.kind == StmtKind::CompoundAssign;
         if (s.hasTypeAnn) validateTypeSpec(s.typeAnn);
         TypeSpec rhsType = checkExpr(*s.expr);
@@ -646,7 +652,7 @@ private:
                 Scope& current = *scopes_.back();
                 if (current.bindings.count(name))
                     fail(s.pos, "duplicate declaration of '" + name + "' in this scope");
-                if (s.hasTypeAnn) requireAssignable(s.pos, s.typeAnn, rhsType, "type mismatch (const '" + name + "')");
+                if (s.hasTypeAnn) { requireAssignable(s.pos, s.typeAnn, rhsType, "type mismatch (const '" + name + "')"); s.hasEffectiveTypeAnn = true; s.effectiveTypeAnn = s.typeAnn; }
                 Binding binding;
                 binding.isConst = true;
                 binding.hasAnn = s.hasTypeAnn;
@@ -665,6 +671,7 @@ private:
             bool hasEffectiveAnn = false;
             if (s.hasTypeAnn) { hasEffectiveAnn = true; effectiveAnn = s.typeAnn; }
             else if (found && found->hasAnn) { hasEffectiveAnn = true; effectiveAnn = found->ann; }
+            if (hasEffectiveAnn) { s.hasEffectiveTypeAnn = true; s.effectiveTypeAnn = effectiveAnn; }
             TypeSpec resultType = rhsType;
             if (compound) {
                 TypeSpec oldType = TypeSpec::any();
@@ -1040,8 +1047,8 @@ private:
  *   - `word` cycles through every vocab element (the `(L % n) + 1` form inside a
  *     `for L in range(>=n)` loop), so the array has exactly one slot per key and
  *     the final iteration visits the same entries the map would.
- * Enabled only when PISKRA_OPT_FIXEDMAP is set, so the default build is untouched
- * and the 144-test correctness gate is unaffected.
+ * Enabled only when PISKRA_OPT_FIXEDMAP is set; the default build remains
+ * unchanged.
  * ------------------------------------------------------------------------- */
 static ExprPtr fkmClone(const Expr* e) {
     if (!e) return nullptr;

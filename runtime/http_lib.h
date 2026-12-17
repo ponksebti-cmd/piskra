@@ -76,6 +76,8 @@ struct HttpResponse {
     double connectSec = 0;    // time spent establishing the socket
     double elapsedSec = 0;    // total exchange time
     int redirectCount = 0;
+    std::string requestMethod; // for a redirect requiring a TLS-capable caller
+    std::string requestBody;
 };
 
 struct HttpOptions {
@@ -99,6 +101,7 @@ struct HttpOptions {
 // with '/', query preserved). Returns false and sets *error when malformed.
 bool parseUrl(const std::string &url, std::string &scheme, std::string &host,
               int &port, std::string &path, std::string *error = nullptr);
+std::string resolveRedirect(const std::string &base, const std::string &location);
 
 // One full request/response exchange. Follows redirects per options. For an
 // https URL it returns HttpErr::TlsUnsupported (the caller decides fallback).
@@ -110,12 +113,13 @@ HttpErr exchange(const HttpRequest &req, const HttpOptions &opts,
 // through a registry keyed by an id (see connectionId).
 class Connection {
 public:
-    int fd = -1;
+    std::intptr_t fd = -1; // portable storage for POSIX int and Windows SOCKET
     std::string host;
     int port = 80;
     std::string readBuf;   // bytes read past the end of the last response
     bool open = false;
     bool closed = false;
+    bool accounted = false;
     ~Connection();
     void close();
 };

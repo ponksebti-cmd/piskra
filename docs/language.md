@@ -2,6 +2,8 @@
 
 Piskra has one language model: dynamically typed runtime values. Comments start with `--`; `#` is also accepted.
 
+New to the language? Start with the [documentation index](README.md), [fundamentals](fundamentals.md), [functions and arrow syntax](functions.md), or the [strings guide](strings.md). The runnable [`examples/language_tour.pis`](../examples/language_tour.pis) and [`examples/strings.pis`](../examples/strings.pis) demonstrate these features.
+
 ## Values and variables
 
 Values include numbers, strings, booleans, `nil`, lists, maps, and functions. Bindings are created by assignment and may be rebound to any value:
@@ -75,11 +77,11 @@ while condition {
 }
 ```
 
-`break` and `continue` control loops. Logical operators include `and`, `or`, `not` and `&&`, `||`, `!` spellings.
+The numeric `for i = 1, 5` loop includes `5`; `range(1, 5)` excludes `5` and returns `[1, 2, 3, 4]`. `break` and `continue` control loops. Logical operators include `and`, `or`, `not` and `&&`, `||`, `!` spellings.
 
 ### Errors and exceptions
 
-Runtime failures (division by zero, out-of-range indexes, type errors, bad calls, `throw(...)`, `error(...)`) raise an error value: a map with `type` and `message` fields. `ErrorType` names the built-in categories (`Math`, `Type`, `Index`, `Memory`, `IO`, `User`). `warn(...)` writes a warning line to stderr and does not raise.
+Runtime failures (division by zero, out-of-range writes, type errors, bad calls, `throw(...)`, `error(...)`) raise an error value: a map with `type` and `message` fields. `ErrorType` names the built-in categories (`Math`, `Type`, `Index`, `Memory`, `IO`, `User`). `warn(...)` writes a warning line to stderr and does not raise.
 
 `try { ... } catch name { ... } finally { ... }` catches errors; both `catch` and `finally` are optional, and the catch binding may be omitted (`catch { ... }`). `throw(message, type)` raises with an explicit type (default `User`), and rethrowing the caught value with `throw(e)` or `error(...)` inside a catch works as expected.
 
@@ -93,9 +95,13 @@ try {
 }
 ```
 
+Out-of-range reads on ordinary lists and strings return `nil`; an out-of-range string write or a list write outside its allowed range raises an `Index` error. A list write at `len + 1` appends.
+
 `finally` runs on every exit from the `try`/`catch` block: normal completion, an escaping error, or a `return`, `break`, or `continue` that leaves the block. An explicit `return`/`break`/`continue` inside `finally` overrides the pending one. Errors that no `try` catches end the program with a `piskra: Type: message` line on stderr and a non-zero exit status. Compiling a function that contains `try` disables unboxed-slot and fast-loop optimizations in that function so bindings remain visible to the handler arms.
 
 ## Functions and concurrency
+
+See [Functions and arrow syntax](functions.md) for a beginner-friendly guide to anonymous functions, implicit and explicit return, closures, callbacks, defaults, and variadic functions.
 
 ```pis
 function greet(name) {
@@ -104,9 +110,12 @@ function greet(name) {
 
 double = x => x * 2
 add = (x, y) => x + y
+triple = function(n) { return n * 3 }
+print((function(n) { return n * 2 })(21)) -- 42
+print(join(map([1, 2, 3], n => n * 2), ", ")) -- 2, 4, 6
 ```
 
-Functions are first-class, closures capture mutable lexical environments, and variadic functions accept `...`. Lists, maps, and strings are shared objects: function arguments and assignments share the same value, so a callee that pushes to a list mutates the caller's list. Use `copy(value)` (or `value.copy()`) for a deep copy. Extension methods declared with a leading dot, such as `function .addSymbol(self, symbol) { ... }`, receive their receiver by reference. Functions may be declared with `function` or the compatible `def name(...) { ... }` form. Type annotations do not create a static mode; they are checked at runtime as described above. Function expressions with statement bodies also require braces.
+Functions are first-class, closures capture mutable lexical environments, and variadic functions accept `...`. `function(n) { ... }` is anonymous; `n => n * 2` is its compact arrow spelling. Arrow expression bodies return implicitly; brace-bodied arrows need explicit `return` to return a value. Use `() => value` for zero parameters and `(a, b) => value` for multiple parameters. Parameters can have defaults (`function f(a = 3, b = a + 2) { ... }`); defaults are evaluated only when omitted, in declaration order, and can reference earlier parameters. Required parameters cannot follow defaults. Lists, maps, and strings are shared objects: function arguments and assignments share the same value, so a callee that pushes to a list mutates the caller's list. Use `copy(value)` (or `value.copy()`) for a deep copy. Extension methods declared with a leading dot, such as `function .addSymbol(self, symbol) { ... }`, receive their receiver by reference. Functions may be declared with `function` or the compatible `def name(...) { ... }` form. Type annotations do not create a static mode; they are checked at runtime as described above. Function expressions with statement bodies also require braces.
 
 Concurrency is declared on functions. A plain `function` runs synchronously when called. An `async function` call returns a task handle immediately and schedules the body on a lightweight cooperative event loop: when the body awaits an unfinished task it suspends instead of blocking a thread, and other async work runs meanwhile. A `thread function` call runs the body on its own OS thread, in parallel with everything else. `await` waits for a task and returns its result (or re-raises its error). The `spawn` and `parallel` prefixes remain available on any call and behave like `thread` execution (on an `async` function they behave like a direct async call). Task arguments are shared values; output and shared runtime operations are synchronized, and unawaited tasks are joined during shutdown.
 
@@ -128,7 +137,7 @@ A top-level declaration can be tagged with one or more platform names (`windows`
 ```pis
 windows function cwd() { ... }
 linux macos function cwd() { ... }
-function sep() { return "/" }    // untagged = default
+function sep() { return "/" }    -- untagged = default
 ```
 
 The platform is chosen once, at compile time (the host OS by default; override with `--platform <name>` on `compile`, `run`, and `check`). Declarations for other platforms are dropped before semantic analysis and code generation, so they never reach the compiler backend or the linker — a Windows-only declaration does not need to type-check or link when building for Linux, and there is no runtime platform check. Tags work on any top-level declaration: functions (`function`, `async function`, `thread function`, extension methods, exported functions) and `const` bindings are grouped by name — a single tagged match for the target platform wins and drops the untagged default and other variants; with no tagged match, a lone untagged declaration is used as the default. Plain tagged assignments and destructures (`windows pathsep = "\\"`) are kept only when the target platform matches. Compiling with no matching declaration and no default is an error, as are two declarations matching the same target platform and unknown platform names. The valid names are `windows`, `linux`, and `macos`.
@@ -258,13 +267,13 @@ All functions are calendar-correct (including leap years and leap days such as `
 
 ## Lists and maps
 
-- `[10, "Ali", nil]` creates a heterogeneous list. List indexes start at `1`; `insert(0, value)` inserts at the front.
+- `[10, "Ali", nil]` creates a heterogeneous list. List indexes start at `1`; `items.insert(0, value)` inserts at the front.
 - Python-style comprehensions support nested clauses, filters, and pair unpacking: `[n * n for n in range(10) if n % 2 == 0]`.
 - Dictionary comprehensions use `{key_expr: value_expr for ...}`.
 - `range(stop)`, `range(start, stop)`, and `range(start, stop, step)` produce lists; stop is exclusive and step can be negative.
 - Maps accept string, numeric, and boolean keys (not `nil`), preserve insertion order, and support both `item["name"]` and `item.name` access. Lookups are hash-backed (insertion order is still the iteration order), and any hashable value — including lists and maps — can be a key, matched structurally.
 - `for value in items` iterates list values; `for key, value in map` iterates map entries.
-- Lists and maps expose mutation helpers including `insert`, `remove`, `removeAt`, and `pop`; `.count` returns size.
+- Lists expose mutation methods including `items.insert(index, value)`, `items.remove(value)`, `items.removeAt(index)`, and the free `pop(items)` function; `.count` returns size.
 - Membership: `key in map` tests key presence, `item in list` tests structural membership, and `substring in string` tests containment.
 
 ## Metatables
@@ -612,7 +621,7 @@ a catchable error).
 
 ## Strings, operators, and built-ins
 
-Strings support interpolation (`"Hello, {name}!"`), concatenation via `..` or `+`, and `str(value)`. `len`, `int`, `float`, `type`, `globals`, `print`, and `puts` are ordinary runtime functions and can be rebound. `type(value)` returns a runtime type name; `globals()` is a live map view. `wait(seconds)` sleeps for the given number of seconds (default 1, fractions allowed), `input(prompt)` reads a line from stdin (the prompt is optional; at EOF it returns an empty string), `clear()` clears the terminal, and `exit(code)` terminates the process immediately with the given status (default 0). Calling a non-function is a runtime error.
+Strings support interpolation (`"Hello, {name}!"`), concatenation via `..` or `+`, and `str(value)`. The [Strings guide](strings.md) documents `split`, `join`, `trim`, `replace`, `startsWith`, `endsWith`, `toLower`, `toUpper`, `repeat`, `substring`, `indexOf`, `ord`, and `chr` with examples and edge cases. String indexes and positions are 1-based and byte-oriented; `substring(text, from, to)` includes `to`, `indexOf` returns `nil` if not found, and `slice` is for lists, not strings. `len`, `int`, `float`, `type`, `globals`, `print`, and `puts` are ordinary runtime functions and can be rebound. `type(value)` returns a runtime type name; `globals()` is a live map view. `wait(seconds)` sleeps for the given number of seconds (default 1, fractions allowed), `input(prompt)` reads a line from stdin (the prompt is optional; at EOF it returns an empty string), `clear()` clears the terminal, and `exit(code)` terminates the process immediately with the given status (default 0). Calling a non-function is a runtime error.
 
 Arithmetic and comparison operators include `+ - * / %`, `== != < <= > >=`, membership `in`, bitwise `& | ^ ~`, and shifts `<< >>`. Compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`) are supported. Equality is structural for lists and maps: `[1, 2] == [1, 2]` and `{a: 1, b: 2} == {b: 2, a: 1}` are both `true` (map order does not matter, numeric `1` equals `1.0`), and cyclic structures compare coinductively.
 
@@ -620,6 +629,6 @@ Arithmetic and comparison operators include `+ - * / %`, `== != < <= > >=`, memb
 
 `.pis → lexer/parser → dynamic AST → QBE IL → native assembly + tagged-value runtime`
 
-Programs are compiled to native x86-64 or ARM64 code via QBE; there is no bytecode interpreter and no static-language compiler path. Proven integer-only locals and numeric loops can use native integer slots. For eligible side-effect-free integer worker functions, the compiler emits a guarded native specialization and dispatches to it only when the arguments are integers; all other calls use the ordinary dynamic implementation. This keeps the syntax and dynamic behavior unchanged while specializing predictable work. Dynamic values are reference-counted. Values a program creates are reclaimed as scopes and function calls unwind, and a cyclic garbage collector periodically frees unreachable cycles (for example a list that contains itself). The collector does not run while native tasks are active or shared runtime locks are held. Memory statistics are available through `memoryStats()` and extension code may call `p_memory_stats`.
+Programs are compiled to native x86-64 or ARM64 code via QBE on Linux/macOS; Windows x64 is experimental and Windows ARM64 is unsupported; there is no bytecode interpreter and no static-language compiler path. Proven integer-only locals and numeric loops can use native integer slots. For eligible side-effect-free integer worker functions, the compiler emits a guarded native specialization and dispatches to it only when the arguments are integers; all other calls use the ordinary dynamic implementation. This keeps the syntax and dynamic behavior unchanged while specializing predictable work. Dynamic values are reference-counted. Values a program creates are reclaimed as scopes and function calls unwind, and a cyclic garbage collector periodically frees unreachable cycles (for example a list that contains itself). The collector does not run while native tasks are active or shared runtime locks are held. Memory statistics are available through `memoryStats()` and extension code may call `p_memory_stats`.
 
-`piskra check file.pis` performs a syntax check. Runtime name resolution and type behavior are dynamic.
+`piskra check file.pis` parses and semantically checks the entry file and imported modules without generating code. Runtime name resolution and type behavior remain dynamic.

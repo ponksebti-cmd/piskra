@@ -1,1 +1,0 @@
-error: type mismatch (assignment to 'xs'): expected List<String>, got List<Int>

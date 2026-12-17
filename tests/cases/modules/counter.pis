@@ -1,3 +1,0 @@
-print("counter init")
-n = 0
-export function next() { n = n + 1 return n }

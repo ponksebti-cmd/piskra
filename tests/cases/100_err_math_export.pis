@@ -1,3 +1,0 @@
-import { nope } from "math"
-
-print(nope)

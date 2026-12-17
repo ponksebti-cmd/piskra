@@ -1,9 +1,0 @@
-import a from "./modules/cyc_a.pis"
-import b from "./modules/cyc_b.pis"
-
-print(a.getB())
-print(a.total())
-print(b.late())
-mods = [a, b]
-print(mods[2].value)
-print(len(mods))

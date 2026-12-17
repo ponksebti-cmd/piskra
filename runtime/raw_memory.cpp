@@ -123,7 +123,7 @@ long long insertCopy(const unsigned char *data, size_t len) {
 
 // ---- alloc / free / realloc / size / addr ----
 
-PValue *bi_alloc(PEnv *, long n, PValue **a) {
+PValue *bi_alloc(PEnv *, int64_t n, PValue **a) {
     long long size;
     if (!rawi::intArg(a, n, 0, size))
         rawi::fail(P_ERR_TYPE, "raw.memory.alloc: expects an integer size");
@@ -138,7 +138,7 @@ PValue *bi_alloc(PEnv *, long n, PValue **a) {
     return p_int(handle);
 }
 
-PValue *bi_free(PEnv *, long n, PValue **a) {
+PValue *bi_free(PEnv *, int64_t n, PValue **a) {
     long long handle;
     if (!rawi::intArg(a, n, 0, handle))
         rawi::fail(P_ERR_TYPE, "raw.memory.free: expects a handle");
@@ -155,7 +155,7 @@ PValue *bi_free(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_realloc(PEnv *, long n, PValue **a) {
+PValue *bi_realloc(PEnv *, int64_t n, PValue **a) {
     long long handle, size;
     if (!rawi::intArg(a, n, 0, handle) || !rawi::intArg(a, n, 1, size))
         rawi::fail(P_ERR_TYPE, "raw.memory.realloc: expects (handle, integer size)");
@@ -190,7 +190,7 @@ PValue *bi_realloc(PEnv *, long n, PValue **a) {
     return p_int(handle);
 }
 
-PValue *bi_size(PEnv *, long n, PValue **a) {
+PValue *bi_size(PEnv *, int64_t n, PValue **a) {
     long long handle;
     if (!rawi::intArg(a, n, 0, handle))
         rawi::fail(P_ERR_TYPE, "raw.memory.size: expects a handle");
@@ -205,7 +205,7 @@ PValue *bi_size(PEnv *, long n, PValue **a) {
     return p_int((long long)size);
 }
 
-PValue *bi_addr(PEnv *, long n, PValue **a) {
+PValue *bi_addr(PEnv *, int64_t n, PValue **a) {
     long long handle;
     if (!rawi::intArg(a, n, 0, handle))
         rawi::fail(P_ERR_TYPE, "raw.memory.addr: expects a handle");
@@ -220,7 +220,7 @@ PValue *bi_addr(PEnv *, long n, PValue **a) {
     return p_int(addr);
 }
 
-PValue *bi_addrOf(PEnv *, long n, PValue **a) {
+PValue *bi_addrOf(PEnv *, int64_t n, PValue **a) {
     long long handle, off = 0;
     if (!rawi::intArg(a, n, 0, handle))
         rawi::fail(P_ERR_TYPE, "raw.memory.addrOf: expects (handle[, offset])");
@@ -242,7 +242,7 @@ PValue *bi_addrOf(PEnv *, long n, PValue **a) {
     return p_int(addr);
 }
 
-PValue *bi_kind(PEnv *, long n, PValue **a) {
+PValue *bi_kind(PEnv *, int64_t n, PValue **a) {
     long long handle;
     if (!rawi::intArg(a, n, 0, handle))
         rawi::fail(P_ERR_TYPE, "raw.memory.kind: expects a handle");
@@ -265,7 +265,7 @@ PValue *bi_kind(PEnv *, long n, PValue **a) {
 // ---- typed reads/writes on handles (memcpy-based) ----
 
 template <typename T>
-PValue *readNum(PValue **a, long n, const char *fn) {
+PValue *readNum(PValue **a, int64_t n, const char *fn) {
     long long handle, off;
     if (!rawi::intArg(a, n, 0, handle) || !rawi::intArg(a, n, 1, off))
         rawi::fail(P_ERR_TYPE, "raw.memory: expects (handle, offset) integers");
@@ -289,7 +289,7 @@ PValue *readNum(PValue **a, long n, const char *fn) {
 
 // Extracts and range-checks a typed value from argument idx (raises on error).
 template <typename T>
-T extractValue(PValue **a, long n, long idx, const char *fn) {
+T extractValue(PValue **a, int64_t n, int64_t idx, const char *fn) {
     T v;
     if constexpr (std::is_floating_point<T>::value) {
         double d;
@@ -327,7 +327,7 @@ T extractValue(PValue **a, long n, long idx, const char *fn) {
 }
 
 template <typename T>
-PValue *writeNum(PValue **a, long n, const char *fn) {
+PValue *writeNum(PValue **a, int64_t n, const char *fn) {
     long long handle, off;
     if (!rawi::intArg(a, n, 0, handle) || !rawi::intArg(a, n, 1, off))
         rawi::fail(P_ERR_TYPE, "raw.memory: expects (handle, offset) integers");
@@ -349,9 +349,9 @@ PValue *writeNum(PValue **a, long n, const char *fn) {
 }
 
 #define RAW_READ(name, type) \
-    PValue *bi_read##name(PEnv *, long n, PValue **a) { return readNum<type>(a, n, "read" #name); }
+    PValue *bi_read##name(PEnv *, int64_t n, PValue **a) { return readNum<type>(a, n, "read" #name); }
 #define RAW_WRITE(name, type) \
-    PValue *bi_write##name(PEnv *, long n, PValue **a) { return writeNum<type>(a, n, "write" #name); }
+    PValue *bi_write##name(PEnv *, int64_t n, PValue **a) { return writeNum<type>(a, n, "write" #name); }
 
 RAW_READ(U8, uint8_t)
 RAW_READ(I8, int8_t)
@@ -378,7 +378,7 @@ RAW_WRITE(F64, double)
 // ---- peek/poke: unchecked access at a raw address (FFI escape hatch) ----
 
 template <typename T>
-PValue *peekNum(PValue **a, long n, const char *fn) {
+PValue *peekNum(PValue **a, int64_t n, const char *fn) {
     long long addr;
     if (!rawi::intArg(a, n, 0, addr))
         rawi::fail(P_ERR_TYPE, "raw.memory: expects an address integer");
@@ -394,7 +394,7 @@ PValue *peekNum(PValue **a, long n, const char *fn) {
 }
 
 template <typename T>
-PValue *pokeNum(PValue **a, long n, const char *fn) {
+PValue *pokeNum(PValue **a, int64_t n, const char *fn) {
     long long addr;
     if (!rawi::intArg(a, n, 0, addr))
         rawi::fail(P_ERR_TYPE, "raw.memory: expects an address integer");
@@ -409,9 +409,9 @@ PValue *pokeNum(PValue **a, long n, const char *fn) {
 }
 
 #define RAW_PEEK(name, type) \
-    PValue *bi_peek##name(PEnv *, long n, PValue **a) { return peekNum<type>(a, n, "peek" #name); }
+    PValue *bi_peek##name(PEnv *, int64_t n, PValue **a) { return peekNum<type>(a, n, "peek" #name); }
 #define RAW_POKE(name, type) \
-    PValue *bi_poke##name(PEnv *, long n, PValue **a) { return pokeNum<type>(a, n, "poke" #name); }
+    PValue *bi_poke##name(PEnv *, int64_t n, PValue **a) { return pokeNum<type>(a, n, "poke" #name); }
 
 RAW_PEEK(U8, uint8_t)
 RAW_PEEK(I8, int8_t)
@@ -456,7 +456,7 @@ inline void storeEndian(unsigned char *dst, unsigned long long bits, size_t size
 }
 
 template <typename T>
-PValue *readEndian(PValue **a, long n, const char *fn, bool be) {
+PValue *readEndian(PValue **a, int64_t n, const char *fn, bool be) {
     long long handle, off;
     if (!rawi::intArg(a, n, 0, handle) || !rawi::intArg(a, n, 1, off))
         rawi::fail(P_ERR_TYPE, "raw.memory: expects (handle, offset) integers");
@@ -480,7 +480,7 @@ PValue *readEndian(PValue **a, long n, const char *fn, bool be) {
 }
 
 template <typename T>
-PValue *writeEndian(PValue **a, long n, const char *fn, bool be) {
+PValue *writeEndian(PValue **a, int64_t n, const char *fn, bool be) {
     long long handle, off;
     if (!rawi::intArg(a, n, 0, handle) || !rawi::intArg(a, n, 1, off))
         rawi::fail(P_ERR_TYPE, "raw.memory: expects (handle, offset) integers");
@@ -504,11 +504,11 @@ PValue *writeEndian(PValue **a, long n, const char *fn, bool be) {
 }
 
 #define RAW_READ_ENDIAN(name, type) \
-    PValue *bi_read##name##LE(PEnv *, long n, PValue **a) { return readEndian<type>(a, n, "read" #name "LE", false); } \
-    PValue *bi_read##name##BE(PEnv *, long n, PValue **a) { return readEndian<type>(a, n, "read" #name "BE", true); }
+    PValue *bi_read##name##LE(PEnv *, int64_t n, PValue **a) { return readEndian<type>(a, n, "read" #name "LE", false); } \
+    PValue *bi_read##name##BE(PEnv *, int64_t n, PValue **a) { return readEndian<type>(a, n, "read" #name "BE", true); }
 #define RAW_WRITE_ENDIAN(name, type) \
-    PValue *bi_write##name##LE(PEnv *, long n, PValue **a) { return writeEndian<type>(a, n, "write" #name "LE", false); } \
-    PValue *bi_write##name##BE(PEnv *, long n, PValue **a) { return writeEndian<type>(a, n, "write" #name "BE", true); }
+    PValue *bi_write##name##LE(PEnv *, int64_t n, PValue **a) { return writeEndian<type>(a, n, "write" #name "LE", false); } \
+    PValue *bi_write##name##BE(PEnv *, int64_t n, PValue **a) { return writeEndian<type>(a, n, "write" #name "BE", true); }
 
 RAW_READ_ENDIAN(U16, uint16_t)
 RAW_READ_ENDIAN(I16, int16_t)
@@ -529,7 +529,7 @@ RAW_WRITE_ENDIAN(F64, double)
 
 // ---- bulk operations ----
 
-PValue *bi_copy(PEnv *, long n, PValue **a) {
+PValue *bi_copy(PEnv *, int64_t n, PValue **a) {
     long long dst, dstOff, src, srcOff, len;
     if (!rawi::intArg(a, n, 0, dst) || !rawi::intArg(a, n, 1, dstOff) || !rawi::intArg(a, n, 2, src) ||
         !rawi::intArg(a, n, 3, srcOff) || !rawi::intArg(a, n, 4, len))
@@ -563,7 +563,7 @@ PValue *bi_copy(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_set(PEnv *, long n, PValue **a) {
+PValue *bi_set(PEnv *, int64_t n, PValue **a) {
     long long handle, off, byte, len;
     if (!rawi::intArg(a, n, 0, handle) || !rawi::intArg(a, n, 1, off) || !rawi::intArg(a, n, 2, byte) ||
         !rawi::intArg(a, n, 3, len))
@@ -589,7 +589,7 @@ PValue *bi_set(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_readStr(PEnv *, long n, PValue **a) {
+PValue *bi_readStr(PEnv *, int64_t n, PValue **a) {
     long long handle, off;
     if (!rawi::intArg(a, n, 0, handle) || !rawi::intArg(a, n, 1, off))
         rawi::fail(P_ERR_TYPE, "raw.memory.readStr: expects (handle, offset)");
@@ -613,10 +613,10 @@ PValue *bi_readStr(PEnv *, long n, PValue **a) {
     }
     std::string copy(start, (size_t)(nul - start)); // under lock: block may be freed by another thread after
     g_mutex.unlock();
-    return p_string_len(copy.data(), (long)copy.size());
+    return p_string_len(copy.data(), (int64_t)copy.size());
 }
 
-PValue *bi_writeStr(PEnv *, long n, PValue **a) {
+PValue *bi_writeStr(PEnv *, int64_t n, PValue **a) {
     long long handle, off;
     if (!rawi::intArg(a, n, 0, handle) || !rawi::intArg(a, n, 1, off))
         rawi::fail(P_ERR_TYPE, "raw.memory.writeStr: expects (handle, offset, string)");
@@ -642,7 +642,7 @@ PValue *bi_writeStr(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_allocStr(PEnv *, long n, PValue **a) {
+PValue *bi_allocStr(PEnv *, int64_t n, PValue **a) {
     const char *data;
     size_t len;
     if (!rawi::strArg(a, n, 0, &data, &len))
@@ -683,7 +683,7 @@ std::vector<unsigned char> copyOut(long long handle, long long off, size_t len, 
 
 // ---- alternate allocators: aligned, mmap, file mapping, protection ----
 
-PValue *bi_alignedAlloc(PEnv *, long n, PValue **a) {
+PValue *bi_alignedAlloc(PEnv *, int64_t n, PValue **a) {
     long long size, align;
     if (!rawi::intArg(a, n, 0, size) || !rawi::intArg(a, n, 1, align))
         rawi::fail(P_ERR_TYPE, "raw.memory.alignedAlloc: expects (size, alignment)");
@@ -708,7 +708,7 @@ PValue *bi_alignedAlloc(PEnv *, long n, PValue **a) {
     return p_int(handle);
 }
 
-PValue *bi_mapAnon(PEnv *, long n, PValue **a) {
+PValue *bi_mapAnon(PEnv *, int64_t n, PValue **a) {
     long long size;
     if (!rawi::intArg(a, n, 0, size))
         rawi::fail(P_ERR_TYPE, "raw.memory.mapAnon: expects an integer size");
@@ -732,7 +732,7 @@ PValue *bi_mapAnon(PEnv *, long n, PValue **a) {
     return p_int(handle);
 }
 
-PValue *bi_mapFile(PEnv *, long n, PValue **a) {
+PValue *bi_mapFile(PEnv *, int64_t n, PValue **a) {
     const char *data;
     size_t len;
     if (!rawi::strArg(a, n, 0, &data, &len))
@@ -793,7 +793,7 @@ PValue *bi_mapFile(PEnv *, long n, PValue **a) {
     return p_int(handle);
 }
 
-PValue *bi_protect(PEnv *, long n, PValue **a) {
+PValue *bi_protect(PEnv *, int64_t n, PValue **a) {
     long long handle, prot;
     if (!rawi::intArg(a, n, 0, handle) || !rawi::intArg(a, n, 1, prot))
         rawi::fail(P_ERR_TYPE, "raw.memory.protect: expects (handle, protection flags)");
@@ -828,13 +828,13 @@ PValue *bi_protect(PEnv *, long n, PValue **a) {
     return p_nil();
 }
 
-PValue *bi_pageSize(PEnv *, long, PValue **) {
+PValue *bi_pageSize(PEnv *, int64_t, PValue **) {
 #if RAW_WINDOWS
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     return p_int((long long)si.dwPageSize);
 #else
-    long ps = sysconf(_SC_PAGESIZE);
+    int64_t ps = sysconf(_SC_PAGESIZE);
     return p_int((long long)(ps > 0 ? ps : 4096));
 #endif
 }
@@ -847,7 +847,7 @@ PValue *bi_pageSize(PEnv *, long, PValue **) {
 
 struct FmtField {
     char type;
-    long count; // for s/x/c; 1 for scalars
+    int64_t count; // for s/x/c; 1 for scalars
     size_t offset;
     size_t size; // bytes occupied
 };
@@ -857,7 +857,7 @@ struct FmtLayout {
     bool aligned = false; // '@' mode
     std::vector<FmtField> fields;
     size_t total = 0;
-    long valueArgs = 0; // arguments consumed by pack (excluding fmt)
+    int64_t valueArgs = 0; // arguments consumed by pack (excluding fmt)
 };
 
 struct ScalarInfo {
@@ -873,8 +873,8 @@ bool scalarInfo(char t, ScalarInfo &out) {
         case 'H': out = {2, 1}; return true;
         case 'i': out = {4, 0}; return true;
         case 'I': out = {4, 1}; return true;
-        case 'l': out = {sizeof(long), 0}; return true;
-        case 'L': out = {sizeof(long), 1}; return true;
+        case 'l': out = {sizeof(int64_t), 0}; return true;
+        case 'L': out = {sizeof(int64_t), 1}; return true;
         case 'q': out = {8, 0}; return true;
         case 'Q': out = {8, 1}; return true;
         case 'P': out = {sizeof(void *), 1}; return true;
@@ -899,7 +899,7 @@ bool parseFmt(const char *fmt, FmtLayout &L, std::string &err) {
     size_t maxAlign = 1;
     while (fmt[i]) {
         if (fmt[i] == ' ' || fmt[i] == '\t') { i++; continue; }
-        long count = -1;
+        int64_t count = -1;
         if (fmt[i] >= '0' && fmt[i] <= '9') {
             count = 0;
             while (fmt[i] >= '0' && fmt[i] <= '9') count = count * 10 + (fmt[i++] - '0');
@@ -908,13 +908,13 @@ bool parseFmt(const char *fmt, FmtLayout &L, std::string &err) {
         if (!t) { err = "trailing count without a type"; return false; }
         i++;
         if (t == 'x') {
-            long cnt = count < 0 ? 1 : count;
+            int64_t cnt = count < 0 ? 1 : count;
             L.fields.push_back(FmtField{t, cnt, off, (size_t)cnt});
             off += (size_t)cnt;
             continue;
         }
         if (t == 's') {
-            long cnt = count < 0 ? 1 : count;
+            int64_t cnt = count < 0 ? 1 : count;
             L.fields.push_back(FmtField{t, cnt, off, (size_t)cnt});
             off += (size_t)cnt;
             L.valueArgs++;
@@ -932,8 +932,8 @@ bool parseFmt(const char *fmt, FmtLayout &L, std::string &err) {
             err = std::string("unknown type '") + t + "'";
             return false;
         }
-        long cnt = count < 0 ? 1 : count;
-        for (long k = 0; k < cnt; k++) {
+        int64_t cnt = count < 0 ? 1 : count;
+        for (int64_t k = 0; k < cnt; k++) {
             if (L.aligned) {
                 off = alignUp(off, info.size);
                 if (info.size > maxAlign) maxAlign = info.size;
@@ -965,7 +965,7 @@ bool rangeOK(unsigned long long mag, long long signedVal, size_t size, int cls) 
     return signedVal >= lo && signedVal <= lim;
 }
 
-PValue *bi_pack(PEnv *, long n, PValue **a) {
+PValue *bi_pack(PEnv *, int64_t n, PValue **a) {
     const char *fmtData;
     size_t fmtLen;
     if (!rawi::strArg(a, n, 0, &fmtData, &fmtLen))
@@ -981,7 +981,7 @@ PValue *bi_pack(PEnv *, long n, PValue **a) {
     if (n - 1 != L.valueArgs)
         rawi::fail(P_ERR_TYPE, "raw.memory.pack: wrong number of values for format");
     std::vector<unsigned char> buf(L.total, 0);
-    long arg = 1;
+    int64_t arg = 1;
     for (const FmtField &f : L.fields) {
         unsigned char *dst = buf.data() + f.offset;
         if (f.type == 'x') continue;
@@ -1034,7 +1034,7 @@ PValue *bi_pack(PEnv *, long n, PValue **a) {
     return p_int(handle);
 }
 
-PValue *bi_unpack(PEnv *, long n, PValue **a) {
+PValue *bi_unpack(PEnv *, int64_t n, PValue **a) {
     const char *fmtData;
     size_t fmtLen;
     long long handle, off = 0;
@@ -1056,7 +1056,7 @@ PValue *bi_unpack(PEnv *, long n, PValue **a) {
         const unsigned char *src = buf.data() + f.offset;
         if (f.type == 'x') continue;
         if (f.type == 's') {
-            p_list_add(list, p_string_len((const char *)src, (long)f.count));
+            p_list_add(list, p_string_len((const char *)src, (int64_t)f.count));
             continue;
         }
         if (f.type == 'c') {
@@ -1083,7 +1083,7 @@ PValue *bi_unpack(PEnv *, long n, PValue **a) {
     return list;
 }
 
-PValue *bi_fmtSize(PEnv *, long n, PValue **a) {
+PValue *bi_fmtSize(PEnv *, int64_t n, PValue **a) {
     const char *fmtData;
     size_t fmtLen;
     if (!rawi::strArg(a, n, 0, &fmtData, &fmtLen))
@@ -1101,7 +1101,7 @@ PValue *bi_fmtSize(PEnv *, long n, PValue **a) {
 
 // ---- OS randomness, hex, base64 ----
 
-PValue *bi_randomBytes(PEnv *, long n, PValue **a) {
+PValue *bi_randomBytes(PEnv *, int64_t n, PValue **a) {
     long long count;
     if (!rawi::intArg(a, n, 0, count) || count < 0 || count > (64LL << 20))
         rawi::fail(P_ERR_TYPE, "raw.memory.randomBytes: expects a byte count in [0, 64MiB]");
@@ -1142,10 +1142,10 @@ PValue *bi_randomBytes(PEnv *, long n, PValue **a) {
 #endif
     if (!ok)
         rawi::fail(P_ERR_IO, "raw.memory.randomBytes: OS randomness unavailable");
-    return p_string_len((const char *)buf.data(), (long)buf.size());
+    return p_string_len((const char *)buf.data(), (int64_t)buf.size());
 }
 
-PValue *bi_hex(PEnv *, long n, PValue **a) {
+PValue *bi_hex(PEnv *, int64_t n, PValue **a) {
     long long handle, off, len;
     if (!rawi::intArg(a, n, 0, handle) || !rawi::intArg(a, n, 1, off) || !rawi::intArg(a, n, 2, len) || len < 0)
         rawi::fail(P_ERR_TYPE, "raw.memory.hex: expects (handle, offset, length)");
@@ -1160,7 +1160,7 @@ PValue *bi_hex(PEnv *, long n, PValue **a) {
     return rawi::makeStr(out);
 }
 
-PValue *bi_fromHex(PEnv *, long n, PValue **a) {
+PValue *bi_fromHex(PEnv *, int64_t n, PValue **a) {
     const char *data;
     size_t len;
     if (!rawi::strArg(a, n, 0, &data, &len))
@@ -1190,7 +1190,7 @@ PValue *bi_fromHex(PEnv *, long n, PValue **a) {
     return p_int(handle);
 }
 
-PValue *bi_base64(PEnv *, long n, PValue **a) {
+PValue *bi_base64(PEnv *, int64_t n, PValue **a) {
     long long handle, off, len;
     if (!rawi::intArg(a, n, 0, handle) || !rawi::intArg(a, n, 1, off) || !rawi::intArg(a, n, 2, len) || len < 0)
         rawi::fail(P_ERR_TYPE, "raw.memory.base64: expects (handle, offset, length)");
@@ -1210,7 +1210,7 @@ PValue *bi_base64(PEnv *, long n, PValue **a) {
     return rawi::makeStr(out);
 }
 
-PValue *bi_fromBase64(PEnv *, long n, PValue **a) {
+PValue *bi_fromBase64(PEnv *, int64_t n, PValue **a) {
     const char *data;
     size_t len;
     if (!rawi::strArg(a, n, 0, &data, &len))
@@ -1265,7 +1265,7 @@ PValue *bi_fromBase64(PEnv *, long n, PValue **a) {
     return p_int(handle);
 }
 
-PValue *raw_init_all(PEnv *env, long, PValue **) {
+PValue *raw_init_all(PEnv *env, int64_t, PValue **) {
     raw_memory_define(env);
     raw_os_define(env);
     raw_fs_define(env);
@@ -1299,7 +1299,7 @@ bool memIsValid(long long handle) {
 
 void raw_memory_define(PEnv *env) {
     PValue *memory = p_map();
-    auto def = [&](const char *name, PFunction fn, long params) {
+    auto def = [&](const char *name, PFunction fn, int64_t params) {
         p_index_set_string(memory, name, p_function(fn, env, "", params, 0, 0));
     };
     def("alloc", bi_alloc, 1);

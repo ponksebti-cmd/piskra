@@ -1,0 +1,11 @@
+{
+  "name": "piskra-website-preview",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "node website/server.mjs",
+    "start": "node website/server.mjs",
+    "preview": "node website/server.mjs",
+    "build": "node website/build.mjs"
+  }
+}

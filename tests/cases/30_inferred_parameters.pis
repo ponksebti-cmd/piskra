@@ -1,6 +1,0 @@
-def double(value) {
-    return value * 2
-}
-
-number = 21
-print(double(number))

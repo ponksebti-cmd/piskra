@@ -1,8 +1,0 @@
-function target(x) {
-    return x + 1
-}
-function replacement(x) {
-    return x + 10
-}
-target = replacement
-print(target(2))

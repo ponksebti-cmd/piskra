@@ -1,6 +1,6 @@
 # Piskra language and runtime overview
 
-This document summarizes the language and the implementation in this repository. For syntax details and examples, see [`language.md`](language.md). For the latest recorded performance and memory test methodology, see [`../benchmarks/performance/memory_performance_report.md`](../benchmarks/performance/memory_performance_report.md).
+This document summarizes the language and the implementation in this repository. New users can start with the [documentation index](README.md), [fundamentals](fundamentals.md), [functions and arrow syntax](functions.md), or the [strings guide](strings.md). For the complete syntax and modules, see [`language.md`](language.md). For the latest recorded performance and memory methodology, see [`../benchmarks/performance/memory_performance_report.md`](../benchmarks/performance/memory_performance_report.md).
 
 ## What Piskra is
 
@@ -10,7 +10,7 @@ The parser accepts both top-level script statements and named functions. Top-lev
 
 ## Platforms
 
-Piskra targets the three mainstream desktop operating systems. On Linux it uses the SysV ABI (x86-64 or arm64); on macOS, the System V (x86-64) or arm64 Darwin ABIs; on Windows, the Microsoft x64 or arm64 Windows ABIs. The compiler driver and the runtime contain the corresponding `_WIN32`/`__APPLE__` branches (executable location, QBE target selection, shell quoting, recursive-mutex and aligned-slab setup, and the fiber context switch, which saves the extra callee-saved registers of the Microsoft ABI). Windows builds use MinGW-w64 (the runtime needs pthreads via winpthreads) and produce `.exe` binaries. Fibers on Windows require x86-64 or arm64.
+Piskra targets Linux and macOS on x86-64/ARM64 and Windows x64 (experimental). The Windows QBE patch emits COFF and uses the Microsoft x64 ABI; MinGW-w64 with winpthreads is required. Windows ARM64 is not supported. `--platform` selects declarations for `run`/`check`; `compile` uses it as a native target. Cross-compilation to Windows from x86-64 requires explicit `CC`/`CXX` cross compilers.
 
 ```pis
 x = 10
@@ -26,7 +26,7 @@ greet("Piskra")
 ## Language features
 
 - **Dynamic values:** numbers, booleans, strings, nil, lists, maps, functions, tasks, and references.
-- **Functions and closures:** named and anonymous functions, parameters, return values, and captured environments.
+- **Functions and closures:** named and anonymous functions, `=>` arrow syntax with expression or block bodies, defaults, return values, callbacks, and captured environments.
 - **Optional annotations:** variable, parameter, and return annotations, including `List<T>`, `Map<K, V>`, unions (`Int|String?`), and `function(...)` signatures. A semantic checker validates annotation syntax and rejects provable mismatches at compile time (annotated bindings, arguments and returns of known functions, writes into annotated containers); runtime checks remain for unprovable flows. The exact `Int` annotation is also used as an optimization fact when the compiler can prove the optimized path safe.
 - **Lists and maps:** `[]` list literals, `{}` map literals, indexing, iteration, and built-in collection operations. Lists and maps are shared references; use `copy()` when a deep copy is required.
 - **Control flow:** `if`/`else`, `while`, `for`, `break`, and `continue`.
@@ -35,7 +35,7 @@ greet("Piskra")
 - **Modules:** multi-file programs with `import`/`export` (named, namespace, and side-effect forms), load-once semantics with live bindings and circular-import support, native C/C++ modules linked into the same binary, shared-library modules (`.so`/`.dll`/`.dylib`) loaded at runtime through the same registration entry point, and a built-in `math` module (`math.sqrt`, `math.random(lo, hi)`, trig/log functions, constants; see the Modules section of `language.md`).
 - **Standard library:** functions for printing, conversion, collections, strings, maps, sorting, and runtime inspection.
 
-Type annotations do not convert Piskra into a statically typed language. They check values at runtime; unannotated code remains dynamically typed. Generic spellings such as `List<Int>` and `Map<String, Int>` are currently recognized primarily as container-kind annotations, not as full element-by-element static types.
+Type annotations do not convert Piskra into a statically typed language. They check values at runtime; unannotated code remains dynamically typed. Generic spellings such as `List<Int>` and `Map<String, Int>` are checked recursively at runtime, including each element/key/value when a value cannot be proven statically.
 
 ## What “dynamic” means here
 
@@ -88,14 +88,10 @@ Separate isolated comparisons on the same workloads recorded:
 - **Map constant-field specialization:** generic code generation 3.798 ms; proven static field 3.474 ms, about 8.5% faster.
 - **Allocation-free inlined calls:** before loop-mark elision 2.938 ms; after 1.623 ms, about 1.8× faster.
 
-These are microbenchmarks from the Arena sandbox, not universal performance guarantees. Results vary with machine load; compare repeated runs in the same environment before drawing conclusions.
-
-## Tests
-
-The regression suite currently passes **110/110**. Targeted ASan/UBSan runs were also performed for the memory stress case, map optimization fallbacks, string-builder success and alias fallback, and the allocation-free inlined-call loop. Leak detection was disabled for those sanitizer commands, so they test address/undefined behavior rather than process-exit leak totals.
+These are historical microbenchmarks from the Arena sandbox, not universal performance guarantees. Results vary with machine load; compare repeated runs in the same environment before drawing conclusions. The newer matched concurrency run compares Piskra native tasks, C pthreads, Go goroutines and CPython processes (four independent jobs, two visible CPUs); see [`../benchmarks/performance/results_concurrency.json`](../benchmarks/performance/results_concurrency.json). Python uses processes rather than GIL-bound threads. Run `python3 benchmarks/performance/run.py --concurrency-only --runs 7 --invocations 5` to reproduce it.
 
 ## Current limitations
 
-- Default parameter values, non-nil list constraints, and list-capacity hints are not currently implemented.
-- Generic collection annotations enforce element/key/value types for provably annotated containers; flows through unannotated functions or aliases are checked only by the shallow runtime descriptor check.
+- Non-nil list constraints and list-capacity hints are not currently implemented.
+- Generic collection annotations recursively check element/key/value types at runtime when static proofs are unavailable.
 - The collector and dynamic runtime still use boxed/tagged `PValue` objects; static optimization only bypasses that representation in carefully proven paths.

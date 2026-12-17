@@ -1,2 +1,0 @@
-async thread function nope() { return 1 }
-print(nope())

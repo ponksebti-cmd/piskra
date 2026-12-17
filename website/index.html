@@ -1,0 +1,1996 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f6f2e9" />
+    <meta
+      name="description"
+      content="Piskra is a small dynamically typed language compiled to native code. Explore anonymous functions, arrow syntax, string helpers, measured benchmarks, and honest limitations."
+    />
+    <title>Piskra — Simple syntax. Native speed.</title>
+    <link rel="icon" href="assets/mark.svg?v=2" type="image/svg+xml" />
+    <link rel="stylesheet" href="styles.css?v=5" />
+    <script src="app.js?v=5" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <header class="site-header">
+      <div class="container nav">
+        <a class="brand" href="./" aria-label="Piskra home"
+          ><img src="assets/mark.svg?v=2" alt="" width="31" height="31" /><span
+            >piskra<span class="brand-dot">.</span></span
+          ></a
+        >
+        <nav class="nav-links" id="site-nav" aria-label="Main navigation">
+          <a href="#features" data-scroll-link>Features</a>
+          <a href="#benchmarks" data-scroll-link>Benchmarks</a>
+          <a href="#limits" data-scroll-link>Limits</a>
+          <a href="docs.html">Docs <span aria-hidden="true">↗</span></a>
+        </nav>
+        <div class="nav-actions">
+          <a
+            class="github-link"
+            href="https://github.com/ponksebti-cmd/piskra"
+            target="_blank"
+            rel="noreferrer"
+            aria-label="Piskra on GitHub"
+            ><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path
+                d="M12 .8a11.2 11.2 0 0 0-3.54 21.83c.56.1.77-.24.77-.54v-2.1c-3.14.68-3.8-1.34-3.8-1.34-.51-1.3-1.25-1.65-1.25-1.65-1.02-.7.08-.69.08-.69 1.13.08 1.72 1.16 1.72 1.16 1 1.71 2.62 1.22 3.26.93.1-.72.39-1.22.71-1.5-2.51-.29-5.15-1.26-5.15-5.6 0-1.24.44-2.25 1.16-3.05-.12-.29-.5-1.45.11-3.02 0 0 .95-.3 3.1 1.16a10.8 10.8 0 0 1 5.64 0c2.15-1.46 3.1-1.16 3.1-1.16.61 1.57.23 2.73.11 3.02.72.8 1.16 1.81 1.16 3.05 0 4.35-2.65 5.3-5.17 5.58.41.35.77 1.04.77 2.1v3.11c0 .3.2.65.78.54A11.2 11.2 0 0 0 12 .8Z"
+              /></svg
+          ></a>
+          <a class="button button-primary button-small" href="#quickstart"
+            >Get started <span aria-hidden="true">→</span></a
+          >
+          <button
+            class="menu-toggle"
+            id="menu-toggle"
+            aria-label="Open navigation"
+            aria-expanded="false"
+            aria-controls="site-nav"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              aria-hidden="true"
+            >
+              <path d="M4 7h16M4 12h16M4 17h16" />
+            </svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main id="main">
+      <section class="hero">
+        <div class="container">
+          <div class="hero-grid">
+            <div>
+              <div class="eyebrow eyebrow-pill">
+                <span class="status-dot"></span> v0.1.0 / native compiler
+              </div>
+              <h1>Simple syntax.<br /><span>Native speed.</span></h1>
+              <p class="hero-copy">
+                Piskra is a small, dynamically typed language compiled to native
+                code. It includes anonymous functions, arrow syntax, string
+                helpers and concurrency without an interpreter.
+              </p>
+              <div class="hero-actions">
+                <a class="button button-primary" href="#quickstart"
+                  >Try Piskra
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    aria-hidden="true"
+                  >
+                    <path d="M5 12h14m-6-6 6 6-6 6" /></svg
+                ></a>
+                <a class="button button-secondary" href="docs.html"
+                  >Read the docs <span aria-hidden="true">↗</span></a
+                >
+              </div>
+              <div class="hero-proof">
+                <span>Optimized release build</span>
+                <span>QBE native backend</span>
+                <span>No interpreter</span>
+              </div>
+              <p class="hero-disclosure">
+                <strong>Development note:</strong> Piskra is mostly
+                vibecoded—most of the code was generated with large language
+                models (LLMs).
+              </p>
+            </div>
+
+            <div class="code-window" aria-label="Piskra code examples">
+              <div class="window-chrome">
+                <span>piskra / examples</span
+                ><span class="window-label">native</span>
+              </div>
+              <div class="code-tabs" role="tablist" aria-label="Example files">
+                <button
+                  class="code-tab"
+                  role="tab"
+                  id="tab-hello"
+                  aria-selected="true"
+                  aria-controls="hero-panel"
+                  data-example="hello"
+                >
+                  hello.pis
+                </button>
+                <button
+                  class="code-tab"
+                  role="tab"
+                  id="tab-collections"
+                  aria-selected="false"
+                  aria-controls="hero-panel"
+                  data-example="collections"
+                  tabindex="-1"
+                >
+                  collections.pis
+                </button>
+                <button
+                  class="code-tab"
+                  role="tab"
+                  id="tab-tasks"
+                  aria-selected="false"
+                  aria-controls="hero-panel"
+                  data-example="tasks"
+                  tabindex="-1"
+                >
+                  tasks.pis
+                </button>
+                <button
+                  class="code-tab"
+                  role="tab"
+                  id="tab-functions"
+                  aria-selected="false"
+                  aria-controls="hero-panel"
+                  data-example="functions"
+                  tabindex="-1"
+                >
+                  arrows.pis
+                </button>
+                <button
+                  class="code-tab"
+                  role="tab"
+                  id="tab-strings"
+                  aria-selected="false"
+                  aria-controls="hero-panel"
+                  data-example="strings"
+                  tabindex="-1"
+                >
+                  strings.pis
+                </button>
+              </div>
+              <pre
+                class="code-body"
+                id="hero-panel"
+                data-code="piskra"
+                role="tabpanel"
+                aria-labelledby="tab-hello"
+                tabindex="0"
+              ><code id="hero-code">-- A simple greeting.
+function greet(name) {
+    return "Hello, " .. name .. "!"
+}
+
+names = ["Ada", "Linus", "you"]
+for name in names {
+    print(greet(name))
+}</code></pre>
+              <div class="code-footer">
+                <div class="code-output">
+                  <span class="code-output-label">OUTPUT</span
+                  ><span class="code-output-text" id="hero-output"
+                    >Hello, Ada! / Hello, Linus! / Hello, you!</span
+                  >
+                </div>
+                <button
+                  class="copy-button"
+                  data-copy="#hero-code"
+                  aria-label="Copy code"
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    aria-hidden="true"
+                  >
+                    <rect x="8" y="8" width="12" height="12" rx="2" />
+                    <path
+                      d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"
+                    /></svg
+                  ><span data-copy-label>Copy</span>
+                </button>
+              </div>
+            </div>
+          </div>
+          <div class="hero-bottom">
+            <span>Dynamic by default. Compiled ahead of time.</span>
+            <span>Explore the language ↓</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="features">
+        <div class="container">
+          <div class="section-head">
+            <div>
+              <span class="section-kicker">Why Piskra</span>
+              <h2>Simple by design.</h2>
+            </div>
+            <p class="section-intro">
+              A compact language with useful features built in. Start with a
+              script and keep the same model as the project grows.
+              <a class="inline-link" href="docs.html#fundamentals"
+                >Learn the fundamentals →</a
+              >
+            </p>
+          </div>
+          <div class="feature-grid">
+            <article class="feature-card">
+              <h3>Native compilation</h3>
+              <p>
+                QBE lowers Piskra to native machine code. There is no VM loop or
+                interpreter between your program and the CPU.
+              </p>
+            </article>
+            <article class="feature-card">
+              <h3>One dynamic language model</h3>
+              <p>
+                Rebind names, mix values in collections, and use runtime
+                reflection. Optional annotations check values without creating a
+                second language mode.
+              </p>
+            </article>
+            <article class="feature-card">
+              <h3>Anonymous functions &amp; cute arrows</h3>
+              <p>
+                Functions are values. Write <code>function(n) { ... }</code> or
+                the compact <code>n =&gt; n * 2</code>; pass them as callbacks,
+                return closures, and use defaults.
+                <a class="inline-link" href="docs.html#arrows"
+                  >Explore arrow syntax →</a
+                >
+              </p>
+            </article>
+            <article class="feature-card">
+              <h3>Native concurrency</h3>
+              <p>
+                Use <code>spawn</code>, <code>parallel</code> and
+                <code>await</code>, or declare async and thread functions when
+                the work calls for it.
+                <a class="inline-link" href="#concurrency"
+                  >Compare concurrency →</a
+                >
+              </p>
+            </article>
+            <article class="feature-card">
+              <h3>Strings &amp; built-in tools</h3>
+              <p>
+                Trim, split, join, replace and search strings; use collections,
+                maps, modules and native C/C++ imports.
+                <a class="inline-link" href="docs.html#strings"
+                  >Explore string helpers →</a
+                >
+              </p>
+            </article>
+            <article class="feature-card">
+              <h3>Optimized where it is safe</h3>
+              <p>
+                Proven integer paths stay unboxed; uncertain values keep normal
+                dynamic behavior. Reference counting and cycle collection handle
+                memory.
+              </p>
+            </article>
+          </div>
+          <div class="quickstart" id="quickstart">
+            <div class="quickstart-label">
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                aria-hidden="true"
+              >
+                <path d="m5 7 5 5-5 5m8 0h6" />
+              </svg>
+              <div>
+                <strong>Build and run the hello example.</strong
+                ><span
+                  >Requires a C compiler and a C++17 toolchain; first build
+                  downloads pinned QBE.</span
+                >
+              </div>
+            </div>
+            <div class="command">
+              <code id="quickstart-code"
+                >make release &amp;&amp; ./piskra run examples/hello.pis</code
+              ><button
+                class="copy-button"
+                data-copy="#quickstart-code"
+                aria-label="Copy command"
+              >
+                <span data-copy-label>Copy</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="benchmarks">
+        <div class="container">
+          <div class="section-head">
+            <div>
+              <span class="section-kicker">Benchmarks</span>
+              <h2>Performance, measured.</h2>
+            </div>
+            <p class="section-intro">
+              Fresh-process medians with matching outputs. Compare Piskra, C,
+              Python and Go (Golang); these are focused benchmarks, not a
+              general language ranking.
+            </p>
+          </div>
+
+          <div class="benchmark-overview">
+            <ul class="language-legend" aria-label="Language key">
+              <li class="language-piskra">
+                <img
+                  class="language-icon language-icon-piskra"
+                  src="assets/icon-piskra.svg"
+                  alt=""
+                  width="22"
+                  height="22"
+                /><span>Piskra</span>
+              </li>
+              <li class="language-c">
+                <img
+                  class="language-icon language-icon-c"
+                  src="assets/icon-c.svg"
+                  alt=""
+                  width="22"
+                  height="22"
+                /><span>C</span>
+              </li>
+              <li class="language-python">
+                <img
+                  class="language-icon language-icon-python"
+                  src="assets/icon-python.svg"
+                  alt=""
+                  width="22"
+                  height="22"
+                /><span>CPython</span>
+              </li>
+              <li class="language-go">
+                <img
+                  class="language-icon language-icon-go"
+                  src="assets/icon-go.svg"
+                  alt=""
+                  width="22"
+                  height="22"
+                /><span>Go</span>
+              </li>
+            </ul>
+            <p>Linux x86-64 · Python uses processes for concurrency.</p>
+          </div>
+
+          <div class="benchmark-grid">
+            <div class="benchmark-card micro-card" data-chart-group>
+              <div class="table-head">
+                <div>
+                  <h3 id="micro-chart-title">
+                    Microbenchmarks: four languages
+                  </h3>
+                  <p>
+                    Five sets of 7 fresh runs · compiled binaries · lower is
+                    better
+                  </p>
+                </div>
+                <span class="table-badge">Go 1.26.6</span>
+              </div>
+              <div
+                class="chart-controls"
+                role="group"
+                aria-label="Choose a microbenchmark"
+                hidden
+              >
+                <button
+                  type="button"
+                  data-chart-target="chart-scalar"
+                  aria-controls="chart-scalar"
+                  aria-pressed="true"
+                >
+                  Recurrence</button
+                ><button
+                  type="button"
+                  data-chart-target="chart-calls"
+                  aria-controls="chart-calls"
+                  aria-pressed="false"
+                >
+                  Calls</button
+                ><button
+                  type="button"
+                  data-chart-target="chart-list"
+                  aria-controls="chart-list"
+                  aria-pressed="false"
+                >
+                  List</button
+                ><button
+                  type="button"
+                  data-chart-target="chart-map"
+                  aria-controls="chart-map"
+                  aria-pressed="false"
+                >
+                  Map</button
+                ><button
+                  type="button"
+                  data-chart-target="chart-string"
+                  aria-controls="chart-string"
+                  aria-pressed="false"
+                >
+                  Strings
+                </button>
+              </div>
+              <p
+                class="sr-only"
+                id="micro-chart-status"
+                role="status"
+                aria-live="polite"
+              ></p>
+              <noscript
+                ><p class="table-note">
+                  The recurrence graph is shown below; open exact values to view
+                  all five workloads.
+                </p></noscript
+              >
+              <div class="micro-panels">
+                <figure
+                  class="chart-panel"
+                  id="chart-scalar"
+                  data-chart-panel="scalar"
+                  aria-labelledby="chart-scalar-title"
+                >
+                  <figcaption>
+                    <h4 id="chart-scalar-title">5M integer recurrence</h4>
+                    <span>Median wall time · lower is better</span>
+                  </figcaption>
+                  <div class="chart-plot" data-chart-max="700">
+                    <div
+                      class="chart-rows"
+                      role="list"
+                      aria-label="Median elapsed time by language"
+                    >
+                      <div class="chart-grid" aria-hidden="true">
+                        <i></i><i></i><i></i><i></i><i></i>
+                      </div>
+                      <div
+                        class="chart-row language-piskra"
+                        role="listitem"
+                        data-language="Piskra"
+                        data-value="17.685"
+                      >
+                        <span class="chart-language"
+                          ><img
+                            class="language-icon language-icon-piskra"
+                            src="assets/icon-piskra.svg"
+                            alt=""
+                            width="22"
+                            height="22"
+                          /><span>Piskra</span></span
+                        >
+                        <span class="chart-track" aria-hidden="true"
+                          ><span class="chart-bar" style="--bar: 2.53%"></span
+                        ></span>
+                        <span class="chart-value">17.69 <span>ms</span></span>
+                      </div>
+                      <div
+                        class="chart-row language-c"
+                        role="listitem"
+                        data-language="C"
+                        data-value="17.388"
+                      >
+                        <span class="chart-language"
+                          ><img
+                            class="language-icon language-icon-c"
+                            src="assets/icon-c.svg"
+                            alt=""
+                            width="22"
+                            height="22"
+                          /><span>C</span></span
+                        >
+                        <span class="chart-track" aria-hidden="true"
+                          ><span class="chart-bar" style="--bar: 2.48%"></span
+                        ></span>
+                        <span class="chart-value">17.39 <span>ms</span></span>
+                      </div>
+                      <div
+                        class="chart-row language-python"
+                        role="listitem"
+                        data-language="CPython"
+                        data-value="677.235"
+                      >
+                        <span class="chart-language"
+                          ><img
+                            class="language-icon language-icon-python"
+                            src="assets/icon-python.svg"
+                            alt=""
+                            width="22"
+                            height="22"
+                          /><span>CPython</span></span
+                        >
+                        <span class="chart-track" aria-hidden="true"
+                          ><span class="chart-bar" style="--bar: 96.75%"></span
+                        ></span>
+                        <span class="chart-value">677.23 <span>ms</span></span>
+                      </div>
+                      <div
+                        class="chart-row language-go"
+                        role="listitem"
+                        data-language="Go"
+                        data-value="20.051"
+                      >
+                        <span class="chart-language"
+                          ><img
+                            class="language-icon language-icon-go"
+                            src="assets/icon-go.svg"
+                            alt=""
+                            width="22"
+                            height="22"
+                          /><span>Go</span></span
+                        >
+                        <span class="chart-track" aria-hidden="true"
+                          ><span class="chart-bar" style="--bar: 2.86%"></span
+                        ></span>
+                        <span class="chart-value">20.05 <span>ms</span></span>
+                      </div>
+                    </div>
+                    <div class="chart-axis" aria-hidden="true">
+                      <span></span
+                      ><span class="chart-axis-ticks"
+                        ><span>0</span><span>350</span><span>700</span></span
+                      ><span>ms</span>
+                    </div>
+                  </div>
+                </figure>
+                <figure
+                  class="chart-panel"
+                  id="chart-calls"
+                  data-chart-panel="calls"
+                  aria-labelledby="chart-calls-title"
+                  hidden
+                >
+                  <figcaption>
+                    <h4 id="chart-calls-title">300K calls + arithmetic</h4>
+                    <span>Median wall time · lower is better</span>
+                  </figcaption>
+                  <div class="chart-plot" data-chart-max="50">
+                    <div
+                      class="chart-rows"
+                      role="list"
+                      aria-label="Median elapsed time by language"
+                    >
+                      <div class="chart-grid" aria-hidden="true">
+                        <i></i><i></i><i></i><i></i><i></i>
+                      </div>
+                      <div
+                        class="chart-row language-piskra"
+                        role="listitem"
+                        data-language="Piskra"
+                        data-value="2.032"
+                      >
+                        <span class="chart-language"
+                          ><img
+                            class="language-icon language-icon-piskra"
+                            src="assets/icon-piskra.svg"
+                            alt=""
+                            width="22"
+                            height="22"
+                          /><span>Piskra</span></span
+                        >
+                        <span class="chart-track" aria-hidden="true"
+                          ><span class="chart-bar" style="--bar: 4.06%"></span
+                        ></span>
+                        <span class="chart-value">2.03 <span>ms</span></span>
+                      </div>
+                      <div
+                        class="chart-row language-c"
+                        role="listitem"
+                        data-language="C"
+                        data-value="1.522"
+                      >
+                        <span class="chart-language"
+                          ><img
+                            class="language-icon language-icon-c"
+                            src="assets/icon-c.svg"
+                            alt=""
+                            width="22"
+                            height="22"
+                          /><span>C</span></span
+                        >
+                        <span class="chart-track" aria-hidden="true"
+                          ><span class="chart-bar" style="--bar: 3.04%"></span
+                        ></span>
+                        <span class="chart-value">1.52 <span>ms</span></span>
+                      </div>
+                      <div
+                        class="chart-row language-python"
+                        role="listitem"
+                        data-language="CPython"
+                        data-value="43.746"
+                      >
+                        <span class="chart-language"
+                          ><img
+                            class="language-icon language-icon-python"
+                            src="assets/icon-python.svg"
+                            alt=""
+                            width="22"
+                            height="22"
+                          /><span>CPython</span></span
+                        >
+                        <span class="chart-track" aria-hidden="true"
+                          ><span class="chart-bar" style="--bar: 87.49%"></span
+                        ></span>
+                        <span class="chart-value">43.75 <span>ms</span></span>
+                      </div>
+                      <div
+                        class="chart-row language-go"
+                        role="listitem"
+                        data-language="Go"
+                        data-value="2.105"
+                      >
+                        <span class="chart-language"
+                          ><img
+                            class="language-icon language-icon-go"
+                            src="assets/icon-go.svg"
+                            alt=""
+                            width="22"
+                            height="22"
+                          /><span>Go</span></span
+                        >
+                        <span class="chart-track" aria-hidden="true"
+                          ><span class="chart-bar" style="--bar: 4.21%"></span
+                        ></span>
+                        <span class="chart-value">2.10 <span>ms</span></span>
+                      </div>
+                    </div>
+                    <div class="chart-axis" aria-hidden="true">
+                      <span></span
+                      ><span class="chart-axis-ticks"
+                        ><span>0</span><span>25</span><span>50</span></span
+                      ><span>ms</span>
+                    </div>
+                  </div>
+                </figure>
+                <figure
+                  class="chart-panel"
+                  id="chart-list"
+                  data-chart-panel="list"
+                  aria-labelledby="chart-list-title"
+                  hidden
+                >
+                  <figcaption>
+                    <h4 id="chart-list-title">60K integer list</h4>
+                    <span>Median wall time · lower is better</span>
+                  </figcaption>
+                  <div class="chart-plot" data-chart-max="16">
+                    <div
+                      class="chart-rows"
+                      role="list"
+                      aria-label="Median elapsed time by language"
+                    >
+                      <div class="chart-grid" aria-hidden="true">
+                        <i></i><i></i><i></i><i></i><i></i>
+                      </div>
+                      <div
+                        class="chart-row language-piskra"
+                        role="listitem"
+                        data-language="Piskra"
+                        data-value="2.234"
+                      >
+                        <span class="chart-language"
+                          ><img
+                            class="language-icon language-icon-piskra"
+                            src="assets/icon-piskra.svg"
+                            alt=""
+                            width="22"
+                            height="22"
+                          /><span>Piskra</span></span
+                        >
+                        <span class="chart-track" aria-hidden="true"
+                          ><span class="chart-bar" style="--bar: 13.96%"></span
+                        ></span>
+                        <span class="chart-value">2.23 <span>ms</span></span>
+                      </div>
+                      <div
+                        class="chart-row language-c"
+                        role="listitem"
+                        data-language="C"
+                        data-value="1.359"
+                      >
+                        <span class="chart-language"
+                          ><img
+                            class="language-icon language-icon-c"
+                            src="assets/icon-c.svg"
+                            alt=""
+                            width="22"
+                            height="22"
+                          /><span>C</span></span
+                        >
+                        <span class="chart-track" aria-hidden="true"
+                          ><span class="chart-bar" style="--bar: 8.49%"></span
+                        ></span>
+                        <span class="chart-value">1.36 <span>ms</span></span>
+                      </div>
+                      <div
+                        class="chart-row language-python"
+                        role="listitem"
+                        data-language="CPython"
+                        data-value="15.645"
+                      >
+                        <span class="chart-language"
+                          ><img
+                            class="language-icon language-icon-python"
+                            src="assets/icon-python.svg"
+                            alt=""
+                            width="22"
+                            height="22"
+                          /><span>CPython</span></span
+                        >
+                        <span class="chart-track" aria-hidden="true"
+                          ><span class="chart-bar" style="--bar: 97.78%"></span
+                        ></span>
+                        <span class="chart-value">15.65 <span>ms</span></span>
+                      </div>
+                      <div
+                        class="chart-row language-go"
+                        role="listitem"
+                        data-language="Go"
+                        data-value="2.716"
+                      >
+                        <span class="chart-language"
+                          ><img
+                            class="language-icon language-icon-go"
+                            src="assets/icon-go.svg"
+                            alt=""
+                            width="22"
+                            height="22"
+                          /><span>Go</span></span
+                        >
+                        <span class="chart-track" aria-hidden="true"
+                          ><span class="chart-bar" style="--bar: 16.98%"></span
+                        ></span>
+                        <span class="chart-value">2.72 <span>ms</span></span>
+                      </div>
+                    </div>
+                    <div class="chart-axis" aria-hidden="true">
+                      <span></span
+                      ><span class="chart-axis-ticks"
+                        ><span>0</span><span>8</span><span>16</span></span
+                      ><span>ms</span>
+                    </div>
+                  </div>
+                </figure>
+                <figure
+                  class="chart-panel"
+                  id="chart-map"
+                  data-chart-panel="map"
+                  aria-labelledby="chart-map-title"
+                  hidden
+                >
+                  <figcaption>
+                    <h4 id="chart-map-title">500K map reads</h4>
+                    <span>Median wall time · lower is better</span>
+                  </figcaption>
+                  <div class="chart-plot" data-chart-max="50">
+                    <div
+                      class="chart-rows"
+                      role="list"
+                      aria-label="Median elapsed time by language"
+                    >
+                      <div class="chart-grid" aria-hidden="true">
+                        <i></i><i></i><i></i><i></i><i></i>
+                      </div>
+                      <div
+                        class="chart-row language-piskra"
+                        role="listitem"
+                        data-language="Piskra"
+                        data-value="1.732"
+                      >
+                        <span class="chart-language"
+                          ><img
+                            class="language-icon language-icon-piskra"
+                            src="assets/icon-piskra.svg"
+                            alt=""
+                            width="22"
+                            height="22"
+                          /><span>Piskra</span></span
+                        >
+                        <span class="chart-track" aria-hidden="true"
+                          ><span class="chart-bar" style="--bar: 3.46%"></span
+                        ></span>
+                        <span class="chart-value">1.73 <span>ms</span></span>
+                      </div>
+                      <div
+                        class="chart-row language-c"
+                        role="listitem"
+                        data-language="C"
+                        data-value="1.179"
+                      >
+                        <span class="chart-language"
+                          ><img
+                            class="language-icon language-icon-c"
+                            src="assets/icon-c.svg"
+                            alt=""
+                            width="22"
+                            height="22"
+                          /><span>C</span></span
+                        >
+                        <span class="chart-track" aria-hidden="true"
+                          ><span class="chart-bar" style="--bar: 2.36%"></span
+                        ></span>
+                        <span class="chart-value">1.18 <span>ms</span></span>
+                      </div>
+                      <div
+                        class="chart-row language-python"
+                        role="listitem"
+                        data-language="CPython"
+                        data-value="47.676"
+                      >
+                        <span class="chart-language"
+                          ><img
+                            class="language-icon language-icon-python"
+                            src="assets/icon-python.svg"
+                            alt=""
+                            width="22"
+                            height="22"
+                          /><span>CPython</span></span
+                        >
+                        <span class="chart-track" aria-hidden="true"
+                          ><span class="chart-bar" style="--bar: 95.35%"></span
+                        ></span>
+                        <span class="chart-value">47.68 <span>ms</span></span>
+                      </div>
+                      <div
+                        class="chart-row language-go"
+                        role="listitem"
+                        data-language="Go"
+                        data-value="5.713"
+                      >
+                        <span class="chart-language"
+                          ><img
+                            class="language-icon language-icon-go"
+                            src="assets/icon-go.svg"
+                            alt=""
+                            width="22"
+                            height="22"
+                          /><span>Go</span></span
+                        >
+                        <span class="chart-track" aria-hidden="true"
+                          ><span class="chart-bar" style="--bar: 11.43%"></span
+                        ></span>
+                        <span class="chart-value">5.71 <span>ms</span></span>
+                      </div>
+                    </div>
+                    <div class="chart-axis" aria-hidden="true">
+                      <span></span
+                      ><span class="chart-axis-ticks"
+                        ><span>0</span><span>25</span><span>50</span></span
+                      ><span>ms</span>
+                    </div>
+                  </div>
+                </figure>
+                <figure
+                  class="chart-panel"
+                  id="chart-string"
+                  data-chart-panel="string"
+                  aria-labelledby="chart-string-title"
+                  hidden
+                >
+                  <figcaption>
+                    <h4 id="chart-string-title">6K string appends</h4>
+                    <span>Median wall time · lower is better</span>
+                  </figcaption>
+                  <div class="chart-plot" data-chart-max="14">
+                    <div
+                      class="chart-rows"
+                      role="list"
+                      aria-label="Median elapsed time by language"
+                    >
+                      <div class="chart-grid" aria-hidden="true">
+                        <i></i><i></i><i></i><i></i><i></i>
+                      </div>
+                      <div
+                        class="chart-row language-piskra"
+                        role="listitem"
+                        data-language="Piskra"
+                        data-value="1.641"
+                      >
+                        <span class="chart-language"
+                          ><img
+                            class="language-icon language-icon-piskra"
+                            src="assets/icon-piskra.svg"
+                            alt=""
+                            width="22"
+                            height="22"
+                          /><span>Piskra</span></span
+                        >
+                        <span class="chart-track" aria-hidden="true"
+                          ><span class="chart-bar" style="--bar: 11.72%"></span
+                        ></span>
+                        <span class="chart-value">1.64 <span>ms</span></span>
+                      </div>
+                      <div
+                        class="chart-row language-c"
+                        role="listitem"
+                        data-language="C"
+                        data-value="1.203"
+                      >
+                        <span class="chart-language"
+                          ><img
+                            class="language-icon language-icon-c"
+                            src="assets/icon-c.svg"
+                            alt=""
+                            width="22"
+                            height="22"
+                          /><span>C</span></span
+                        >
+                        <span class="chart-track" aria-hidden="true"
+                          ><span class="chart-bar" style="--bar: 8.59%"></span
+                        ></span>
+                        <span class="chart-value">1.20 <span>ms</span></span>
+                      </div>
+                      <div
+                        class="chart-row language-python"
+                        role="listitem"
+                        data-language="CPython"
+                        data-value="12.205"
+                      >
+                        <span class="chart-language"
+                          ><img
+                            class="language-icon language-icon-python"
+                            src="assets/icon-python.svg"
+                            alt=""
+                            width="22"
+                            height="22"
+                          /><span>CPython</span></span
+                        >
+                        <span class="chart-track" aria-hidden="true"
+                          ><span class="chart-bar" style="--bar: 87.18%"></span
+                        ></span>
+                        <span class="chart-value">12.21 <span>ms</span></span>
+                      </div>
+                      <div
+                        class="chart-row language-go"
+                        role="listitem"
+                        data-language="Go"
+                        data-value="8.021"
+                      >
+                        <span class="chart-language"
+                          ><img
+                            class="language-icon language-icon-go"
+                            src="assets/icon-go.svg"
+                            alt=""
+                            width="22"
+                            height="22"
+                          /><span>Go</span></span
+                        >
+                        <span class="chart-track" aria-hidden="true"
+                          ><span class="chart-bar" style="--bar: 57.3%"></span
+                        ></span>
+                        <span class="chart-value">8.02 <span>ms</span></span>
+                      </div>
+                    </div>
+                    <div class="chart-axis" aria-hidden="true">
+                      <span></span
+                      ><span class="chart-axis-ticks"
+                        ><span>0</span><span>7</span><span>14</span></span
+                      ><span>ms</span>
+                    </div>
+                  </div>
+                </figure>
+              </div>
+              <div class="table-note chart-note">
+                Each graph uses its own linear scale starting at zero.
+                Compilation is excluded; process startup and output are
+                included. C uses <code>-O2</code> (Debian 12.2); Python is
+                CPython 3.11.2. The C map baseline is a minimal one-entry
+                lookup, not a general hash map; C’s string baseline uses a
+                mutable buffer.
+              </div>
+              <details class="benchmark-data">
+                <summary>
+                  <span
+                    >Exact microbenchmark values
+                    <small>5 workloads · 4 languages</small></span
+                  >
+                </summary>
+                <div class="table-scroll">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th scope="col">Workload</th>
+                        <th scope="col">Piskra</th>
+                        <th scope="col">C -O2</th>
+                        <th scope="col">CPython</th>
+                        <th scope="col">Go</th>
+                        <th scope="col">Piskra vs Python</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <th scope="row">5M integer recurrence</th>
+                        <td class="piskra">17.685 ms</td>
+                        <td>17.388 ms</td>
+                        <td>677.235 ms</td>
+                        <td>20.051 ms</td>
+                        <td>38.3× faster</td>
+                      </tr>
+                      <tr>
+                        <th scope="row">300K calls + arithmetic</th>
+                        <td class="piskra">2.032 ms</td>
+                        <td>1.522 ms</td>
+                        <td>43.746 ms</td>
+                        <td>2.105 ms</td>
+                        <td>21.5× faster</td>
+                      </tr>
+                      <tr>
+                        <th scope="row">60K integer list</th>
+                        <td class="piskra">2.234 ms</td>
+                        <td>1.359 ms</td>
+                        <td>15.645 ms</td>
+                        <td>2.716 ms</td>
+                        <td>7.0× faster</td>
+                      </tr>
+                      <tr>
+                        <th scope="row">500K map reads</th>
+                        <td class="piskra">1.732 ms</td>
+                        <td>1.179 ms</td>
+                        <td>47.676 ms</td>
+                        <td>5.713 ms</td>
+                        <td>27.5× faster</td>
+                      </tr>
+                      <tr>
+                        <th scope="row">6K string appends</th>
+                        <td class="piskra">1.641 ms</td>
+                        <td>1.203 ms</td>
+                        <td>12.205 ms</td>
+                        <td>8.021 ms</td>
+                        <td>7.4× faster</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </details>
+            </div>
+
+            <aside
+              class="benchmark-aside"
+              aria-label="Scalar recurrence highlights"
+            >
+              <article class="benchmark-stat">
+                <span class="stat-label"
+                  >Scalar recurrence: Piskra / C time</span
+                ><strong class="stat-value">1.02×</strong>
+                <p>
+                  Piskra takes 1.02× C’s time (17.69 vs 17.39 ms). Native
+                  arithmetic stays close when the compiler can prove the path.
+                </p>
+              </article>
+              <article class="benchmark-stat">
+                <span class="stat-label">Scalar recurrence vs CPython</span
+                ><strong class="stat-value">38.3×</strong>
+                <p>
+                  Piskra ran 38.3× faster than CPython with the same output and
+                  fresh processes. This is a scalar path, not a claim about all
+                  Python workloads.
+                </p>
+              </article>
+              <article class="benchmark-stat">
+                <span class="stat-label">Scalar recurrence vs Go</span
+                ><strong class="stat-value">1.13×</strong>
+                <p>
+                  Go took 1.13× Piskra’s time (20.05 vs 17.69 ms). Select the
+                  other workloads to see where that relationship changes.
+                </p>
+              </article>
+            </aside>
+          </div>
+
+          <div class="benchmark-card concurrency-card" id="concurrency">
+            <div class="table-head">
+              <div>
+                <h3>Concurrency: four independent jobs</h3>
+                <p>
+                  Piskra native tasks vs C pthreads vs Go goroutines vs CPython
+                  processes
+                </p>
+              </div>
+              <span class="table-badge">2 CPUs · 5×7 runs</span>
+            </div>
+            <div class="concurrency-grid">
+              <figure
+                class="concurrency-chart language-piskra"
+                aria-labelledby="concurrency-piskra-title"
+              >
+                <figcaption>
+                  <div class="concurrency-language">
+                    <img
+                      class="language-icon language-icon-piskra"
+                      src="assets/icon-piskra.svg"
+                      alt=""
+                      width="22"
+                      height="22"
+                    />
+                    <div>
+                      <h4 id="concurrency-piskra-title">Piskra</h4>
+                      <span>Native tasks</span>
+                    </div>
+                  </div>
+                  <strong class="concurrency-speedup"
+                    >2.04×<small>serial / parallel</small></strong
+                  >
+                </figcaption>
+                <div class="chart-plot" data-chart-max="50">
+                  <div
+                    class="chart-rows"
+                    role="list"
+                    aria-label="Serial and parallel median wall time"
+                  >
+                    <div class="chart-grid" aria-hidden="true">
+                      <i></i><i></i><i></i><i></i><i></i>
+                    </div>
+                    <div
+                      class="chart-row concurrency-row-serial"
+                      role="listitem"
+                      data-language="Piskra serial"
+                      data-value="44.301"
+                    >
+                      <span class="chart-language"><span>Serial</span></span
+                      ><span class="chart-track" aria-hidden="true"
+                        ><span
+                          class="chart-bar"
+                          style="--bar: 88.6%"
+                        ></span></span
+                      ><span class="chart-value">44.30 <span>ms</span></span>
+                    </div>
+                    <div
+                      class="chart-row concurrency-row-parallel"
+                      role="listitem"
+                      data-language="Piskra parallel"
+                      data-value="21.664"
+                    >
+                      <span class="chart-language"><span>Parallel</span></span
+                      ><span class="chart-track" aria-hidden="true"
+                        ><span
+                          class="chart-bar"
+                          style="--bar: 43.33%"
+                        ></span></span
+                      ><span class="chart-value">21.66 <span>ms</span></span>
+                    </div>
+                  </div>
+                  <div class="chart-axis" aria-hidden="true">
+                    <span></span
+                    ><span class="chart-axis-ticks"
+                      ><span>0</span><span>25</span><span>50</span></span
+                    ><span>ms</span>
+                  </div>
+                </div>
+              </figure>
+              <figure
+                class="concurrency-chart language-c"
+                aria-labelledby="concurrency-c-title"
+              >
+                <figcaption>
+                  <div class="concurrency-language">
+                    <img
+                      class="language-icon language-icon-c"
+                      src="assets/icon-c.svg"
+                      alt=""
+                      width="22"
+                      height="22"
+                    />
+                    <div>
+                      <h4 id="concurrency-c-title">C</h4>
+                      <span>pthreads</span>
+                    </div>
+                  </div>
+                  <strong class="concurrency-speedup"
+                    >1.49×<small>serial / parallel</small></strong
+                  >
+                </figcaption>
+                <div class="chart-plot" data-chart-max="30">
+                  <div
+                    class="chart-rows"
+                    role="list"
+                    aria-label="Serial and parallel median wall time"
+                  >
+                    <div class="chart-grid" aria-hidden="true">
+                      <i></i><i></i><i></i><i></i><i></i>
+                    </div>
+                    <div
+                      class="chart-row concurrency-row-serial"
+                      role="listitem"
+                      data-language="C serial"
+                      data-value="26.565"
+                    >
+                      <span class="chart-language"><span>Serial</span></span
+                      ><span class="chart-track" aria-hidden="true"
+                        ><span
+                          class="chart-bar"
+                          style="--bar: 88.55%"
+                        ></span></span
+                      ><span class="chart-value">26.56 <span>ms</span></span>
+                    </div>
+                    <div
+                      class="chart-row concurrency-row-parallel"
+                      role="listitem"
+                      data-language="C pthreads"
+                      data-value="17.829"
+                    >
+                      <span class="chart-language"><span>Parallel</span></span
+                      ><span class="chart-track" aria-hidden="true"
+                        ><span
+                          class="chart-bar"
+                          style="--bar: 59.43%"
+                        ></span></span
+                      ><span class="chart-value">17.83 <span>ms</span></span>
+                    </div>
+                  </div>
+                  <div class="chart-axis" aria-hidden="true">
+                    <span></span
+                    ><span class="chart-axis-ticks"
+                      ><span>0</span><span>15</span><span>30</span></span
+                    ><span>ms</span>
+                  </div>
+                </div>
+              </figure>
+              <figure
+                class="concurrency-chart language-go"
+                aria-labelledby="concurrency-go-title"
+              >
+                <figcaption>
+                  <div class="concurrency-language">
+                    <img
+                      class="language-icon language-icon-go"
+                      src="assets/icon-go.svg"
+                      alt=""
+                      width="22"
+                      height="22"
+                    />
+                    <div>
+                      <h4 id="concurrency-go-title">Go</h4>
+                      <span>goroutines</span>
+                    </div>
+                  </div>
+                  <strong class="concurrency-speedup"
+                    >1.71×<small>serial / parallel</small></strong
+                  >
+                </figcaption>
+                <div class="chart-plot" data-chart-max="35">
+                  <div
+                    class="chart-rows"
+                    role="list"
+                    aria-label="Serial and parallel median wall time"
+                  >
+                    <div class="chart-grid" aria-hidden="true">
+                      <i></i><i></i><i></i><i></i><i></i>
+                    </div>
+                    <div
+                      class="chart-row concurrency-row-serial"
+                      role="listitem"
+                      data-language="Go serial"
+                      data-value="31.570"
+                    >
+                      <span class="chart-language"><span>Serial</span></span
+                      ><span class="chart-track" aria-hidden="true"
+                        ><span
+                          class="chart-bar"
+                          style="--bar: 90.2%"
+                        ></span></span
+                      ><span class="chart-value">31.57 <span>ms</span></span>
+                    </div>
+                    <div
+                      class="chart-row concurrency-row-parallel"
+                      role="listitem"
+                      data-language="Go goroutines"
+                      data-value="18.414"
+                    >
+                      <span class="chart-language"><span>Parallel</span></span
+                      ><span class="chart-track" aria-hidden="true"
+                        ><span
+                          class="chart-bar"
+                          style="--bar: 52.61%"
+                        ></span></span
+                      ><span class="chart-value">18.41 <span>ms</span></span>
+                    </div>
+                  </div>
+                  <div class="chart-axis" aria-hidden="true">
+                    <span></span
+                    ><span class="chart-axis-ticks"
+                      ><span>0</span><span>17.5</span><span>35</span></span
+                    ><span>ms</span>
+                  </div>
+                </div>
+              </figure>
+              <figure
+                class="concurrency-chart language-python"
+                aria-labelledby="concurrency-python-title"
+              >
+                <figcaption>
+                  <div class="concurrency-language">
+                    <img
+                      class="language-icon language-icon-python"
+                      src="assets/icon-python.svg"
+                      alt=""
+                      width="22"
+                      height="22"
+                    />
+                    <div>
+                      <h4 id="concurrency-python-title">CPython</h4>
+                      <span>processes, not threads</span>
+                    </div>
+                  </div>
+                  <strong class="concurrency-speedup"
+                    >1.73×<small>serial / parallel</small></strong
+                  >
+                </figcaption>
+                <div class="chart-plot" data-chart-max="600">
+                  <div
+                    class="chart-rows"
+                    role="list"
+                    aria-label="Serial and parallel median wall time"
+                  >
+                    <div class="chart-grid" aria-hidden="true">
+                      <i></i><i></i><i></i><i></i><i></i>
+                    </div>
+                    <div
+                      class="chart-row concurrency-row-serial"
+                      role="listitem"
+                      data-language="CPython serial"
+                      data-value="591.055"
+                    >
+                      <span class="chart-language"><span>Serial</span></span
+                      ><span class="chart-track" aria-hidden="true"
+                        ><span
+                          class="chart-bar"
+                          style="--bar: 98.51%"
+                        ></span></span
+                      ><span class="chart-value">591.06 <span>ms</span></span>
+                    </div>
+                    <div
+                      class="chart-row concurrency-row-parallel"
+                      role="listitem"
+                      data-language="CPython processes"
+                      data-value="341.960"
+                    >
+                      <span class="chart-language"><span>Parallel</span></span
+                      ><span class="chart-track" aria-hidden="true"
+                        ><span
+                          class="chart-bar"
+                          style="--bar: 56.99%"
+                        ></span></span
+                      ><span class="chart-value">341.96 <span>ms</span></span>
+                    </div>
+                  </div>
+                  <div class="chart-axis" aria-hidden="true">
+                    <span></span
+                    ><span class="chart-axis-ticks"
+                      ><span>0</span><span>300</span><span>600</span></span
+                    ><span>ms</span>
+                  </div>
+                </div>
+              </figure>
+            </div>
+            <div class="table-note chart-note">
+              Each job runs 2,000,001 iterations; all outputs matched
+              <code>95832042</code>. Each panel uses its own linear scale:
+              outline = serial, solid = parallel. Python uses processes (fork on
+              Linux), not GIL-bound threads. Process startup and worker creation
+              are included; compilation is excluded.
+            </div>
+            <details class="benchmark-data">
+              <summary>
+                <span
+                  >Exact concurrency values
+                  <small>4 languages · serial and parallel</small></span
+                >
+              </summary>
+              <div class="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">Language</th>
+                      <th scope="col">Serial</th>
+                      <th scope="col">Parallel</th>
+                      <th scope="col">Serial / parallel</th>
+                      <th scope="col">Parallel model</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <th scope="row">Piskra</th>
+                      <td>44.301 ms</td>
+                      <td class="parallel">21.664 ms</td>
+                      <td>2.04×</td>
+                      <td>Native tasks</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">C</th>
+                      <td>26.565 ms</td>
+                      <td class="parallel">17.829 ms</td>
+                      <td>1.49×</td>
+                      <td>pthreads</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Go</th>
+                      <td>31.570 ms</td>
+                      <td class="parallel">18.414 ms</td>
+                      <td>1.71×</td>
+                      <td>goroutines</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">CPython</th>
+                      <td>591.055 ms</td>
+                      <td class="parallel">341.960 ms</td>
+                      <td>1.73×</td>
+                      <td>processes, not threads</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          </div>
+
+          <div class="benchmark-card application-card">
+            <div class="table-head">
+              <div>
+                <h3>Application-shaped projects</h3>
+                <p>
+                  Piskra vs C vs Go · 11 fresh runs · Python is not part of this
+                  harness
+                </p>
+              </div>
+              <span class="table-badge">C -O3 / Go 1.26.6</span>
+            </div>
+            <div class="application-charts">
+              <figure
+                class="application-chart"
+                aria-labelledby="project-telemetry-title"
+              >
+                <figcaption>
+                  <h4 id="project-telemetry-title">Telemetry aggregation</h4>
+                  <span>Median wall time · lower is better</span>
+                </figcaption>
+                <div class="chart-plot" data-chart-max="30">
+                  <div
+                    class="chart-rows"
+                    role="list"
+                    aria-label="Median elapsed time by language"
+                  >
+                    <div class="chart-grid" aria-hidden="true">
+                      <i></i><i></i><i></i><i></i><i></i>
+                    </div>
+                    <div
+                      class="chart-row language-piskra"
+                      role="listitem"
+                      data-language="Piskra"
+                      data-value="24.710"
+                    >
+                      <span class="chart-language"
+                        ><img
+                          class="language-icon language-icon-piskra"
+                          src="assets/icon-piskra.svg"
+                          alt=""
+                          width="22"
+                          height="22"
+                        /><span>Piskra</span></span
+                      >
+                      <span class="chart-track" aria-hidden="true"
+                        ><span class="chart-bar" style="--bar: 82.37%"></span
+                      ></span>
+                      <span class="chart-value">24.71 <span>ms</span></span>
+                    </div>
+                    <div
+                      class="chart-row language-c"
+                      role="listitem"
+                      data-language="C"
+                      data-value="6.330"
+                    >
+                      <span class="chart-language"
+                        ><img
+                          class="language-icon language-icon-c"
+                          src="assets/icon-c.svg"
+                          alt=""
+                          width="22"
+                          height="22"
+                        /><span>C</span></span
+                      >
+                      <span class="chart-track" aria-hidden="true"
+                        ><span class="chart-bar" style="--bar: 21.1%"></span
+                      ></span>
+                      <span class="chart-value">6.33 <span>ms</span></span>
+                    </div>
+                    <div
+                      class="chart-row language-go"
+                      role="listitem"
+                      data-language="Go"
+                      data-value="10.431"
+                    >
+                      <span class="chart-language"
+                        ><img
+                          class="language-icon language-icon-go"
+                          src="assets/icon-go.svg"
+                          alt=""
+                          width="22"
+                          height="22"
+                        /><span>Go</span></span
+                      >
+                      <span class="chart-track" aria-hidden="true"
+                        ><span class="chart-bar" style="--bar: 34.77%"></span
+                      ></span>
+                      <span class="chart-value">10.43 <span>ms</span></span>
+                    </div>
+                  </div>
+                  <div class="chart-axis" aria-hidden="true">
+                    <span></span
+                    ><span class="chart-axis-ticks"
+                      ><span>0</span><span>15</span><span>30</span></span
+                    ><span>ms</span>
+                  </div>
+                </div>
+              </figure>
+              <figure
+                class="application-chart"
+                aria-labelledby="project-sieve-title"
+              >
+                <figcaption>
+                  <h4 id="project-sieve-title">Prime sieve to 120,000</h4>
+                  <span>Median wall time · lower is better</span>
+                </figcaption>
+                <div class="chart-plot" data-chart-max="6">
+                  <div
+                    class="chart-rows"
+                    role="list"
+                    aria-label="Median elapsed time by language"
+                  >
+                    <div class="chart-grid" aria-hidden="true">
+                      <i></i><i></i><i></i><i></i><i></i>
+                    </div>
+                    <div
+                      class="chart-row language-piskra"
+                      role="listitem"
+                      data-language="Piskra"
+                      data-value="5.683"
+                    >
+                      <span class="chart-language"
+                        ><img
+                          class="language-icon language-icon-piskra"
+                          src="assets/icon-piskra.svg"
+                          alt=""
+                          width="22"
+                          height="22"
+                        /><span>Piskra</span></span
+                      >
+                      <span class="chart-track" aria-hidden="true"
+                        ><span class="chart-bar" style="--bar: 94.71%"></span
+                      ></span>
+                      <span class="chart-value">5.68 <span>ms</span></span>
+                    </div>
+                    <div
+                      class="chart-row language-c"
+                      role="listitem"
+                      data-language="C"
+                      data-value="2.672"
+                    >
+                      <span class="chart-language"
+                        ><img
+                          class="language-icon language-icon-c"
+                          src="assets/icon-c.svg"
+                          alt=""
+                          width="22"
+                          height="22"
+                        /><span>C</span></span
+                      >
+                      <span class="chart-track" aria-hidden="true"
+                        ><span class="chart-bar" style="--bar: 44.54%"></span
+                      ></span>
+                      <span class="chart-value">2.67 <span>ms</span></span>
+                    </div>
+                    <div
+                      class="chart-row language-go"
+                      role="listitem"
+                      data-language="Go"
+                      data-value="2.693"
+                    >
+                      <span class="chart-language"
+                        ><img
+                          class="language-icon language-icon-go"
+                          src="assets/icon-go.svg"
+                          alt=""
+                          width="22"
+                          height="22"
+                        /><span>Go</span></span
+                      >
+                      <span class="chart-track" aria-hidden="true"
+                        ><span class="chart-bar" style="--bar: 44.89%"></span
+                      ></span>
+                      <span class="chart-value">2.69 <span>ms</span></span>
+                    </div>
+                  </div>
+                  <div class="chart-axis" aria-hidden="true">
+                    <span></span
+                    ><span class="chart-axis-ticks"
+                      ><span>0</span><span>3</span><span>6</span></span
+                    ><span>ms</span>
+                  </div>
+                </div>
+              </figure>
+              <figure
+                class="application-chart"
+                aria-labelledby="project-json-title"
+              >
+                <figcaption>
+                  <h4 id="project-json-title">JSON analytics · 12,000 rows</h4>
+                  <span>Median wall time · lower is better</span>
+                </figcaption>
+                <div class="chart-plot" data-chart-max="30">
+                  <div
+                    class="chart-rows"
+                    role="list"
+                    aria-label="Median elapsed time by language"
+                  >
+                    <div class="chart-grid" aria-hidden="true">
+                      <i></i><i></i><i></i><i></i><i></i>
+                    </div>
+                    <div
+                      class="chart-row language-piskra"
+                      role="listitem"
+                      data-language="Piskra"
+                      data-value="29.120"
+                    >
+                      <span class="chart-language"
+                        ><img
+                          class="language-icon language-icon-piskra"
+                          src="assets/icon-piskra.svg"
+                          alt=""
+                          width="22"
+                          height="22"
+                        /><span>Piskra</span></span
+                      >
+                      <span class="chart-track" aria-hidden="true"
+                        ><span class="chart-bar" style="--bar: 97.07%"></span
+                      ></span>
+                      <span class="chart-value">29.12 <span>ms</span></span>
+                    </div>
+                    <div
+                      class="chart-row language-c"
+                      role="listitem"
+                      data-language="C"
+                      data-value="5.504"
+                    >
+                      <span class="chart-language"
+                        ><img
+                          class="language-icon language-icon-c"
+                          src="assets/icon-c.svg"
+                          alt=""
+                          width="22"
+                          height="22"
+                        /><span>C</span></span
+                      >
+                      <span class="chart-track" aria-hidden="true"
+                        ><span class="chart-bar" style="--bar: 18.35%"></span
+                      ></span>
+                      <span class="chart-value">5.50 <span>ms</span></span>
+                    </div>
+                    <div
+                      class="chart-row language-go"
+                      role="listitem"
+                      data-language="Go"
+                      data-value="13.808"
+                    >
+                      <span class="chart-language"
+                        ><img
+                          class="language-icon language-icon-go"
+                          src="assets/icon-go.svg"
+                          alt=""
+                          width="22"
+                          height="22"
+                        /><span>Go</span></span
+                      >
+                      <span class="chart-track" aria-hidden="true"
+                        ><span class="chart-bar" style="--bar: 46.03%"></span
+                      ></span>
+                      <span class="chart-value">13.81 <span>ms</span></span>
+                    </div>
+                  </div>
+                  <div class="chart-axis" aria-hidden="true">
+                    <span></span
+                    ><span class="chart-axis-ticks"
+                      ><span>0</span><span>15</span><span>30</span></span
+                    ><span>ms</span>
+                  </div>
+                </div>
+              </figure>
+            </div>
+            <div class="table-note chart-note">
+              All three outputs matched. C uses a specialized telemetry table
+              and byte-array sieve; JSON reads yyjson’s DOM directly, while
+              Piskra materializes native maps and lists and Go uses
+              <code>encoding/json</code> with typed rows. Algorithms are
+              single-threaded; Go uses its default runtime. Timings include
+              process startup.
+            </div>
+            <details class="benchmark-data">
+              <summary>
+                <span
+                  >Exact application values
+                  <small>3 projects · 3 languages</small></span
+                >
+              </summary>
+              <div class="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th scope="col">Project</th>
+                      <th scope="col">Piskra</th>
+                      <th scope="col">C -O3</th>
+                      <th scope="col">Go</th>
+                      <th scope="col">Piskra / C</th>
+                      <th scope="col">Output</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <th scope="row">Telemetry aggregation</th>
+                      <td class="piskra">24.710 ms</td>
+                      <td>6.330 ms</td>
+                      <td>10.431 ms</td>
+                      <td>3.90×</td>
+                      <td><small>240000 12 11759175 1880000</small></td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Prime sieve to 120,000</th>
+                      <td class="piskra">5.683 ms</td>
+                      <td>2.672 ms</td>
+                      <td>2.693 ms</td>
+                      <td>2.13×</td>
+                      <td><small>11301 642361192</small></td>
+                    </tr>
+                    <tr>
+                      <th scope="row">JSON analytics · 12,000 rows</th>
+                      <td class="piskra">29.120 ms</td>
+                      <td>5.504 ms</td>
+                      <td>13.808 ms</td>
+                      <td>5.29×</td>
+                      <td><small>12000 5968782 8000</small></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          </div>
+
+          <details class="benchmark-history">
+            <summary>
+              <span
+                >Earlier benchmark snapshots
+                <small>Before Go was added</small></span
+              >
+            </summary>
+            <div class="history-content">
+              <div>
+                <h4>Earlier Piskra / C / CPython microbenchmarks</h4>
+                <p>
+                  Five 7-run invocations; preserved from the previous website
+                  and repository README.
+                </p>
+                <dl class="history-list">
+                  <div>
+                    <dt>5M integer recurrence</dt>
+                    <dd>
+                      <span>Piskra 17.93 ms</span><span>C 17.06 ms</span
+                      ><span>CPython 503.24 ms</span
+                      ><span>28.1× faster vs Python</span
+                      ><span>Piskra/C 1.05×</span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>300K calls + arithmetic</dt>
+                    <dd>
+                      <span>Piskra 1.44 ms</span><span>C 1.39 ms</span
+                      ><span>CPython 34.93 ms</span
+                      ><span>24.3× faster vs Python</span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>60K integer list</dt>
+                    <dd>
+                      <span>Piskra 2.07 ms</span><span>C 1.09 ms</span
+                      ><span>CPython 11.97 ms</span
+                      ><span>5.8× faster vs Python</span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>500K map reads</dt>
+                    <dd>
+                      <span>Piskra 1.62 ms</span><span>C 1.00 ms</span
+                      ><span>CPython 38.52 ms</span
+                      ><span>23.8× faster vs Python</span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>6K string appends</dt>
+                    <dd>
+                      <span>Piskra 1.10 ms</span><span>C 0.95 ms</span
+                      ><span>CPython 9.47 ms</span
+                      ><span>8.6× faster vs Python</span>
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+              <div>
+                <h4>Earlier Piskra / C application projects</h4>
+                <p>
+                  11 fresh runs; preserved from the earlier follow-up. The
+                  current charts above use a separate matched Piskra/C/Go run.
+                </p>
+                <dl class="history-list">
+                  <div>
+                    <dt>Telemetry aggregation</dt>
+                    <dd>
+                      <span>Piskra 16.376 ms</span><span>C 5.305 ms</span
+                      ><span>Piskra/C 3.09×</span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Prime sieve to 120,000</dt>
+                    <dd>
+                      <span>Piskra 6.144 ms</span><span>C 2.858 ms</span
+                      ><span>Piskra/C 2.15×</span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>JSON analytics · 12,000 rows</dt>
+                    <dd>
+                      <span>Piskra 24.334 ms</span><span>C 4.886 ms</span
+                      ><span>Piskra/C 4.98×</span>
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+            </div>
+          </details>
+
+          <p class="benchmark-method">
+            Reproduce from the repo:
+            <code
+              >python3 benchmarks/performance/run.py --runs 7 --invocations 5
+              --micro-only</code
+            >, <code>make benchmark-concurrency</code>, and
+            <code>python3 benchmarks/mini_projects/run.py --runs 11</code>.
+            Install Go to include it; results vary by machine and load.
+            <a
+              href="https://github.com/ponksebti-cmd/piskra/tree/HEAD/benchmarks"
+              target="_blank"
+              rel="noreferrer"
+              >Benchmark sources ↗</a
+            >
+            ·
+            <a
+              href="assets/benchmark-data.json"
+              download="piskra-benchmark-data.json"
+              >Download measured data (JSON)</a
+            >
+          </p>
+        </div>
+      </section>
+
+      <section class="section" id="limits">
+        <div class="container">
+          <div class="section-head">
+            <div>
+              <span class="section-kicker">Limitations</span>
+              <h2>Current limitations.</h2>
+            </div>
+            <p class="section-intro">
+              Piskra is intentionally small. These are the current tradeoffs and
+              areas that still need work.
+            </p>
+          </div>
+          <div class="limits-grid">
+            <article class="limit-card">
+              <h3><span>01</span> Dynamic code has a cost</h3>
+              <p>
+                Unknown keys, rebinding, reflection and mixed values can disable
+                fast paths. The runtime still boxes values and checks types;
+                Piskra is not universally close to C.
+              </p>
+            </article>
+            <article class="limit-card">
+              <h3><span>02</span> Platform coverage is uneven</h3>
+              <p>
+                Linux x86-64 is verified. Windows x64 is experimental and was
+                cross-linked but not executed here; macOS and ARM targets are
+                not runtime-verified here. Windows ARM64 is unsupported.
+              </p>
+            </article>
+            <article class="limit-card">
+              <h3><span>03</span> Small ecosystem</h3>
+              <p>
+                The standard library and modules are useful, but there is no
+                package registry, editor tooling or large third-party ecosystem
+                in this repository yet.
+              </p>
+            </article>
+            <article class="limit-card">
+              <h3><span>04</span> Release maturity</h3>
+              <p>
+                Version 0.1.0 is an early release. Syntax and APIs may change;
+                it has not undergone a security audit.
+              </p>
+            </article>
+          </div>
+          <div class="limit-note">
+            <strong>Language rules worth knowing:</strong> lists are 1-based;
+            lists, maps and strings are shared values, so use
+            <code>copy()</code> when you need isolation. Optional annotations
+            validate values — they do not turn Piskra into a statically typed
+            language.
+          </div>
+        </div>
+      </section>
+
+      <section class="closing">
+        <div class="container">
+          <span class="section-kicker">Get started</span>
+          <h2>Start with a Piskra script.</h2>
+          <p>Clone the repository and run an example.</p>
+          <div class="hero-actions">
+            <a class="button button-primary" href="docs.html"
+              >Open the docs <span aria-hidden="true">→</span></a
+            ><a
+              class="button button-secondary"
+              href="https://github.com/ponksebti-cmd/piskra"
+              target="_blank"
+              rel="noreferrer"
+              >View on GitHub <span aria-hidden="true">↗</span></a
+            >
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div class="footer-brand">
+          <a class="brand" href="./"
+            ><img
+              src="assets/mark.svg?v=2"
+              alt=""
+              width="25"
+              height="25"
+            /><span>piskra<span class="brand-dot">.</span></span></a
+          >
+          <p>A dynamically typed language compiled to native code.</p>
+        </div>
+        <nav class="footer-links" aria-label="Footer">
+          <a href="docs.html">Docs</a><a href="#benchmarks">Benchmarks</a
+          ><a href="#limits">Limits</a
+          ><a
+            href="https://github.com/ponksebti-cmd/piskra"
+            target="_blank"
+            rel="noreferrer"
+            >GitHub ↗</a
+          >
+        </nav>
+        <span class="footer-meta">Native compiler · v0.1.0</span>
+      </div>
+    </footer>
+  </body>
+</html>

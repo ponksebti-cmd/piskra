@@ -43,7 +43,7 @@ private:
     std::set<std::string> paramSlotVars_; /* params mirrored into QBE slots (env cell still owns the value) */
     std::set<std::string> paramNoEnvVars_; /* slotted params never assigned in the body: no env cell is created (rooted via p_own_borrowed) */
     bool frameless_ = false; /* current function needs no frame environment at all */
-    std::set<std::string> loopSlotVars_;  /* while-body locals mirrored into QBE slots (env cell still owns the value) */
+    std::set<std::string> loopSlotVars_;  /* while/for-body locals mirrored into QBE slots (env cell still owns the value) */
     std::set<std::string> loopSlotBareVars_; /* loop slots whose loop body has no try: env store may be skipped (slot is the only reader) */
     std::set<std::string> rootSlotVars_;  /* root-assigned locals mirrored into QBE slots (env cell still owns the value) */
     std::set<std::string> nativeMapVars_;
@@ -53,6 +53,7 @@ private:
     std::map<std::string, std::string> stringBuilderSlots_;
     std::set<std::string> guardedIntVars_;
     std::map<std::string, std::string> guardedIntFlags_;
+    std::map<std::string, std::string> fastLoopValueSlots_; /* borrowed boxed fallback value rooted by the iteration cell */
     std::map<std::string, const FuncDef*> inlineIntFunctions_;
     std::map<std::string, std::string> nativeIntBindings_;
     std::set<std::string> inlineIntShadowedNames_;
@@ -91,8 +92,8 @@ private:
     void collectFunctions();
     void prepareInlineIntFunctions();
     bool canInlineIntCall(const Expr& expr) const;
-    void collectExpr(const Expr& expr);
-    void collectStmts(const std::vector<StmtPtr>& stmts);
+    void collectExpr(const Expr& expr, const FuncDef* owner);
+    void collectStmts(const std::vector<StmtPtr>& stmts, const FuncDef* owner);
     std::string emitFunction(const FuncDef& fn);
     void discoverLiteralFacts(const FuncDef& fn);
     bool constIntExprValue(const Expr& e, long long& out) const;
@@ -134,7 +135,7 @@ private:
     void emitIntWidthFitGuard(const std::string& value, const std::string& width, const std::string& successLabel, const std::string& failLabel);
     void emitGuardedIntListIndex(const std::string& out, const std::string& obj, const std::string& rawIndex);
     void emitGuardedIntListPush(const std::string& out, const std::string& list, const std::string& value);
-    void emitGuardedIntListIndexSet(const std::string& obj, const std::string& rawIndex, const std::string& rawValue);
+    void emitGuardedIntListIndexSet(const std::string& obj, const std::string& rawIndex, const std::string& rawValue, bool boolean);
     std::string emitConstDivMod(const std::string& x, long long d, bool wantRem);
     std::string emitGuardedConstDivMod(const std::string& left, long long d, bool isMod);
     void emitDivZeroGuard(const std::string& divisor, bool isMod);
@@ -149,6 +150,7 @@ private:
        be null for the one-arg form) and return true. The caller routes such
        loops through the same native-counter code path as `for i = lo, hi`. */
     bool rangeForBounds(const Stmt& s, const Expr*& lo, const Expr*& hi) const;
+    bool loopBindingSafe(const Stmt& loop) const;
     bool needsChildEnvironment(const std::vector<StmtPtr>& stmts) const;
     bool canReuseIterationEnvironment(const std::vector<StmtPtr>& stmts, const std::string& first, const std::string& second) const;
     void emitTypeCheck(const std::string& value, const std::string& descriptor);

@@ -1,2 +1,0 @@
-windows function onlywin() { return "win" }
-print("ok")

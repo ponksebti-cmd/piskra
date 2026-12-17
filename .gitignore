@@ -1,12 +1,21 @@
 # Build artifacts
 piskra
+piskra.exe
 piskra_out
 piskra_out.*
+piskra_*.o
+piskra_*_out
+piskra_*_out.exe
 *.ssa
 *.s
+*.out
 .qbe-build/
-tests/cases/modules/*.so
-tests/cases/modules/link/
+dist/
+
+# Local tooling
+__pycache__/
+*.pyc
+node_modules/
 
 # Editors
 .DS_Store

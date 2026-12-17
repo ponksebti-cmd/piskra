@@ -1,7 +1,0 @@
-import a from "cyc_a"
-
-export value = 23
-
-export function late() {
-    return a.lateValue
-}

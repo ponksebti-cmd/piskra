@@ -1,4 +1,0 @@
-const SEP = "default"
-windows const SEP = "win-sep"
-linux macos const SEP = "unix-sep"
-print(SEP)

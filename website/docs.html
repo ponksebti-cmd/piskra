@@ -1,0 +1,839 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f6f2e9" />
+    <meta
+      name="description"
+      content="Learn Piskra fundamentals, anonymous functions, arrow syntax, string manipulation, collections, concurrency, and command-line usage."
+    />
+    <title>Docs — Piskra</title>
+    <link rel="icon" href="assets/mark.svg?v=2" type="image/svg+xml" />
+    <link rel="stylesheet" href="styles.css?v=5" />
+    <script src="app.js?v=5" defer></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <header class="site-header">
+      <div class="container nav">
+        <a class="brand" href="./" aria-label="Piskra home"
+          ><img src="assets/mark.svg?v=2" alt="" width="31" height="31" /><span
+            >piskra<span class="brand-dot">.</span></span
+          ></a
+        >
+        <nav class="nav-links" id="site-nav" aria-label="Main navigation">
+          <a href="index.html#features">Features</a>
+          <a href="index.html#benchmarks">Benchmarks</a>
+          <a href="index.html#limits">Limits</a>
+          <a href="docs.html" class="active" aria-current="page"
+            >Docs <span aria-hidden="true">↗</span></a
+          >
+        </nav>
+        <div class="nav-actions">
+          <a
+            class="github-link"
+            href="https://github.com/ponksebti-cmd/piskra"
+            target="_blank"
+            rel="noreferrer"
+            aria-label="Piskra on GitHub"
+            ><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path
+                d="M12 .8a11.2 11.2 0 0 0-3.54 21.83c.56.1.77-.24.77-.54v-2.1c-3.14.68-3.8-1.34-3.8-1.34-.51-1.3-1.25-1.65-1.25-1.65-1.02-.7.08-.69.08-.69 1.13.08 1.72 1.16 1.72 1.16 1 1.71 2.62 1.22 3.26.93.1-.72.39-1.22.71-1.5-2.51-.29-5.15-1.26-5.15-5.6 0-1.24.44-2.25 1.16-3.05-.12-.29-.5-1.45.11-3.02 0 0 .95-.3 3.1 1.16a10.8 10.8 0 0 1 5.64 0c2.15-1.46 3.1-1.16 3.1-1.16.61 1.57.23 2.73.11 3.02.72.8 1.16 1.81 1.16 3.05 0 4.35-2.65 5.3-5.17 5.58.41.35.77 1.04.77 2.1v3.11c0 .3.2.65.78.54A11.2 11.2 0 0 0 12 .8Z"
+              /></svg
+          ></a>
+          <a class="button button-primary button-small" href="#getting-started"
+            >Get started <span aria-hidden="true">→</span></a
+          >
+          <button
+            class="menu-toggle"
+            id="menu-toggle"
+            aria-label="Open navigation"
+            aria-expanded="false"
+            aria-controls="site-nav"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              aria-hidden="true"
+            >
+              <path d="M4 7h16M4 12h16M4 17h16" />
+            </svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main id="main">
+      <section class="docs-hero">
+        <div class="container">
+          <span class="section-kicker">Documentation</span>
+          <h1>Piskra documentation.</h1>
+          <p>
+            Learn the fundamentals, write anonymous functions and cute
+            <code>=&gt;</code> arrows, and manipulate strings with built-in
+            helpers. Piskra is an early 0.x release; the full reference tracks
+            the repository.
+          </p>
+          <div class="docs-jumps" aria-label="Popular documentation topics">
+            <a href="#fundamentals"
+              >Fundamentals <span aria-hidden="true">→</span></a
+            >
+            <a href="#arrows">Arrow syntax <span aria-hidden="true">→</span></a>
+            <a href="#strings"
+              >String helpers <span aria-hidden="true">→</span></a
+            >
+          </div>
+          <p>
+            Piskra is mostly vibecoded: most of the code was generated with
+            large language models (LLMs).
+          </p>
+        </div>
+      </section>
+      <div class="container docs-layout">
+        <aside class="docs-sidebar" aria-label="On this page">
+          <strong>On this page</strong>
+          <nav aria-label="Documentation sections">
+            <a href="#getting-started" data-scroll-link>Getting started</a>
+            <a href="#basics" data-scroll-link>Fundamentals</a>
+            <a href="#control-flow" data-scroll-link>Control flow</a>
+            <a href="#functions" data-scroll-link>Functions &amp; closures</a>
+            <a href="#anonymous" class="docs-sub-link" data-scroll-link
+              >Anonymous functions</a
+            >
+            <a href="#arrows" class="docs-sub-link" data-scroll-link
+              >Arrow syntax <code>=&gt;</code></a
+            >
+            <a href="#collections" data-scroll-link>Collections</a>
+            <a href="#strings" data-scroll-link>Strings</a>
+            <a href="#concurrency" data-scroll-link>Concurrency</a>
+            <a href="#errors" data-scroll-link>Errors</a>
+            <a href="#modules" data-scroll-link>Modules</a>
+            <a href="#cli" data-scroll-link>Command line</a>
+            <a href="#limits" data-scroll-link>Limits &amp; next steps</a>
+          </nav>
+        </aside>
+        <article class="docs-content">
+          <section class="doc-section" id="getting-started">
+            <h2>Getting started</h2>
+            <p>
+              Piskra compiles dynamically typed code to native executables
+              through QBE. The compiler requires a C compiler (<code>cc</code>
+              or <code>clang</code>) and a C++17 toolchain (<code>g++</code> or
+              <code>clang++</code>). The first build downloads pinned QBE and
+              needs a network connection.
+            </p>
+            <div class="doc-code">
+              <div class="doc-code-head">
+                <span>terminal</span
+                ><button
+                  class="copy-button"
+                  data-copy="#install-code"
+                  aria-label="Copy install commands"
+                >
+                  <span data-copy-label>Copy</span>
+                </button>
+              </div>
+              <pre
+                class="code-body"
+                data-code="shell"
+                data-language="shell"
+              ><code id="install-code">git clone https://github.com/ponksebti-cmd/piskra.git
+cd piskra
+make release
+./piskra --version
+./piskra run examples/hello.pis
+./piskra run examples/language_tour.pis
+./piskra run examples/strings.pis</code></pre>
+            </div>
+            <p>
+              Top-level statements run in order. You can instead define
+              <code>def main() { ... }</code> or
+              <code>function main() { ... }</code>; do not combine an explicit
+              <code>main</code> with top-level executable statements.
+            </p>
+            <p class="doc-note">
+              Linux x86-64 is verified here. Linux ARM64 and macOS x86-64/Apple
+              Silicon are declared targets but were not executed here. Windows
+              x64 is experimental and requires MinGW-w64/winpthreads; Windows
+              ARM64 is unsupported.
+            </p>
+          </section>
+
+          <section class="doc-section" id="basics">
+            <h2 id="fundamentals">Fundamentals: values and syntax</h2>
+            <p>
+              Assignment creates a binding; there is no <code>let</code> or
+              <code>var</code>. Values keep their runtime types, but a binding
+              can be reassigned to a different type. Comments start with
+              <code>--</code> or <code>#</code>. Semicolons are optional. Blocks
+              use braces, not <code>then</code>, <code>do</code> or
+              <code>end</code>.
+            </p>
+            <div class="doc-code">
+              <div class="doc-code-head">
+                <span>basics.pis</span
+                ><button
+                  class="copy-button"
+                  data-copy="#basics-code"
+                  aria-label="Copy syntax example"
+                >
+                  <span data-copy-label>Copy</span>
+                </button>
+              </div>
+              <pre
+                class="code-body"
+                data-code="piskra"
+              ><code id="basics-code">value = 5
+value = "five"
+active = true
+missing = nil
+items = [1, "two", nil]
+user = {name: "Ada", active: active}
+
+print("Hello, {user.name}!") -- Hello, Ada!
+print(type(value))           -- string
+print(items[2])              -- two</code></pre>
+            </div>
+            <p>
+              Values include numbers (integers and floats), strings, booleans,
+              <code>nil</code>, lists, maps, and functions.
+              <code>type(42)</code> returns <code>"number"</code>;
+              <code>type(true)</code> returns <code>"boolean"</code>.
+              <code>const</code> prevents reassignment and mutation through that
+              binding; optional annotations validate values without creating a
+              separate static language mode.
+            </p>
+            <h3 id="operators">Operators and truthiness</h3>
+            <ul>
+              <li>
+                Arithmetic: <code>+ - * / %</code>; integer division truncates
+                toward zero (<code>7 / 2</code> is <code>3</code>;
+                <code>7 / 2.0</code> is <code>3.5</code>).
+              </li>
+              <li>
+                Comparisons: <code>== != &lt; &lt;= &gt; &gt;=</code>. Logical
+                operators: <code>and</code>, <code>or</code>,
+                <code>not</code> (also <code>&amp;&amp;</code>, <code>||</code>,
+                <code>!</code>); they short-circuit and return booleans.
+              </li>
+              <li>
+                Membership: <code>in</code> checks a map key, list element, or
+                substring. Compound assignments include <code>+=</code>,
+                <code>-=</code>, <code>*=</code>, <code>/=</code> and
+                <code>%=</code>.
+              </li>
+              <li>
+                <code>nil</code>, <code>false</code>, zero and
+                <code>""</code> are falsy. Empty lists and maps are
+                <strong>truthy</strong>; check <code>len(items) == 0</code> to
+                detect an empty list.
+              </li>
+            </ul>
+            <p>
+              <code>print(a, b)</code> separates arguments with a tab and adds a
+              newline. Use interpolation if you want a different separator.
+            </p>
+          </section>
+
+          <section class="doc-section" id="control-flow">
+            <h2>Control flow</h2>
+            <p>
+              Conditions do not need parentheses. Use <code>if</code>,
+              <code>else if</code>, <code>else</code>, <code>while</code>, and
+              <code>for</code>. <code>break</code> exits a loop;
+              <code>continue</code>
+              starts the next iteration.
+            </p>
+            <div class="doc-code">
+              <div class="doc-code-head">
+                <span>control.pis</span
+                ><button
+                  class="copy-button"
+                  data-copy="#control-code"
+                  aria-label="Copy control-flow example"
+                >
+                  <span data-copy-label>Copy</span>
+                </button>
+              </div>
+              <pre
+                class="code-body"
+                data-code="piskra"
+              ><code id="control-code">score = 75
+if score >= 90 {
+    print("high")
+} else if score >= 50 {
+    print("pass")
+} else {
+    print("try again")
+}
+
+for i = 1, 3 { print(i) } -- 1, 2, 3 (inclusive)
+for name in ["Ada", "Linus"] { print(name) }
+
+n = 0
+while n < 3 {
+    n += 1
+    if n == 2 { continue }
+    print(n) -- 1, then 3
+}</code></pre>
+            </div>
+            <p>
+              <code>range(3)</code> returns <code>[0, 1, 2]</code>;
+              <code>range(1, 4)</code> returns <code>[1, 2, 3]</code>. Unlike
+              the numeric <code>for</code> loop, the range stop is exclusive.
+            </p>
+          </section>
+
+          <section class="doc-section" id="functions">
+            <h2>Functions &amp; closures</h2>
+            <p>
+              Functions are first-class values: store them, pass them as
+              arguments, return them, or call them later. Declare a named
+              function at the top level with <code>function</code> (or
+              <code>def</code>). Functions without an explicit return value
+              return <code>nil</code>.
+            </p>
+            <div class="doc-code">
+              <div class="doc-code-head">
+                <span>functions.pis</span
+                ><button
+                  class="copy-button"
+                  data-copy="#functions-code"
+                  aria-label="Copy functions example"
+                >
+                  <span data-copy-label>Copy</span>
+                </button>
+              </div>
+              <pre
+                class="code-body"
+                data-code="piskra"
+              ><code id="functions-code">function greet(name = "world") {
+    return "Hello, " .. name .. "!"
+}
+
+print(greet())      -- Hello, world!
+print(greet("Ada")) -- Hello, Ada!</code></pre>
+            </div>
+            <h3 id="anonymous">Anonymous functions</h3>
+            <p>
+              Use <code>function(parameters) { ... }</code> without a name when
+              a function is only needed once, or when it is a value. You can
+              assign it, store it in a collection, return it, or call it inline.
+              The block needs an explicit <code>return</code> to return a value.
+            </p>
+            <div class="doc-code">
+              <div class="doc-code-head">
+                <span>anonymous.pis</span
+                ><button
+                  class="copy-button"
+                  data-copy="#anonymous-code"
+                  aria-label="Copy anonymous functions example"
+                >
+                  <span data-copy-label>Copy</span>
+                </button>
+              </div>
+              <pre
+                class="code-body"
+                data-code="piskra"
+              ><code id="anonymous-code">triple = function(n) { return n * 3 }
+print(triple(7)) -- 21
+print((function(n) { return n * 2 })(21)) -- 42
+
+callbacks = [
+    function(n) { return n + 1 },
+    function(n) { return n * 2 }
+]
+print(callbacks[1](5)) -- 6
+print(callbacks[2](5)) -- 10</code></pre>
+            </div>
+            <h3 id="arrows">Arrow syntax: <code>=&gt;</code></h3>
+            <p>
+              Arrows are a compact spelling for anonymous functions. An
+              expression body returns implicitly; a brace body must use
+              <code>return</code>
+              explicitly. Parentheses are optional for one parameter, required
+              for zero or several parameters. Arrows are especially handy as
+              callbacks.
+            </p>
+            <div class="doc-code">
+              <div class="doc-code-head">
+                <span>arrows.pis</span
+                ><button
+                  class="copy-button"
+                  data-copy="#arrows-code"
+                  aria-label="Copy arrow syntax example"
+                >
+                  <span data-copy-label>Copy</span>
+                </button>
+              </div>
+              <pre
+                class="code-body"
+                data-code="piskra"
+              ><code id="arrows-code">double = n => n * 2
+add = (a, b) => a + b
+answer = () => 42
+summarize = (a, b) => {
+    total = a + b
+    return "total: " .. total
+}
+
+print(double(21)) -- 42
+print(add(2, 3))  -- 5
+print(answer())   -- 42
+print(summarize(2, 3)) -- total: 5
+print(join(map([1, 2, 3], n => n * 2), ", ")) -- 2, 4, 6</code></pre>
+            </div>
+            <p>
+              Pass the function value, not the result of calling it:
+              <code>map(items, double)</code> rather than
+              <code>map(items, double())</code>. <code>map</code>,
+              <code>filter</code>, <code>reduce</code>, <code>any</code> and
+              <code>all</code> are free functions; <code>reduce</code> also
+              needs an initial accumulator.
+            </p>
+            <h3 id="closures">Closures, defaults and variadics</h3>
+            <p>
+              Closures capture mutable lexical bindings. Defaults are evaluated
+              only when omitted, in declaration order, and may reference earlier
+              parameters; a required parameter cannot follow a default. Named
+              and traditional anonymous functions accept a final
+              <code>...</code> parameter; it is available as a list named
+              <code>...</code>. Arrows do not accept that variadic spelling.
+            </p>
+            <div class="doc-code">
+              <div class="doc-code-head">
+                <span>closures.pis</span
+                ><button
+                  class="copy-button"
+                  data-copy="#closures-code"
+                  aria-label="Copy closures example"
+                >
+                  <span data-copy-label>Copy</span>
+                </button>
+              </div>
+              <pre
+                class="code-body"
+                data-code="piskra"
+              ><code id="closures-code">function makeCounter(start) {
+    count = start
+    return () => {
+        count += 1
+        return count
+    }
+}
+
+next = makeCounter(10)
+print(next()) -- 11
+print(next()) -- 12</code></pre>
+            </div>
+            <p>
+              Normal function arguments share mutable lists and maps. Use
+              <code>copy(value)</code> when you need a deep copy.
+            </p>
+          </section>
+
+          <section class="doc-section" id="collections">
+            <h2>Collections</h2>
+            <p>
+              Lists are heterogeneous and 1-based. Maps preserve insertion order
+              and support dynamic keys. Comprehensions, string operations and
+              collection helpers are built in.
+            </p>
+            <div class="doc-code">
+              <div class="doc-code-head">
+                <span>collections.pis</span
+                ><button
+                  class="copy-button"
+                  data-copy="#collections-code"
+                  aria-label="Copy collections example"
+                >
+                  <span data-copy-label>Copy</span>
+                </button>
+              </div>
+              <pre
+                class="code-body"
+                data-code="piskra"
+              ><code id="collections-code">values = [1, "two", 3]
+user = {name: "Ada", active: true}
+squares = [n * n for n in range(1, 5)]
+
+print(values[2])
+print(user.name)
+print(squares[1])</code></pre>
+            </div>
+            <p>
+              <code>range(stop)</code>, <code>range(start, stop)</code> and
+              <code>range(start, stop, step)</code> produce lists; the stop is
+              exclusive. Builtins are free functions: <code>sort(xs)</code>, not
+              <code>xs.sort()</code>. List <code>slice</code> and string
+              <code>substring</code> use inclusive 1-based endpoints. For
+              strings, use <code>substring</code>, not <code>slice</code>.
+            </p>
+          </section>
+
+          <section class="doc-section" id="strings">
+            <h2>Strings &amp; string manipulation</h2>
+            <p>
+              Use double or single quotes. Interpolation uses
+              <code>{expression}</code>; <code>..</code> concatenates and
+              converts values to text, and <code>+</code>
+              also concatenates when either operand is a string. String helpers
+              are
+              <strong>free functions</strong>: use <code>trim(text)</code>, not
+              <code>text.trim()</code>. No import is required.
+            </p>
+            <div class="doc-code">
+              <div class="doc-code-head">
+                <span>strings.pis</span
+                ><button
+                  class="copy-button"
+                  data-copy="#strings-code"
+                  aria-label="Copy string manipulation example"
+                >
+                  <span data-copy-label>Copy</span>
+                </button>
+              </div>
+              <pre
+                class="code-body"
+                data-code="piskra"
+              ><code id="strings-code">name = trim("  Ada  ")
+print("Hello, {name}!")                    -- Hello, Ada!
+print("Hello, {toUpper(name)}!")           -- Hello, ADA!
+colors = split("red,green", ",")
+print(join(colors, " / "))                 -- red / green
+print(replace("a-a", "a", "b"))            -- b-b
+print(substring("Piskra", 1, 3))            -- Pis
+print(indexOf("Piskra", "z"))               -- nil (not found)</code></pre>
+            </div>
+            <div class="table-scroll doc-table-scroll">
+              <table class="doc-table">
+                <caption class="sr-only">
+                  String helper quick reference
+                </caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Function</th>
+                    <th scope="col">Example</th>
+                    <th scope="col">Result</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row"><code>len(text)</code></th>
+                    <td><code>len("Piskra")</code></td>
+                    <td><code>6</code> (bytes)</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>text[index]</code></th>
+                    <td><code>"Piskra"[1]</code></td>
+                    <td><code>"P"</code>; out of range is <code>nil</code></td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>substring(text, from, to)</code></th>
+                    <td><code>substring("Piskra", 1, 3)</code></td>
+                    <td><code>"Pis"</code>; end is inclusive</td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>indexOf(text, needle)</code></th>
+                    <td><code>indexOf("banana", "ana")</code></td>
+                    <td><code>2</code>; missing is <code>nil</code></td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>needle in text</code></th>
+                    <td><code>"isk" in "Piskra"</code></td>
+                    <td><code>true</code></td>
+                  </tr>
+                  <tr>
+                    <th scope="row">
+                      <code>startsWith</code> / <code>endsWith</code>
+                    </th>
+                    <td><code>endsWith("notes.pis", ".pis")</code></td>
+                    <td><code>true</code></td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>split(text, separator)</code></th>
+                    <td><code>split("a,b,c", ",")</code></td>
+                    <td><code>["a", "b", "c"]</code></td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>join(list, separator)</code></th>
+                    <td><code>join(["a", "b"], "-")</code></td>
+                    <td><code>"a-b"</code></td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>trim(text)</code></th>
+                    <td><code>trim(" Ada ")</code></td>
+                    <td><code>"Ada"</code></td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>replace(text, from, to)</code></th>
+                    <td><code>replace("a-a", "a", "b")</code></td>
+                    <td><code>"b-b"</code></td>
+                  </tr>
+                  <tr>
+                    <th scope="row">
+                      <code>toLower</code> / <code>toUpper</code>
+                    </th>
+                    <td><code>toUpper("piskra")</code></td>
+                    <td><code>"PISKRA"</code></td>
+                  </tr>
+                  <tr>
+                    <th scope="row"><code>repeat(text, count)</code></th>
+                    <td><code>repeat("ha", 3)</code></td>
+                    <td><code>"hahaha"</code></td>
+                  </tr>
+                  <tr>
+                    <th scope="row">
+                      <code>concat(a, b)</code> / <code>str(value)</code>
+                    </th>
+                    <td><code>concat("A", "B")</code>, <code>str(42)</code></td>
+                    <td><code>"AB"</code>, <code>"42"</code></td>
+                  </tr>
+                  <tr>
+                    <th scope="row">
+                      <code>ord(text, index)</code> / <code>chr(byte)</code>
+                    </th>
+                    <td><code>ord("ABC", 2)</code>, <code>chr(65)</code></td>
+                    <td><code>66</code>, <code>"A"</code></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p>
+              Positions are <strong>1-based and byte-oriented</strong>, not
+              Unicode code points. Case conversion is ASCII-only; arbitrary byte
+              slicing can split UTF-8. <code>chr(0)</code> currently returns an
+              empty string. <code>indexOf</code> returns <code>nil</code> when
+              missing, not <code>0</code>. <code>replace</code> replaces all
+              literal, non-overlapping matches; an empty pattern leaves the
+              input unchanged. <code>split(text, "")</code> splits into
+              individual bytes; <code>join</code> defaults to an empty
+              separator. <code>substring(text, from)</code> goes to the end; its
+              end is inclusive.
+            </p>
+            <p>
+              Helpers return new strings. Bracket assignment mutates the
+              existing string and shares that mutation with aliases; use
+              <code>copy(text)</code> if you need an independent string. An
+              out-of-range string write raises an <code>Index</code> error.
+            </p>
+          </section>
+
+          <section class="doc-section" id="concurrency">
+            <h2>Concurrency</h2>
+            <p>
+              <code>thread function</code> runs on an OS thread;
+              <code>async function</code> runs cooperatively. Both return task
+              handles; <code>await</code> waits and returns the result. The
+              <code>spawn</code> and <code>parallel</code> prefixes are
+              available on calls, and unawaited tasks are joined at shutdown.
+            </p>
+            <div class="doc-code">
+              <div class="doc-code-head">
+                <span>tasks.pis</span
+                ><button
+                  class="copy-button"
+                  data-copy="#tasks-code"
+                  aria-label="Copy concurrency example"
+                >
+                  <span data-copy-label>Copy</span>
+                </button>
+              </div>
+              <pre
+                class="code-body"
+                data-code="piskra"
+              ><code id="tasks-code">thread function double(n) {
+    return n * 2
+}
+
+async function calculate(n) {
+    task = double(n)
+    return await task
+}
+
+print(await calculate(21))</code></pre>
+            </div>
+            <p>
+              Task arguments are shared; output and shared runtime operations
+              are synchronized.
+            </p>
+          </section>
+
+          <section class="doc-section" id="errors">
+            <h2>Errors</h2>
+            <p>
+              Runtime errors are maps with <code>type</code> and
+              <code>message</code>. Use <code>try</code>, <code>catch</code>,
+              and <code>finally</code> to handle failures.
+              <code>catch</code> and <code>finally</code> are optional when the
+              other is present; <code>catch { ... }</code> omits the error
+              binding. <code>warn(message)</code> writes to stderr without
+              raising.
+            </p>
+            <div class="doc-code">
+              <div class="doc-code-head">
+                <span>errors.pis</span
+                ><button
+                  class="copy-button"
+                  data-copy="#errors-code"
+                  aria-label="Copy error handling example"
+                >
+                  <span data-copy-label>Copy</span>
+                </button>
+              </div>
+              <pre
+                class="code-body"
+                data-code="piskra"
+              ><code id="errors-code">try {
+    throw("something went wrong")
+} catch e {
+    print("{e.type}: {e.message}") -- User: something went wrong
+} finally {
+    print("always runs")
+}</code></pre>
+            </div>
+          </section>
+
+          <section class="doc-section" id="modules">
+            <h2>Modules &amp; standard library</h2>
+            <p>
+              Use <code>import</code> for modules and <code>export</code> to
+              expose a binding. Built-in modules include <code>math</code>,
+              <code>time</code>, <code>fs</code>, <code>json</code> and
+              <code>requests</code>. C/C++ source and shared libraries can also
+              be imported.
+            </p>
+            <div class="doc-code">
+              <div class="doc-code-head">
+                <span>modules.pis</span
+                ><button
+                  class="copy-button"
+                  data-copy="#modules-code"
+                  aria-label="Copy modules example"
+                >
+                  <span data-copy-label>Copy</span>
+                </button>
+              </div>
+              <pre
+                class="code-body"
+                data-code="piskra"
+              ><code id="modules-code">import math from "math"
+import json from "json"
+
+print(math.sqrt(25))
+print(json.stringify({ok: true}))</code></pre>
+            </div>
+            <p>
+              Named imports work too:
+              <code>import { square } from "./math_utils"</code>. Relative paths
+              are resolved from the importing file. A module’s top-level code
+              runs once.
+            </p>
+          </section>
+
+          <section class="doc-section" id="cli">
+            <h2>Command line</h2>
+            <p>
+              Run a script, compile an executable, or perform parsing and
+              semantic checks without generating code.
+            </p>
+            <div class="doc-code">
+              <div class="doc-code-head">
+                <span>terminal</span
+                ><button
+                  class="copy-button"
+                  data-copy="#cli-code"
+                  aria-label="Copy compiler commands"
+                >
+                  <span data-copy-label>Copy</span>
+                </button>
+              </div>
+              <pre
+                class="code-body"
+                data-code="shell"
+                data-language="shell"
+              ><code id="cli-code">./piskra run examples/grade.pis
+./piskra compile examples/hello.pis -o hello
+./piskra check examples/hello.pis
+./piskra --version
+./piskra help</code></pre>
+            </div>
+            <p>
+              <code>compile</code> accepts
+              <code>--ssa &lt;file&gt; --keep-ssa</code> to preserve QBE
+              intermediate files.
+              <code>--platform &lt;windows|linux|macos&gt;</code> selects
+              platform declarations; <code>run</code> always executes
+              host-native code.
+              <code>make install PREFIX=/usr/local</code> installs the compiler,
+              runtime and patched QBE.
+            </p>
+          </section>
+
+          <section class="doc-section" id="limits">
+            <h2>Limits &amp; next steps</h2>
+            <p>
+              Piskra is a small language in an early 0.x release. Dynamic
+              dispatch, allocation-heavy work and mixed collections can be much
+              slower than C. The repository does not include a package registry
+              or editor tooling, and the release has not undergone a security
+              audit.
+            </p>
+            <p>
+              For metatables, native modules, annotations, errors and runtime
+              internals, read the
+              <a
+                class="inline-link"
+                href="https://github.com/ponksebti-cmd/piskra/blob/HEAD/docs/language.md"
+                target="_blank"
+                rel="noreferrer"
+                >full language reference ↗</a
+              >
+              and the
+              <a
+                class="inline-link"
+                href="https://github.com/ponksebti-cmd/piskra/tree/HEAD/docs"
+                target="_blank"
+                rel="noreferrer"
+                >documentation directory ↗</a
+              >. Jump back to the guides on this page for
+              <a class="inline-link" href="#fundamentals">fundamentals</a>,
+              <a class="inline-link" href="#arrows">functions and arrows</a>,
+              and <a class="inline-link" href="#strings">strings</a>.
+            </p>
+          </section>
+        </article>
+      </div>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div class="footer-brand">
+          <a class="brand" href="./"
+            ><img
+              src="assets/mark.svg?v=2"
+              alt=""
+              width="25"
+              height="25"
+            /><span>piskra<span class="brand-dot">.</span></span></a
+          >
+          <p>A small language with a big idea.</p>
+        </div>
+        <nav class="footer-links" aria-label="Footer">
+          <a href="./">Home</a><a href="index.html#benchmarks">Benchmarks</a
+          ><a href="index.html#limits">Limits</a
+          ><a
+            href="https://github.com/ponksebti-cmd/piskra"
+            target="_blank"
+            rel="noreferrer"
+            >GitHub ↗</a
+          >
+        </nav>
+        <span class="footer-meta">Native compiler · v0.1.0</span>
+      </div>
+    </footer>
+  </body>
+</html>

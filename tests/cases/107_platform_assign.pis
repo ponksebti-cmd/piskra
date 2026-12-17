@@ -1,4 +1,0 @@
-windows pathsep = "win"
-linux pathsep = "unix"
-macos pathsep = "unix"
-print(pathsep)

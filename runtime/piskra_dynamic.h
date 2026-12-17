@@ -37,7 +37,7 @@ typedef struct Entry Entry;
 typedef struct PTask PTask;
 typedef struct Shape Shape; /* hidden class for record-shaped maps (defined in piskra_dynamic.c) */
 typedef struct PStringBuilder PStringBuilder;
-typedef PValue *(*PFunction)(PEnv *, long, PValue **);
+typedef PValue *(*PFunction)(PEnv *, int64_t, PValue **);
 
 /* Tagged small integers (SMI): a PValue* whose low bit is set encodes a signed
    integer in the remaining bits, so the common case of small integers needs no
@@ -67,8 +67,8 @@ int p_value_tagof(PValue *v);
 /* A binding cell is one mutable variable slot. It is owned by an environment
    entry, a closure reference value, or the resource stack. */
 struct PCell {
-    long rc;
-    long gcTrial;
+    int64_t rc;
+    int64_t gcTrial;
     int gcTracked;
     int gcGone;
     int gcMark;
@@ -93,8 +93,8 @@ struct Entry {
 struct PEnv {
     PEnv *parent; /* owned */
     void *first;  /* EnvEntry*, runtime-private */
-    long rc;
-    long gcTrial;
+    int64_t rc;
+    int64_t gcTrial;
     int gcTracked;
     int gcGone;
     int gcMark;
@@ -105,8 +105,8 @@ enum PListStorageKind { P_LIST_GENERIC = 0, P_LIST_INT = 1, P_LIST_BOOL = 2, P_L
 
 struct PValue {
     VTag tag;
-    long rc; /* < 0 => immortal singleton */
-    long gcTrial;
+    int64_t rc; /* < 0 => immortal singleton */
+    int64_t gcTrial;
     int gcTracked;
     int gcGone;
     int gcMark;
@@ -115,7 +115,7 @@ struct PValue {
         long long integer;
         double real;
         int boolean;
-        struct { char *data; long len; long cap; unsigned long long strHash; int strHashReady; } string; /* mutable, NUL-terminated; strHash caches value_hash for string-keyed maps */
+        struct { char *data; int64_t len; int64_t cap; unsigned long long strHash; int strHashReady; char small[24]; } string; /* mutable, NUL-terminated; short strings live in the existing union space, strHash caches map hashes */
         struct {
             PValue **items;
             long long *intItems;
@@ -138,9 +138,10 @@ struct PValue {
             PFunction call;
             PEnv *env;
             const char *referenceFlags;
-            long paramCount;
+            int64_t paramCount;
             int copyArgs;
             int kind; /* 0 = plain call, 1 = async (fiber task), 2 = thread (OS-thread task) */
+            const char *signature; /* compiler-owned static type descriptor; NULL for builtins */
         } function;
         struct { PCell *cell; } reference;
         struct { PEnv *exports; } module; /* V_MODULE: wraps the exports env */
@@ -162,13 +163,13 @@ struct PValue {
 extern volatile int p_locks_active;
 
 void p_init(void);
-void p_set_argv(long argc, char **argv); /* called by generated main() */
+void p_set_argv(int argc, char **argv); /* called by generated main() */
 PValue *p_program_argv_list(void);       /* argv as a list of strings */
 void p_shutdown(void);
 
 /* ---------- temporary resource stack ---------- */
-long p_mark(void);
-void p_pop(long mark);
+int64_t p_mark(void);
+void p_pop(int64_t mark);
 void p_push_value(PValue *value);
 void p_push_env(PEnv *env);
 PValue *p_retain(PValue *value);
@@ -176,15 +177,15 @@ void p_release(PValue *value);
 PValue *p_own_borrowed(PValue *value); /* retain + register a borrowed value */
 /* Retain `result`, release everything created since `mark`, register result
    and return it. Generated functions use this as their return path. */
-PValue *p_exit(PValue *result, long mark);
+PValue *p_exit(PValue *result, int64_t mark);
 
 /* ---------- values (all exported constructors register heap results) ---------- */
 PValue *p_nil(void);
 PValue *p_int(long long n);
 PValue *p_float(double n);
-PValue *p_bool(long b);
+PValue *p_bool(int64_t b);
 PValue *p_string(const char *s);
-PValue *p_string_len(const char *s, long len);
+PValue *p_string_len(const char *s, int64_t len);
 PValue *p_literal_string(const char *text);
 PValue *p_list(void);
 PValue *p_map(void);
@@ -198,7 +199,7 @@ void p_map_make_record(PValue *map);
    shape is known to be immutable, so the read paths can skip transition
    bookkeeping. Safe no-op if the map cannot be shaped. */
 void p_map_make_record_sealed(PValue *map);
-PValue *p_function(PFunction fn, PEnv *env, const char *referenceFlags, long paramCount, long copyArgs, long kind);
+PValue *p_function(PFunction fn, PEnv *env, const char *referenceFlags, int64_t paramCount, int64_t copyArgs, int64_t kind);
 PValue *p_copy_value(PValue *value); /* explicit deep copy (.copy()) */
 
 PStringBuilder *p_string_builder_new(PValue *initial);
@@ -217,15 +218,16 @@ PValue *p_ref(PEnv *env, const char *name);
 PEnv *p_env_new(PEnv *parent);
 PEnv *p_env_root(PEnv *env); /* registered on the resource stack */
 void p_env_reset_iteration(PEnv *env, const char *keepFirst, const char *keepSecond);
-void p_env_bind_iter(PEnv *env, PValue *sequence, long long index, const char *first, const char *second, long pair);
+void p_env_bind_iter(PEnv *env, PValue *sequence, long long index, const char *first, const char *second, int64_t pair);
+PValue *p_env_bind_iter_value(PEnv *env, PValue *sequence, long long index, const char *name); /* borrowed; the iteration cell owns it */
 PValue *p_globals(PEnv *env);
 PValue *p_env_get(PEnv *env, const char *name);
 void p_env_set(PEnv *env, const char *name, PValue *value);
 void p_env_set_static(PEnv *env, const char *name, PValue *value);
 void p_env_define(PEnv *env, const char *name, PValue *value);
 void p_env_define_static(PEnv *env, const char *name, PValue *value);
-void p_env_define_param(PEnv *env, const char *name, PValue *value, long byReference);
-void p_env_define_param_static(PEnv *env, const char *name, PValue *value, long byReference);
+void p_env_define_param(PEnv *env, const char *name, PValue *value, int64_t byReference);
+void p_env_define_param_static(PEnv *env, const char *name, PValue *value, int64_t byReference);
 PCell *p_env_own_cell(PEnv *env, const char *name); /* retained; NULL when absent */
 void p_env_define_cell(PEnv *env, const char *name, PCell *cell);
 void p_env_add_assign_static(PEnv *env, const char *name, PValue *value);
@@ -233,15 +235,15 @@ void p_extend_receiver(PEnv *env, const char *name, PValue *value);
 void p_install_builtins(PEnv *env);
 
 /* ---------- calls, arguments, tasks ---------- */
-PValue *p_call(PValue *fn, long argc, PValue **argv);
-PValue *p_spawn(PValue *fn, long argc, PValue **argv, long parallel);
+PValue *p_call(PValue *fn, int64_t argc, PValue **argv);
+PValue *p_spawn(PValue *fn, int64_t argc, PValue **argv, int64_t parallel);
 PValue *p_await(PValue *task);
-PValue *p_arg_raw(PValue **argv, long index, long argc); /* borrowed; may be V_REF */
+PValue *p_arg_raw(PValue **argv, int64_t index, int64_t argc); /* borrowed; may be V_REF */
 PValue *p_deref(PValue *value);                          /* borrowed */
-PValue **p_args_copy(PValue **argv, long argc, long count); /* registered malloc'd array */
-PValue *p_call_top(PValue *fn, long argc, PValue **argv);  /* guarded entry point */
+PValue **p_args_copy(PValue **argv, int64_t argc, int64_t count); /* registered malloc'd array */
+PValue *p_call_top(PValue *fn, int64_t argc, PValue **argv);  /* guarded entry point */
 void p_extension_register(const char *name, PValue *function);
-PValue *p_extension_call(PValue *receiverRef, const char *name, long argc, PValue **argv);
+PValue *p_extension_call(PValue *receiverRef, const char *name, int64_t argc, PValue **argv);
 
 /* ---------- operators ---------- */
 PValue *p_add(PValue *a, PValue *b);
@@ -259,7 +261,7 @@ PValue *p_bit_or(PValue *a, PValue *b);
 PValue *p_bit_xor(PValue *a, PValue *b);
 PValue *p_shift_left(PValue *a, PValue *b);
 PValue *p_shift_right(PValue *a, PValue *b);
-PValue *p_cmp(PValue *a, PValue *b, long op);
+PValue *p_cmp(PValue *a, PValue *b, int64_t op);
 
 /* ---------- metatables (value hooks on maps) ---------- */
 /* Hook ids for p_meta_define; registered from Piskra with the matching
@@ -284,24 +286,24 @@ enum {
     P_META_CALL,         /* (self, args...) when the map is called */
     P_META_COUNT
 };
-void p_meta_define(PValue *map, long hook, PValue *fn); /* fn: function or nil */
-long p_meta_hook_id(const char *name); /* "onAdd" -> P_META_ADD, else -1 */
+void p_meta_define(PValue *map, int64_t hook, PValue *fn); /* fn: function or nil */
+int64_t p_meta_hook_id(const char *name); /* "onAdd" -> P_META_ADD, else -1 */
 PValue *p_contains(PValue *item, PValue *container); /* `item in container` */
 PValue *p_iter_resolve(PValue *value); /* effective iterable (onIterate) */
-long p_truthy(PValue *v);
+int64_t p_truthy(PValue *v);
 long long p_as_int(PValue *v);
 /* Tag-aware type predicates. A tagged small integer is ONLY an integer, so it
    is never float/string/bool/list/map/etc. Use these instead of raw tag
    comparisons wherever a value may carry a tagged integer. */
-long p_is_int(PValue *v);
-long p_is_float(PValue *v);
-long p_is_string(PValue *v);
-long p_is_bool(PValue *v);
-long p_is_list(PValue *v);
-long p_is_map(PValue *v);
-long p_is_nil(PValue *v);
-long p_is_function(PValue *v);
-long p_is_ref(PValue *v);
+int64_t p_is_int(PValue *v);
+int64_t p_is_float(PValue *v);
+int64_t p_is_string(PValue *v);
+int64_t p_is_bool(PValue *v);
+int64_t p_is_list(PValue *v);
+int64_t p_is_map(PValue *v);
+int64_t p_is_nil(PValue *v);
+int64_t p_is_function(PValue *v);
+int64_t p_is_ref(PValue *v);
 PValue *p_to_string(PValue *v);
 PValue *p_concat(PValue *a, PValue *b);
 void p_string_append_inplace(PValue *s, PValue *text); /* append in place (shared alias semantics) */
@@ -319,6 +321,7 @@ PValue *p_list_push_int(PValue *list, long long value);
 PValue *p_list_pop(PValue *list);
 void p_index_set(PValue *container, PValue *key, PValue *value);
 void p_index_set_int(PValue *container, long long key, long long value); /* p_index_set with proven-native integer key/value */
+void p_index_set_bool(PValue *container, long long key, long long value); /* same raw index, boolean value (0/1) */
 void p_index_set_string(PValue *container, const char *key, PValue *value);
 /* Fused `container[key] += delta` (or -= when subtract != 0) for constant
    string keys. When the container is a plain map whose existing entry is an
@@ -326,20 +329,20 @@ void p_index_set_string(PValue *container, const char *key, PValue *value);
    updated in place; every other case falls back to the ordinary
    read-add-store sequence. Temps created by the fallback are registered on
    the resource stack like the generic code path. */
-void p_index_add_string(PValue *container, const char *key, PValue *delta, long subtract);
+void p_index_add_string(PValue *container, const char *key, PValue *delta, int64_t subtract);
 /* Fused `container[key] += len(value)` (or -= when subtract != 0) for
    constant string keys: like p_index_add_string, but the length is taken
    on a raw long long inside the runtime, so no boxed length temporary is
    created on the fast path. */
-void p_index_add_string_len(PValue *container, const char *key, PValue *value, long subtract);
+void p_index_add_string_len(PValue *container, const char *key, PValue *value, int64_t subtract);
 /* Same as p_index_add_string but for a runtime PValue key (looked up with
    map_find_key instead of a compile-time C string). delta is a raw long long
    so the increment never boxes a temporary. */
-void p_index_add(PValue *container, PValue *key, long long delta, long subtract);
+void p_index_add(PValue *container, PValue *key, long long delta, int64_t subtract);
 PValue *p_field(PValue *container, const char *key);
 void p_field_set(PValue *container, const char *key, PValue *value);
 void p_list_add(PValue *list, PValue *value);
-PValue *p_method(PValue *receiver, const char *name, long argc, PValue **argv);
+PValue *p_method(PValue *receiver, const char *name, int64_t argc, PValue **argv);
 long long p_count(PValue *value);
 PValue *p_type_of(PValue *value);
 PValue *p_type_of_int(long long value);
@@ -348,7 +351,7 @@ long long p_iter_count(PValue *value);
 PValue *p_iter_key(PValue *value, long long index);
 PValue *p_iter_value(PValue *value, long long index);
 PValue *p_iter_unpack(PValue *value, long long index, long long targetIndex);
-PValue *p_print_values(long argc, PValue **argv);
+PValue *p_print_values(int64_t argc, PValue **argv);
 PValue *p_nil_value(void);
 
 void p_div_zero(void);
@@ -356,6 +359,7 @@ void p_mod_zero(void);
 
 /* ---------- annotations ---------- */
 void p_check_type(PValue *value, const char *descriptor);
+void p_function_signature(PValue *value, const char *signature);
 
 /* Deep-freeze a value: the value and every list/map/string reachable from
    it are marked immutable, and any later mutation attempt raises a Type
@@ -370,9 +374,9 @@ enum { P_ERR_MATH = 0, P_ERR_TYPE = 1, P_ERR_INDEX = 2, P_ERR_MEMORY = 3, P_ERR_
 void p_flow_return(PValue *value);
 void p_flow_break(void);
 void p_flow_continue(void);
-void p_flow_take(long *status, PValue **value);
+void p_flow_take(int64_t *status, PValue **value);
 
-void p_raise(long type, const char *message);
+void p_raise(int64_t type, const char *message);
 void p_raise_value(PValue *error);
 void p_rethrow(PValue *error);
 PValue *p_make_error(PValue *message, PValue *type);
@@ -380,10 +384,10 @@ PValue *p_make_error(PValue *message, PValue *type);
    outStatus receives P_TRY_*, outValue/outError receive registered owned
    values (outError only meaningful for P_TRY_EXCEPTION). */
 void p_try_exec(PValue *tryFn, PValue *catchFn, PValue *finallyFn,
-                long *outStatus, PValue **outValue, PValue **outError);
-PValue *p_warn_fn(long argc, PValue **argv);
-PValue *p_error_fn(long argc, PValue **argv);
-PValue *p_throw_fn(long argc, PValue **argv);
+                int64_t *outStatus, PValue **outValue, PValue **outError);
+PValue *p_warn_fn(int64_t argc, PValue **argv);
+PValue *p_error_fn(int64_t argc, PValue **argv);
+PValue *p_throw_fn(int64_t argc, PValue **argv);
 PValue *p_error_types(void);
 PValue *p_memory_stats(void);
 
@@ -394,7 +398,7 @@ PValue *p_memory_stats(void);
    cycles observe the partially-initialized module. Exports are binding
    cells shared between the module env and the exports env, so named
    imports are live bindings. */
-void p_module_register(const char *key, const char *display, PFunction initFn, const char *exportsCsv, long isNative);
+void p_module_register(const char *key, const char *display, PFunction initFn, const char *exportsCsv, int64_t isNative);
 /* Shared-library module: loaded on first require (dlopen/LoadLibrary);
    `symbol` is the registration entry point inside it. */
 void p_module_register_shared(const char *key, const char *display, const char *path, const char *symbol, const char *exportsCsv);
@@ -410,7 +414,7 @@ PEnv *p_module_exports_env(PEnv *moduleEnv); /* borrowed; registry-owned */
    and `slot` extend the cache for the hidden-class fast path: when the map
    carries a Shape, a cached (shape, slot) pair reads the field directly
    across every record of that shape. */
-typedef struct { PValue *map; Entry *entry; unsigned long long gen; Shape *shape; long slot; } MapIC;
+typedef struct { PValue *map; Entry *entry; unsigned long long gen; Shape *shape; int64_t slot; } MapIC;
 PValue *p_ic_index(PValue *obj, const char *key, MapIC *ic);
 PValue *p_ic_field(PValue *obj, const char *key, MapIC *ic);
 PValue *p_own_cached(PValue *value); /* register a borrowed cached value */
