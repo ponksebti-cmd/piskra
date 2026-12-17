@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   unix:
@@ -38,6 +38,10 @@ jobs:
           package/piskra/bin/piskra --version
           package/piskra/bin/piskra run package/piskra/hello.pis
           tar -C package -czf "piskra-${{ matrix.name }}.tar.gz" piskra
+      - name: Publish package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload downloads-v0.1.0 "$RUNNER_TEMP/piskra-${{ matrix.name }}.tar.gz" --clobber
       - uses: actions/upload-artifact@v4
         with:
           name: piskra-${{ matrix.name }}
@@ -62,7 +66,9 @@ jobs:
             mingw-w64-x86_64-gcc
       - name: Build and package
         run: |
-          make release -j2 LDFLAGS='-static -static-libgcc -static-libstdc++'
+          set -o pipefail
+          trap 'echo "::error::Windows build failed. Last output: $(tail -n 12 build.log | tr \"\n\" \" \")"' ERR
+          make release -j2 LDFLAGS='-static -static-libgcc -static-libstdc++' 2>&1 | tee build.log
           mkdir -p package/piskra/bin package/piskra/libexec/piskra package/piskra/lib/piskra/runtime/vendor/yyjson
           cp piskra.exe package/piskra/bin/
           cp .qbe-build/qbe/qbe.exe package/piskra/libexec/piskra/
@@ -72,6 +78,12 @@ jobs:
           cd package
           ./piskra/bin/piskra.exe --version
           ./piskra/bin/piskra.exe run piskra/hello.pis
+          tar -czf ../piskra-windows-x86_64.tar.gz piskra
+      - name: Publish package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload downloads-v0.1.0 piskra-windows-x86_64.tar.gz --clobber
       - uses: actions/upload-artifact@v4
         with:
           name: piskra-windows-x86_64
