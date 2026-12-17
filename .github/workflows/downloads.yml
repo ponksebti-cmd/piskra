@@ -72,19 +72,24 @@ jobs:
           export CC=gcc CXX=g++
           set -o pipefail
           log="$PWD/build.log"
-          exec > >(tee "$log") 2>&1
-          trap 'tail -n 25 "$log" | while IFS= read -r line; do echo "::error::$line"; done' ERR
-          make release -j2 CC=gcc LDFLAGS='-static -static-libgcc -static-libstdc++'
-          mkdir -p package/piskra/bin package/piskra/libexec/piskra package/piskra/lib/piskra/runtime/vendor/yyjson
-          cp piskra.exe package/piskra/bin/
-          cp .qbe-build/qbe/qbe.exe package/piskra/libexec/piskra/
-          cp runtime/*.c runtime/*.cpp runtime/*.h package/piskra/lib/piskra/runtime/
-          cp runtime/vendor/yyjson/* package/piskra/lib/piskra/runtime/vendor/yyjson/
-          cp examples/hello.pis package/piskra/
-          cd package
-          ./piskra/bin/piskra.exe --version
-          ./piskra/bin/piskra.exe run piskra/hello.pis
-          tar -czf ../piskra-windows-x86_64.tar.gz piskra
+          package_build() (
+            set -e
+            make release -j2 CC=gcc LDFLAGS='-static -static-libgcc -static-libstdc++'
+            mkdir -p package/piskra/bin package/piskra/libexec/piskra package/piskra/lib/piskra/runtime/vendor/yyjson
+            cp piskra.exe package/piskra/bin/
+            cp .qbe-build/qbe/qbe.exe package/piskra/libexec/piskra/
+            cp runtime/*.c runtime/*.cpp runtime/*.h package/piskra/lib/piskra/runtime/
+            cp runtime/vendor/yyjson/* package/piskra/lib/piskra/runtime/vendor/yyjson/
+            cp examples/hello.pis package/piskra/
+            cd package
+            ./piskra/bin/piskra.exe --version
+            ./piskra/bin/piskra.exe run piskra/hello.pis
+            tar -czf ../piskra-windows-x86_64.tar.gz piskra
+          )
+          if ! package_build >"$log" 2>&1; then
+            tail -n 30 "$log" | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
       - name: Publish package
         shell: bash
         env:
