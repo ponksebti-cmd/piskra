@@ -71,8 +71,10 @@ jobs:
           git config --global core.autocrlf false
           export CC=gcc CXX=g++
           set -o pipefail
-          trap 'tail -n 25 build.log | while IFS= read -r line; do echo "::error::$line"; done' ERR
-          make release -j2 CC=gcc LDFLAGS='-static -static-libgcc -static-libstdc++' 2>&1 | tee build.log
+          log="$PWD/build.log"
+          exec > >(tee "$log") 2>&1
+          trap 'tail -n 25 "$log" | while IFS= read -r line; do echo "::error::$line"; done' ERR
+          make release -j2 CC=gcc LDFLAGS='-static -static-libgcc -static-libstdc++'
           mkdir -p package/piskra/bin package/piskra/libexec/piskra package/piskra/lib/piskra/runtime/vendor/yyjson
           cp piskra.exe package/piskra/bin/
           cp .qbe-build/qbe/qbe.exe package/piskra/libexec/piskra/
