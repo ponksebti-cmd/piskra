@@ -341,6 +341,19 @@
     });
   }
 
+  const downloadsDialog = document.getElementById("downloads");
+  if (downloadsDialog && typeof downloadsDialog.showModal === "function") {
+    document.querySelectorAll("[data-open-downloads]").forEach((link) => {
+      link.addEventListener("click", (event) => {
+        event.preventDefault();
+        if (!downloadsDialog.open) downloadsDialog.showModal();
+      });
+    });
+    downloadsDialog.addEventListener("click", (event) => {
+      if (event.target === downloadsDialog) downloadsDialog.close();
+    });
+  }
+
   // Only expose direct downloads after the release actually contains the asset.
   // If GitHub is unreachable, the release-page links remain usable.
   const downloadLinks = document.querySelectorAll("[data-asset]");
