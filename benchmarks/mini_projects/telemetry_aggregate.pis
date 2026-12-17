@@ -1,0 +1,19 @@
+# Repeated categorical telemetry aggregation: dynamic maps, updates and iteration.
+vocab = ["north", "south", "east", "west", "north-east", "north-west", "south-east", "south-west", "central", "coastal", "rural", "urban"]
+counts = {}
+weighted = 0
+total = 0
+for i in range(240000) {
+    word = vocab[(i % len(vocab)) + 1]
+    if counts[word] == nil {
+        counts[word] = 0
+    }
+    counts[word] += 1
+    weighted += (i % 97) + 1
+    total += 1
+}
+checksum = 0
+for region, count in counts {
+    checksum += count * (len(region) + 1)
+}
+print(total, len(counts), weighted, checksum)

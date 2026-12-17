@@ -1,9 +1,0 @@
-s = ""
-i = 0
-while i < 3 {
-    s = s .. "x"
-    i += 1
-}
-copy = s
-s = s .. "y"
-print(copy, s, len(s), type(s))

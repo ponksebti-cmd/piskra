@@ -1,6 +1,0 @@
-def main() {
-    current = globals()
-    current["shared"] = 7
-    print(type(current), type(current["main"]), current["shared"])
-    return 0
-}

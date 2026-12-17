@@ -1,9 +1,0 @@
-function plus_one(value) {
-    return value + 1
-}
-
-function apply(operation, value) {
-    return operation(value)
-}
-
-print(apply(plus_one, 41))

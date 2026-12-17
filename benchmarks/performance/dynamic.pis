@@ -1,0 +1,21 @@
+# Deliberately dynamic workload: mixed values, aliases, and mutation through
+# shared containers, with an unannotated function receiving changing types.
+def consume(value, state) {
+    if type(value) == "number" {
+        state["sum"] += value
+    } else {
+        state["sum"] += len(value)
+    }
+    return state["sum"]
+}
+
+shared = {"sum": 0}
+alias = shared
+values = [1, "xy", 3, "z", 5, "wxyz"]
+i = 0
+while i < 200000 {
+    value = values[(i % 6) + 1]
+    consume(value, alias)
+    i += 1
+}
+print(shared["sum"])

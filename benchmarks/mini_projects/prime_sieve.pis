@@ -1,0 +1,28 @@
+# Sieve of Eratosthenes using a dynamically grown Piskra list.
+n = 120000
+prime = []
+for i in range(n + 1) {
+    push(prime, true)
+}
+prime[1] = false
+prime[2] = false
+p = 2
+while p * p <= n {
+    if prime[p + 1] {
+        multiple = p * p
+        while multiple <= n {
+            prime[multiple + 1] = false
+            multiple += p
+        }
+    }
+    p += 1
+}
+count = 0
+sum = 0
+for i in range(n + 1) {
+    if prime[i + 1] {
+        count += 1
+        sum += i
+    }
+}
+print(count, sum)

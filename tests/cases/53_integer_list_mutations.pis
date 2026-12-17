@@ -1,6 +1,0 @@
-items = [1, 2, 3, 4]
-print(pop(items), items.count)
-items.remove(2)
-items.insert(1, 9)
-items[2] = "changed"
-print(items[1], items[2], items[3], items.count)

@@ -1,5 +1,5 @@
 # Fibonacci — mutual recursion, plain and simple.
-def fib(n: Int) -> Int {
+def fib(n: Int): Int {
     if n <= 1 {
         return n
     }

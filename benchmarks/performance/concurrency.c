@@ -1,17 +1,20 @@
+#include <inttypes.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <string.h>
 
-#define ITERATIONS 2000001L
-#define MODULUS 1000000007L
+#define JOBS 4
+#define ITERATIONS 2000001LL
+#define MODULUS 1000000007LL
 
 typedef struct {
-    long seed;
-    long result;
+    int64_t seed;
+    int64_t result;
 } Job;
 
-static long work(long seed) {
-    long acc = 0;
-    for (long i = 1; i <= ITERATIONS; ++i)
+static int64_t work(int64_t seed) {
+    int64_t acc = 0;
+    for (int64_t i = 1; i <= ITERATIONS; ++i)
         acc = (acc + (i + seed) * 3) % MODULUS;
     return acc;
 }
@@ -23,21 +26,29 @@ static void *worker(void *opaque) {
 }
 
 int main(int argc, char **argv) {
-    long total = 0;
+    int64_t total = 0;
     if (argc > 1) {
-        pthread_t threads[4];
-        Job jobs[4];
-        for (long k = 0; k < 4; ++k) {
+        pthread_t threads[JOBS];
+        Job jobs[JOBS];
+        int started = 0;
+        for (int k = 0; k < JOBS; ++k) {
             jobs[k].seed = k + 1;
-            pthread_create(&threads[k], NULL, worker, &jobs[k]);
+            int error = pthread_create(&threads[k], NULL, worker, &jobs[k]);
+            if (error) {
+                fprintf(stderr, "pthread_create: %s\n", strerror(error));
+                for (int j = 0; j < started; ++j) pthread_join(threads[j], NULL);
+                return 1;
+            }
+            ++started;
         }
-        for (int k = 0; k < 4; ++k) {
-            pthread_join(threads[k], NULL);
+        for (int k = 0; k < JOBS; ++k) {
+            int error = pthread_join(threads[k], NULL);
+            if (error) { fprintf(stderr, "pthread_join: %s\n", strerror(error)); return 1; }
             total += jobs[k].result;
         }
     } else {
-        for (long seed = 1; seed <= 4; ++seed) total += work(seed);
+        for (int64_t seed = 1; seed <= JOBS; ++seed) total += work(seed);
     }
-    printf("%ld\n", total);
+    printf("%" PRId64 "\n", total);
     return 0;
 }

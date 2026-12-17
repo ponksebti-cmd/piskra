@@ -1,0 +1,40 @@
+-- Run with: ./piskra run examples/strings.pis
+
+name = trim("  Ada  ")
+print("Hello, {name}!")
+print("2 + 3 = {2 + 3}")
+print("Hello, {toUpper(name)}!")
+print("{{name}")                  -- literal {name}
+print("count: " .. 3)
+print(concat("A", "B"))
+
+text = "Piskra"
+print(len(text))
+print(text[1])
+print(text[0])                    -- nil
+print(substring(text, 2, 4))      -- isk; inclusive end
+print(indexOf(text, "sk"))        -- 3; 1-based
+print(indexOf(text, "z"))         -- nil (not found)
+print("isk" in text)
+print(startsWith(text, "Pi"))
+print(endsWith("notes.pis", ".pis"))
+
+raw = "  red,green,blue  "
+colors = split(trim(raw), ",")
+print(join(colors, " / "))
+print(join(split("a,,b", ","), "|"))
+print(join(split("ABC", ""), "-"))
+print(replace("one one", "one", "two"))
+print(toLower("PISKRA"))
+print(repeat("ha", 3))
+print(ord("ABC", 2))
+print(chr(65))
+
+original = "cat"
+alias = original
+original[1] = "b"
+print(alias)                      -- bat; strings are shared
+independent = copy(original)
+original[2] = "o"
+print(independent)                -- bat
+print(original)                   -- bot

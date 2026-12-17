@@ -9,19 +9,28 @@
 
 namespace piskra {
 
+// Platform names usable as declaration tags (`windows function f() { ... }`)
+// and as --platform values. The target defaults to the host OS.
+std::string hostPlatformName();
+bool isKnownPlatformName(const std::string& name);
+
 class Parser {
 public:
     Parser(const std::vector<Token>& tokens, const std::string& filename)
-        : tokens_(tokens), file_(filename) {}
+        : tokens_(tokens), file_(filename), targetPlatform_(hostPlatformName()) {}
+
+    void setTargetPlatform(const std::string& target) { targetPlatform_ = target; }
 
     Program parseProgram();
 
 private:
     const std::vector<Token>& tokens_;
     std::string file_;
+    std::string targetPlatform_; // platform this compilation targets (compile-time selection)
     size_t pos_ = 0;
-    // when true, identifiers followed by '{' are not parsed as struct literals
-    // (used for loop/if/while brace blocks, whose header is an expression)
+    // when true, an identifier followed by '{' does not start a block/map in
+    // expression position (used for loop/if/while headers, whose '{' opens
+    // the body block). Struct literals were removed from the language.
     bool noStructLit_ = false;
 
     // ---------- token utilities ----------
@@ -48,20 +57,30 @@ private:
     }
 
     // ---------- program ----------
-    StructDef parseStructDef();
+    bool scanPlatformTags(std::vector<std::string>& tags, Pos& firstPos);
+    void applyPlatformSelection(Program& prog, std::vector<StmtPtr>& scriptBody);
     FuncDef parseFuncDef();
     Param parseParam();
-    std::string parseTypeAnn();
+    TypeSpec parseTypeSpec();
+    TypeSpec parseTypePrimary();
+    TypeSpec parseTypePostfix();
     std::vector<StmtPtr> parseBlockContents();
     std::vector<StmtPtr> parseBlock();
     StmtPtr parseStmt();
-    StmtPtr parseDestructureStmt(Pos pos);
+    StmtPtr parseConstStmt(Pos pos);
+    StmtPtr parseImportStmt(Pos pos, bool reexport = false);
+    bool looksLikeImport() const;
+    bool isExportStart() const;
+    StmtPtr parseDestructureStmt(Pos pos, bool isConst = false);
+    bool looksLikeDestructure(size_t at, bool allowSingle, size_t& after) const;
     StmtPtr parseIfStmt(Pos pos);
     StmtPtr parseWhileStmt(Pos pos);
     StmtPtr parseForStmt(Pos pos);
     StmtPtr parseReturnStmt(Pos pos);
     StmtPtr parseBreakStmt(Pos pos);
     StmtPtr parseContinueStmt(Pos pos);
+    StmtPtr parseTryStmt(Pos pos);
+    bool tryTypeAnnEndsExpr() const;
     StmtPtr parseAssign(ExprPtr target, const std::string& op, Pos start);
 
     // ---------- expressions ----------
@@ -85,7 +104,6 @@ private:
     ExprPtr parseFunctionExpr();
     ExprPtr parseArrowFunction();
     bool startsArrowFunction() const;
-    ExprPtr parseStructLit(const Token& nameToken);
     ExprPtr makeExpr(ExprKind k, Pos p);
     ExprPtr makeBinary(const std::string& op, ExprPtr a, ExprPtr b, Pos p);
     ExprPtr makeUnary(const std::string& op, ExprPtr a, Pos p);

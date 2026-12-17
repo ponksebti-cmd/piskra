@@ -1,0 +1,20 @@
+# Records are maps: fields are string keys, shared by reference.
+def add(p, q) {
+    return {x: p.x + q.x, y: p.y + q.y}
+}
+
+def main() {
+    p = {x: 3, y: 4}
+    q = {x: 1, y: 2}
+    r = add(p, q)
+    print(r.x)
+    print(r.y)
+
+    s = {x: 0, y: 0}
+    s.x = 5
+    s.y = 6
+    print(s.x)
+    print(s.y)
+
+    return 0
+}
