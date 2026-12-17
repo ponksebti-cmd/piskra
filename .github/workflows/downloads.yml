@@ -66,6 +66,7 @@ jobs:
             mingw-w64-x86_64-gcc
       - name: Build and package
         run: |
+          git config --global core.autocrlf false
           set -o pipefail
           trap 'tail -n 25 build.log | while IFS= read -r line; do echo "::error::$line"; done' ERR
           make release -j2 LDFLAGS='-static -static-libgcc -static-libstdc++' 2>&1 | tee build.log
