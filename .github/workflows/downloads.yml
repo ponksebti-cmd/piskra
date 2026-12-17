@@ -67,7 +67,7 @@ jobs:
       - name: Build and package
         run: |
           set -o pipefail
-          trap 'echo "::error::Windows build failed. Last output: $(tail -n 12 build.log | tr \"\n\" \" \")"' ERR
+          trap 'tail -n 25 build.log | while IFS= read -r line; do echo "::error::$line"; done' ERR
           make release -j2 LDFLAGS='-static -static-libgcc -static-libstdc++' 2>&1 | tee build.log
           mkdir -p package/piskra/bin package/piskra/libexec/piskra package/piskra/lib/piskra/runtime/vendor/yyjson
           cp piskra.exe package/piskra/bin/
